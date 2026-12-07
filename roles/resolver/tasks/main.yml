@@ -1,0 +1,219 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  resolver — ad çözümleme (DNS) hizası, TÜM düğüm tipleri — v1.1
+#
+#  Tüm düğümlerde DNS sunucuları dns_servers listesidir (örnek
+#  envanterde 10.10.1.10/11/12), arama alanı dns_search (example.com).
+#  Bu rol olmadan düğümler şablondan/elle gelen NetworkManager
+#  değeriyle kalır.
+#
+#  Yöntem: public arayüz (ansible_host / node_public_ip IPv4 adresini
+#  taşıyan NIC — arayüz adı şablona göre değişir: eth0 / ens18) bulunur,
+#  onun NM bağlantısına ipv4.dns / ipv4.dns-search / ipv4.ignore-auto-dns
+#  yazılır ve 'nmcli device reapply' ile uygulanır. reapply, profil ile
+#  etkin bağlantı arasındaki TÜM farkları uygular (yalnız DNS'i değil):
+#  bu yüzden önce profil adres/ağ geçidi ile aygıttaki etkin değerler
+#  karşılaştırılır; fark varsa SORUN verilir ve yazılmaz (reapply IP/route
+#  değiştirip SSH'ı koparabilirdi). Yazımdan sonra aygıtın
+#  etkin DNS'i (IP4.DNS) ve resolv.conf'ta hedeflerin varlığı doğrulanır,
+#  resolver_dogrulama_adi çözülmezse ESKİ değerler geri yazılır ve görev
+#  düşer — DNS kırık kalırsa IdM/sssd, pgBackRest ve TLS sessizce bozulur.
+#
+#  Bilinen sınırlar: yalnız ipv4.dns yönetilir (ipv6.dns dokunulmaz);
+#  glibc resolv.conf'taki ilk 3 nameserver'ı kullanır — başka bir
+#  bağlantı da DNS veriyorsa dördüncü sessizce yok sayılır (public bağlantı
+#  ignore-auto-dns=yes alır; diğer bağlantılara DNS yazmayın).
+#
+#  Yük: düğüm başına birkaç nmcli çağrısı, ağ trafiği yok. 400-2000 VM'de
+#  DNS sunucularına istemci sayısı değişmez; sorgular 3 sunucuya dağılır
+#  (glibc sırayla dener: ilk sunucu ana yük — sıra vars.yml'dedir).
+#  Idempotent: değerler aynıysa hiçbir şey yazılmaz (changed=0).
+#  Görev adları SABİTTİR: çok hostlu play'de ad ilk hostla şablonlanır (T9).
+# =====================================================================
+
+- name: "DNS yönetilmiyor (dns_servers boş)"
+  ansible.builtin.debug:
+    msg: "dns_servers boş — resolver rolü hiçbir şey yazmaz"
+  when: (dns_servers | default([]) | length) == 0
+
+- name: Ad çözümleme hizası
+  when: (dns_servers | default([]) | length) > 0
+  block:
+    # Public NIC: inventory'deki yönetim adresini taşıyan arayüz. Ad
+    # varsaymak yerine IP'den bulunur. Bağlantı adı 'device show' ile TEK
+    # değer olarak alınır (nmcli -t kaçışları / ':' bölme sorunu yok); alanlar
+    # satır satır basılır (bağlantı adında '|' olsa da ayrıştırma bozulmaz).
+    # Adres/ağ geçidi: profil (disk) ↔ aygıt (etkin) — reapply koruması için.
+    - name: "Public arayüz, NM bağlantısı ve mevcut DNS değerleri"
+      # cmd: biçimi ŞART — serbest biçimli shell dizesini Ansible argümanlara
+      # böler ve kesme işaretlerinde "unbalanced quotes" verir.
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+            IP="{{ node_public_ip | default(ansible_host) }}"
+          norm() { tr -d '\\' | tr ',|' '\n\n' | sed 's/^ *//;s/ *$//' | grep -v '^$' | sort | paste -sd, -; }
+          DEV=$(ip -o -4 addr show 2>/dev/null | awk -v ip="$IP" '$4 ~ "^"ip"/" {print $2; exit}')
+          echo "dev=${DEV:-yok}"
+          if [ -z "$DEV" ]; then echo "con=yok"; echo "dns="; echo "search="; echo "auto=no"; echo "profil_adres="; echo "aygit_adres="; exit 0; fi
+          CON=$(nmcli -g GENERAL.CONNECTION device show "$DEV" 2>/dev/null)
+          [ -n "$CON" ] && [ "$CON" != "--" ] || { echo "con=yok"; echo "dns="; echo "search="; echo "auto=no"; echo "profil_adres="; echo "aygit_adres="; exit 0; }
+          echo "con=$CON"
+          # DNS sunucu SIRASI anlamlıdır (ilk sunucu ana yükü taşır);
+          # sıralamadan okunur. norm (sıralı) yalnız adres karşılaştırmasında kullanılır.
+          echo "dns=$(nmcli -g ipv4.dns con show "$CON" | tr -d '\\' | tr ',|' '\n\n' | sed 's/^ *//;s/ *$//' | grep -v '^$' | paste -sd, -)"
+          echo "search=$(nmcli -g ipv4.dns-search con show "$CON" | tr -d '\\' | tr '|' ',' | tr -d ' ')"
+          echo "auto=$(nmcli -g ipv4.ignore-auto-dns con show "$CON")"
+          echo "profil_adres=$(nmcli -g ipv4.addresses con show "$CON" | norm)|gw=$(nmcli -g ipv4.gateway con show "$CON" | tr -d '\\')"
+          echo "aygit_adres=$(nmcli -g IP4.ADDRESS device show "$DEV" | norm)|gw=$(nmcli -g IP4.GATEWAY device show "$DEV" | tr -d '\\')"
+      register: _res_ham
+      changed_when: false
+      check_mode: false
+      failed_when: "'dev=' not in (_res_ham.stdout | default(''))"
+
+    - name: "NM bağlantı durumunu ayrıştır"
+      ansible.builtin.set_fact:
+        _res: "{{ dict(_res_ham.stdout_lines | map('split', '=', 1) | list) }}"
+        _res_hedef_dns: "{{ dns_servers | sort | join(',') }}"
+        _res_hedef_dns_sirali: "{{ dns_servers | join(',') }}"
+        # nmcli 'yes'/'no' basar; 'yes' dizesi set_fact'te boolean'a dönüşür
+        # (YAML) — karşılaştırma iki tarafta da | bool ile yapılır, komuta
+        # yazılacak metin satır içinde üretilir.
+        _res_hedef_auto: "{{ resolver_ignore_auto_dns | default(true) | bool }}"
+
+    - name: "Public IPv4 adresini taşıyan arayüz bulunmalı"
+      ansible.builtin.assert:
+        that: _res.dev != 'yok'
+        fail_msg: >-
+          {{ inventory_hostname }}: {{ node_public_ip | default(ansible_host) }} adresini taşıyan
+          IPv4 arayüzü yok — ansible_host/node_public_ip bir IPv4 adresi mi? (IPv6-only düğüm
+          bu rolün kapsamı dışındadır: yalnız ipv4.dns yönetilir.)
+        quiet: true
+
+    - name: "Public arayüz NetworkManager ile yönetiliyor olmalı"
+      ansible.builtin.assert:
+        that: _res.con != 'yok'
+        fail_msg: >-
+          {{ inventory_hostname }}: {{ _res.dev }} için etkin NetworkManager bağlantısı yok — DNS
+          yazılamaz. (Arayüz NM dışında mı yönetiliyor? 'nmcli device show {{ _res.dev }}')
+        quiet: true
+
+    # Arama alanı yalnız dns_search doluysa hedeflenir; boşsa mevcut korunur.
+    - name: "Hedef ile mevcut karşılaştır"
+      ansible.builtin.set_fact:
+        _res_degisecek: >-
+          {{ (_res.dns != _res_hedef_dns_sirali)
+             or ((_res.auto | default('no') | bool) != (_res_hedef_auto | bool))
+             or ((dns_search | default('') | length > 0) and (_res.search != dns_search)) }}
+        # reapply koruması: profil ↔ aygıt adres/gw aynı olmalı.
+        _res_reapply_guvenli: "{{ _res.profil_adres == _res.aygit_adres }}"
+
+    - name: "DNS durumu"
+      ansible.builtin.debug:
+        msg: >-
+          {{ _res | combine({'hedef': _res_hedef_dns_sirali,
+                             'karar': ('DEĞİŞECEK' if _res_degisecek | bool else 'aynı'),
+                             'reapply_guvenli': _res_reapply_guvenli | bool}) }}
+
+    - name: "SORUN — profil ile etkin adres/ağ geçidi farklı: DNS yazılmadı"
+      ansible.builtin.debug:
+        msg: >-
+          SORUN ({{ inventory_hostname }}): {{ _res.con }}@{{ _res.dev }} profilde
+          [{{ _res.profil_adres }}] ama aygıtta [{{ _res.aygit_adres }}]. 'nmcli device reapply'
+          bu farkı da uygular ve IP/route değiştirip SSH'ı koparabilir → DNS yazımı ATLANDI.
+          Önce profili etkin değerlerle hizalayın (nmcli con mod / con up), sonra yeniden koşun.
+      when:
+        - _res_degisecek | bool
+        - not (_res_reapply_guvenli | bool)
+
+    # Yazım + uygulama. Başarısızlıkta rescue eski değerleri geri yazar.
+    - name: "DNS yaz ve uygula (nmcli con mod + device reapply)"
+      when:
+        - _res_degisecek | bool
+        - _res_reapply_guvenli | bool
+        - not ansible_check_mode
+      block:
+        - name: "NM bağlantısına DNS yaz"
+          ansible.builtin.command: >-
+            nmcli con mod "{{ _res.con }}"
+            ipv4.dns "{{ _res_hedef_dns_sirali }}"
+            ipv4.ignore-auto-dns {{ 'yes' if (_res_hedef_auto | bool) else 'no' }}
+            {% if dns_search | default('') | length > 0 %}ipv4.dns-search "{{ dns_search }}"{% endif %}
+          changed_when: true
+
+        - name: "Bağlantıyı uygula (nmcli device reapply)"
+          ansible.builtin.command: nmcli device reapply "{{ _res.dev }}"
+          changed_when: true
+
+        # Aygıtın ETKİN DNS'i (NM'nin resolv.conf'u nasıl yönettiğinden
+        # bağımsız) hedefle aynı olmalı; resolv.conf'ta da her hedef bulunmalı
+        # (glibc oradan okur). Başka bağlantıdan gelen ek nameserver eşitliği
+        # bozmaz. Kısa pay: NM dosyayı anında yeniden yazar.
+        - name: "Etkin DNS hedefle aynı ve resolv.conf hedefleri içeriyor"
+          ansible.builtin.shell:
+            cmd: |
+              set -o pipefail
+                HEDEF="{{ _res_hedef_dns }}"
+              for i in 1 2 3 4 5; do
+                AYGIT=$(nmcli -g IP4.DNS device show "{{ _res.dev }}" 2>/dev/null | tr -d '\\' | tr '|' '\n' | sed 's/^ *//;s/ *$//' | grep -v '^$' | sort | paste -sd, -)
+                EKSIK=""
+                for ns in $(tr ',' ' ' <<<"$HEDEF"); do
+                  grep -qE "^nameserver[[:space:]]+${ns}([[:space:]]|$)" /etc/resolv.conf || EKSIK="$EKSIK $ns"
+                done
+                if [ "$AYGIT" = "$HEDEF" ] && [ -z "$EKSIK" ]; then echo "aygit=$AYGIT resolv=tamam"; exit 0; fi
+                sleep 1
+              done
+              echo "aygit=[$AYGIT] beklenen=[$HEDEF] resolv.conf eksik=[${EKSIK# }] (NM resolv.conf'u yönetmiyor olabilir: dns=none / systemd-resolved)"
+              exit 1
+          register: _res_dogrula
+          changed_when: false
+
+        - name: "Ad çözümleme çalışıyor"
+          ansible.builtin.command: getent hosts {{ resolver_dogrulama_adi }}
+          register: _res_getent
+          changed_when: false
+
+      rescue:
+        - name: "GERİ AL — eski DNS değerlerini yaz"
+          ansible.builtin.command: >-
+            nmcli con mod "{{ _res.con }}"
+            ipv4.dns "{{ _res.dns }}"
+            ipv4.ignore-auto-dns {{ 'yes' if (_res.auto | default('no') | bool) else 'no' }}
+            ipv4.dns-search "{{ _res.search }}"
+          register: _res_geri_mod
+          changed_when: true
+          failed_when: false
+
+        - name: "GERİ AL — uygula"
+          ansible.builtin.command: nmcli device reapply "{{ _res.dev }}"
+          register: _res_geri_reapply
+          changed_when: true
+          failed_when: false
+
+        - name: "DNS değişikliği doğrulanamadı — geri alma denendi"
+          ansible.builtin.fail:
+            msg: >-
+              {{ inventory_hostname }}: yeni DNS ({{ _res_hedef_dns_sirali }}) ile doğrulama başarısız
+              ({{ _res_dogrula.stdout | default('') }} {{ _res_getent.stderr | default('') }}).
+              Geri alma: con mod rc={{ _res_geri_mod.rc | default('?') }}, reapply
+              rc={{ _res_geri_reapply.rc | default('?') }} (0 = eski değer {{ _res.dns }} geri yazıldı;
+              değilse elle kontrol edin: nmcli con show "{{ _res.con }}").
+              dns_servers erişimini (UDP/53) ve {{ resolver_dogrulama_adi }} kaydını kontrol edin.
+
+    - name: "Değişiklik yok / check kipi — mevcut çözümleme kanıtı"
+      ansible.builtin.command: getent hosts {{ resolver_dogrulama_adi }}
+      register: _res_getent_mevcut
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: not (_res_degisecek | bool) or ansible_check_mode or not (_res_reapply_guvenli | bool)
+
+    - name: "SORUN — mevcut DNS ile doğrulama adı çözülmüyor"
+      ansible.builtin.debug:
+        msg: >-
+          SORUN ({{ inventory_hostname }}): {{ resolver_dogrulama_adi }} çözülemiyor
+          (dns={{ _res.dns }}). IdM/sssd, yedekleme ve TLS doğrulaması etkilenir.
+      when:
+        - _res_getent_mevcut is not skipped
+        - _res_getent_mevcut.rc | default(0) != 0

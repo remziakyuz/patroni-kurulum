@@ -1,0 +1,114 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# ── Keepalived servis durumu ──────────────────────────────────────────
+- name: Keepalived servis durumu
+  ansible.builtin.shell: |
+    set -o pipefail
+    state=$(systemctl is-active keepalived 2>/dev/null || echo "not-installed")
+    enabled=$(systemctl is-enabled keepalived 2>/dev/null || echo "not-installed")
+    pid=$(systemctl show -p MainPID keepalived 2>/dev/null | cut -d= -f2)
+    since=$(systemctl show -p ActiveEnterTimestamp keepalived 2>/dev/null | cut -d= -f2)
+    echo "state=$state enabled=$enabled pid=$pid since=$since"
+  register: _kp_svc
+  changed_when: false
+
+# ── VIP durumu ────────────────────────────────────────────────────────
+- name: VIP varlık kontrolü
+  ansible.builtin.shell: |
+    set -o pipefail
+    vip="{{ haproxy_vip | default('') }}"
+    if [ -z "$vip" ]; then
+      echo "vip_status=vip-not-configured"
+    elif ip addr show | grep -qF "inet $vip/"; then
+      iface=$(ip addr show | grep "inet $vip/" | awk '{print $NF}')
+      echo "vip_status=ACTIVE vip=$vip interface=$iface"
+    else
+      echo "vip_status=STANDBY vip=$vip"
+    fi
+  register: _kp_vip
+  changed_when: false
+
+# ── VRRP durum dosyası ────────────────────────────────────────────────
+- name: Keepalived VRRP state dosyası
+  ansible.builtin.shell: |
+    # /tmp adayı çıkarıldı: hiçbir yapılandırmamız oraya yazmaz;
+    # yerel bir kullanıcının koyduğu dosya raporu yanıltabilirdi.
+    for f in /var/run/keepalived.state /var/run/keepalived/keepalived.state; do
+      if [ -f "$f" ]; then cat "$f"; break; fi
+    done 2>/dev/null || echo "state-file-not-found"
+  register: _kp_state_file
+  changed_when: false
+  ignore_errors: true
+
+- name: Keepalived VRRP instance durumu (ip route)
+  ansible.builtin.shell: |
+    # VID / instance durumunu kernelden oku
+    echo "active_vips=$(ip addr | grep -c 'scope global secondary')"
+    ip addr show scope global | grep -E '^\s+inet ' | awk '{print "  "$2, $NF}'
+  register: _kp_vips
+  changed_when: false
+  ignore_errors: true
+
+# ── Keepalived yapılandırma özeti ─────────────────────────────────────
+- name: Keepalived yapılandırma özeti
+  ansible.builtin.shell: |
+    if [ -f /etc/keepalived/keepalived.conf ]; then
+      echo "vrrp_instances=$(grep -c 'vrrp_instance' /etc/keepalived/keepalived.conf)"
+      echo "vrrp_scripts=$(grep -c 'vrrp_script' /etc/keepalived/keepalived.conf)"
+      grep -E '^\s*(state|priority|virtual_ipaddress|interface|vrid|auth_type)' \
+        /etc/keepalived/keepalived.conf | head -20
+    else
+      echo "config-not-found"
+    fi
+  register: _kp_cfg
+  changed_when: false
+  ignore_errors: true
+
+# ── Keepalived log analizi ────────────────────────────────────────────
+- name: Keepalived hata ve VRRP geçiş logları (son {{ health_since_hours }} saat)
+  ansible.builtin.shell: |
+    _n={{ health_log_lines }}
+    journalctl -u keepalived --since "{{ health_since_hours }} hours ago" \
+      --no-pager -p warning -n "$_n" 2>/dev/null \
+      || grep -h 'keepalived' /var/log/messages /var/log/syslog 2>/dev/null \
+         | tail -"$_n" \
+      || echo "no-keepalived-logs"
+  register: _kp_errors
+  changed_when: false
+  ignore_errors: true
+
+- name: Keepalived VRRP geçiş olayları (son {{ health_since_hours }} saat)
+  ansible.builtin.shell: |
+    _n={{ health_log_lines }}
+    journalctl -u keepalived --since "{{ health_since_hours }} hours ago" \
+      --no-pager -n "$_n" \
+      -g "MASTER|BACKUP|FAULT|Transition|becoming|elected" 2>/dev/null \
+      || echo "no-vrrp-transitions"
+  register: _kp_transitions
+  changed_when: false
+  ignore_errors: true
+
+- name: Keepalived son 20 journal kaydı
+  ansible.builtin.shell: |
+    journalctl -u keepalived --no-pager -n 20 2>/dev/null || echo "no-journal"
+  register: _kp_recent
+  changed_when: false
+  ignore_errors: true
+
+# ── VIP erişilebilirlik testi ─────────────────────────────────────────
+- name: VIP ping testi
+  ansible.builtin.shell: |
+    vip="{{ haproxy_vip | default('') }}"
+    if [ -n "$vip" ]; then
+      if ping -c 2 -W 2 "$vip" >/dev/null 2>&1; then
+        echo "vip_ping=OK"
+      else
+        echo "vip_ping=FAIL"
+      fi
+    else
+      echo "vip_ping=not-configured"
+    fi
+  register: _kp_vip_ping
+  changed_when: false
+  ignore_errors: true

@@ -1,0 +1,71 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  tls  —  İç PKI: CA + düğüm sertifikaları üret (controller) ve dağıt (düğüm)
+#
+#  TEK ANAHTAR: infra_ssl_tls (vars.yml). Kapalıyken (disable) bu rol hiçbir
+#  şey yapmaz — mevcut şifresiz yapı hiç değişmeden kalır.
+#
+#  Akış:
+#    1) generate.yml  → controller'da (localhost) iç CA + her düğüm için
+#       ECDSA sertifika üretir. CA özel anahtarı controller'dan ÇIKMAZ.
+#       Yalnızca tls_cert_source == 'generated' iken. 'provided' modunda
+#       operatör sertifikaları tls_local_dir'e önceden koymuş olmalıdır.
+#    2) distribute.yml → her düğüme (etcd/patroni veya haproxy/pgbouncer)
+#       ilgili sertifikaları doğru sahiplik ve izinlerle kopyalar.
+#
+#  NOT: Bu rol servis YENIDEN BASLATMAZ. Sertifika degisince isleyiciler
+#  yalniz cevrimici yeniden yukleme yapar (bkz. handlers/main.yml):
+#  PostgreSQL, HAProxy, PgBouncer ve Patroni REST. etcd dosyayi baglanti
+#  basina okur. infra_ssl_tls yalniz KURULUMDA secilir: calisan kumede
+#  degistirilemez (etcd rolundeki sema kilidi durdurur; test kumesinde
+#  gecis etcd cogunlugunu dusurdu).
+#  Bilincli yenileme: --tags tls -e tls_yenile=true
+# =====================================================================
+
+- name: "TLS kapalı → sertifika işlemleri atlanıyor (infra_ssl_tls={{ infra_ssl_tls }})"
+  ansible.builtin.debug:
+    msg: >-
+      infra_ssl_tls='{{ infra_ssl_tls }}' → TLS devre dışı.
+      Etkinleştirmek için vars.yml'de infra_ssl_tls: enable yapın.
+  when: not (infra_tls_enabled | bool)
+  run_once: true
+
+- name: Sertifikaları üret (controller — iç CA)
+  ansible.builtin.import_tasks: generate.yml
+  when:
+    - infra_tls_enabled | bool
+    - tls_cert_source == 'generated'
+
+- name: "provided modunda gerekli sertifika dosyaları mevcut mu?"
+  ansible.builtin.stat:
+    path: "{{ tls_local_dir }}/{{ item }}"
+  loop:
+    - ca.crt
+    - "{{ inventory_hostname }}.crt"
+    - "{{ inventory_hostname }}.key"
+  register: _tls_provided_stat
+  delegate_to: localhost
+  when:
+    - infra_tls_enabled | bool
+    - tls_cert_source == 'provided'
+
+- name: "provided modunda eksik sertifika → anlamlı hata"
+  ansible.builtin.assert:
+    that: item.stat.exists
+    fail_msg: >-
+      tls_cert_source=provided seçildi ama '{{ item.item }}' bulunamadı
+      ({{ tls_local_dir }}/). Kurumsal CA imzalı sertifikaları şu adlarla
+      bu dizine koyun: ca.crt, <inventory_hostname>.crt, <inventory_hostname>.key
+      (ve haproxy düğümleri için <inventory_hostname>.pem = key+cert birleşik).
+  loop: "{{ _tls_provided_stat.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when:
+    - infra_tls_enabled | bool
+    - tls_cert_source == 'provided'
+
+- name: Sertifikaları düğümlere dağıt
+  ansible.builtin.import_tasks: distribute.yml
+  when: infra_tls_enabled | bool

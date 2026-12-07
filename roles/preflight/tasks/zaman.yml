@@ -1,0 +1,168 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  preflight — ZAMAN kontrolleri
+#  Hedef: all:!localhost
+#
+#  NEDEN kurulumdan ÖNCE: saat, bu mimaride üç yerde doğrudan
+#  belirleyicidir ve hatası kurulumdan SAATLER sonra, anlaşılmaz
+#  belirtilerle ortaya çıkar:
+#    1) etcd akranlar arası "high clock drift" uyarısı verir, uçuk
+#       sapmada raft oturumları/leader kiralamaları bozulur.
+#    2) Patroni ttl/loop_wait mantığı ve gözcü (watchdog) besleme
+#       penceresi saat sıçramasına duyarlıdır: büyük bir saat adımı
+#       lideri sıfırlatabilir.
+#    3) TLS sertifikaları notBefore/notAfter ile üretilir: saati ileri/
+#       geri düğümde sertifika "henüz geçerli değil" olur; hata
+#       sertifikada değil saattedir.
+#
+#  Bu dosya yalnız ÖLÇER ve karar verir; hiçbir şey DEĞİŞTİRMEZ.
+#  Düzeltme `chrony` rolünün işidir (lider koruması ile).
+#
+#  Eşikler (inventory/group_vars/all/vars.yml ile değiştirilebilir):
+#    preflight_saat_sapma_max_sn   düğümler arası kabul edilen en büyük fark
+#    preflight_saat_offset_uyari_sn chronyd sapması için uyarı eşiği
+# =====================================================================
+
+- name: Zaman durumu — ölçüm (değişiklik yapmaz)
+  ansible.builtin.shell: |
+    set -o pipefail
+    # Epoch: düğümler arası farkı hesaplamak için (ns çözünürlük gerekmez).
+    echo "epoch=$(date +%s)"
+    echo "tz=$(timedatectl show -p Timezone --value 2>/dev/null || echo bilinmiyor)"
+    echo "ntp_senkron=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo bilinmiyor)"
+    # RTC yerel saatte tutuluyorsa: rtcsync ile cekirdek RTC alanina UTC
+    # yazar, kullanici alani yerel sanar; her acilista saat adimi olusur.
+    # (Kabuk blogunda KESME ISARETI kullanilmaz: ansible argüman ayiricisi
+    #  dengesiz tirnak sanip koşumu durdurur.)
+    echo "rtc_yerel=$(timedatectl show -p LocalRTC --value 2>/dev/null || echo bilinmiyor)"
+    # leapsectz right/UTC ancak bu dosya varsa iş görür (tzdata).
+    echo "right_utc=$(test -e /usr/share/zoneinfo/right/UTC && echo var || echo yok)"
+    # Etkin saat düzenleyiciler — TEK olmalı (chronyd).
+    DUZ=""
+    for b in chronyd systemd-timesyncd ntpd; do
+      systemctl is-active --quiet "$b" 2>/dev/null && DUZ="$DUZ $b"
+    done
+    # Centrify/AD istemcisi de saat düzenler.
+    systemctl is-active --quiet centrifydc 2>/dev/null && DUZ="$DUZ centrifydc"
+    echo "duzenleyiciler=${DUZ:-yok}"
+    # qemu-guest-agent guest-set-time yeteneği hipervizörün saati ezmesine
+    # izin verir. Karar chrony rolündeki ile AYNI mantıktadır (üç yol):
+    #   izin listesinde VAR            -> IZINLI (risk)
+    #   engelleme listesinde VAR       -> engelli
+    #   izin listesi var, icinde YOK   -> engelli (fiilen)
+    #   hicbiri                        -> tanimsiz (RPC suzgeci yok, risk)
+    if systemctl is-active --quiet qemu-guest-agent 2>/dev/null; then
+      if grep -q 'allow-rpcs=.*guest-set-time' /etc/sysconfig/qemu-ga 2>/dev/null; then
+        echo "qemu_ga_settime=IZINLI"
+      elif grep -q 'block-rpcs=.*guest-set-time' /etc/sysconfig/qemu-ga 2>/dev/null; then
+        echo "qemu_ga_settime=engelli"
+      elif grep -q 'allow-rpcs=' /etc/sysconfig/qemu-ga 2>/dev/null; then
+        echo "qemu_ga_settime=engelli"
+      else
+        echo "qemu_ga_settime=TANIMSIZ"
+      fi
+    else
+      echo "qemu_ga_settime=ajan-yok"
+    fi
+    # chronyd çalışıyorsa sapma ve kaynak durumu.
+    if command -v chronyc >/dev/null 2>&1 && systemctl is-active --quiet chronyd 2>/dev/null; then
+      T=$(chronyc -n tracking 2>/dev/null)
+      echo "leap=$(printf '%s\n' "$T" | awk -F': *' '/Leap status/{print $2}')"
+      echo "offset=$(printf '%s\n' "$T" | awk -F': *' '/Last offset/{print $2+0}')"
+      echo "secili_kaynak=$(chronyc -n sources 2>/dev/null | grep -c '^\^\*')"
+    else
+      echo "leap=chronyd-yok"
+      echo "offset=0"
+      echo "secili_kaynak=0"
+    fi
+  register: _zaman_ham
+  changed_when: false
+  check_mode: false
+
+- name: Zaman verisini ayrıştır
+  ansible.builtin.set_fact:
+    _zaman: >-
+      {{ dict(_zaman_ham.stdout_lines | map('split', '=', 1) | map('map', 'trim') | list) }}
+
+# --- 1) Düğümler arası saat farkı (controller'a değil, BİRBİRİNE göre) ---
+# Controller'ın saati referans DEĞİLDİR (kurulum bilgisayarı olabilir);
+# kümenin kendi içinde tutarlı olması gerekir.
+- name: "ZAMAN-01: düğümler arası saat farkı"
+  ansible.builtin.assert:
+    that:
+      - (_zaman_epochlar | max | int) - (_zaman_epochlar | min | int)
+        <= (preflight_saat_sapma_max_sn | default(5) | int)
+    fail_msg: >-
+      Düğümler arasındaki saat farkı
+      {{ (_zaman_epochlar | max | int) - (_zaman_epochlar | min | int) }} sn
+      (kabul edilen en fazla {{ preflight_saat_sapma_max_sn | default(5) }} sn).
+      Bu farkla kurulmak: etcd 'high clock drift' uyarısı, Patroni ttl/gözcü
+      penceresinde kayma ve TLS sertifikalarında 'henüz geçerli değil'
+      hatası demektir. Önce zaman kaynağını düzeltin
+      (chronyd + tek düzenleyici), sonra kuruluma başlayın.
+    success_msg: >-
+      Saat farkı {{ (_zaman_epochlar | max | int) - (_zaman_epochlar | min | int) }} sn
+      (en fazla {{ preflight_saat_sapma_max_sn | default(5) }} sn)
+  vars:
+    _zaman_epochlar: >-
+      {{ ansible_play_hosts | map('extract', hostvars)
+         | map(attribute='_zaman.epoch', default=0) | list }}
+  run_once: true
+  when: preflight_saat_check | default(true) | bool
+
+# --- 2) Tek saat düzenleyici ilkesi ---
+# İki düzenleyici birbirinin düzeltmesini bozar; habersiz saat
+# adımının zeminini hazırlayan koşul budur.
+- name: "ZAMAN-02: birden fazla saat düzenleyici etkin mi"
+  ansible.builtin.assert:
+    that:
+      - (_zaman.duzenleyiciler | default('yok')).split() | length <= 1
+    fail_msg: >-
+      {{ inventory_hostname }} üzerinde birden fazla saat düzenleyici etkin:
+      {{ _zaman.duzenleyiciler }}. Tek düzenleyici ilkesi gereği yalnız
+      chronyd kalmalıdır (diğerleri durdurulup maskelenir).
+    success_msg: >-
+      Saat düzenleyici: {{ _zaman.duzenleyiciler | default('yok') }}
+  when: preflight_saat_check | default(true) | bool
+
+# --- 3) Bilgi/uyarı satırları (kurulumu DURDURMAZ) ---
+# chronyd henüz kurulu olmayabilir: `chrony` rolü kuracak. Burada amaç
+# operatörün durumu kurulum ÖNCESİNDE görmesidir.
+- name: "ZAMAN-03: senkron ve sapma durumu (bilgi)"
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: tz={{ _zaman.tz | default('?') }} ·
+      ntp_senkron={{ _zaman.ntp_senkron | default('?') }} ·
+      leap={{ _zaman.leap | default('?') }} ·
+      offset={{ _zaman.offset | default('?') }} sn ·
+      secili_kaynak={{ _zaman.secili_kaynak | default('0') }} ·
+      qemu_ga_settime={{ _zaman.qemu_ga_settime | default('?') }} ·
+      rtc={{ 'YEREL' if (_zaman.rtc_yerel | default('no')) in ['yes', '1', 'true'] else 'UTC' }}
+      {{ '· UYARI: RTC yerel saatte — her açılışta saat adımı üretir; chrony rolü UTC yapacak'
+         if (_zaman.rtc_yerel | default('no')) in ['yes', '1', 'true'] else '' }}
+      {{ '· UYARI: /usr/share/zoneinfo/right/UTC yok — leapsectz etkisiz (tzdata kurun)'
+         if (_zaman.right_utc | default('var')) == 'yok' else '' }}
+      {{ '· UYARI: sapma eşiğin üstünde'
+         if ((_zaman.offset | default(0) | float) | abs)
+            > (preflight_saat_offset_uyari_sn | default(1.0) | float) else '' }}
+      {{ '· UYARI: qemu-ga guest-set-time izinli/süzgeçsiz — hipervizör saati ezebilir; chrony rolü kapatacak'
+         if (_zaman.qemu_ga_settime | default('')) in ['IZINLI', 'TANIMSIZ'] else '' }}
+      {{ '· NOT: chronyd henüz yok, chrony rolü kuracak'
+         if (_zaman.leap | default('')) == 'chronyd-yok' else '' }}
+  when: preflight_saat_check | default(true) | bool
+
+# --- 4) Saat dilimi tutarlılığı (bilgi) ---
+- name: "ZAMAN-04: saat dilimi tutarlılığı (bilgi)"
+  ansible.builtin.debug:
+    msg: >-
+      Saat dilimleri: {{ _tz_kumesi | join(', ') }}
+      {{ '— TEK saat dilimi (tutarlı)' if _tz_kumesi | length == 1
+         else '— FARKLI saat dilimleri var; timezone rolü system_timezone ile hizalayacak' }}
+  vars:
+    _tz_kumesi: >-
+      {{ ansible_play_hosts | map('extract', hostvars)
+         | map(attribute='_zaman.tz', default='?') | list | unique }}
+  run_once: true
+  when: preflight_saat_check | default(true) | bool

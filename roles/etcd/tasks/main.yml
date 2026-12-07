@@ -1,0 +1,314 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  etcd  —  3 düğümlü DCS (cluster ağı üzerinden)  — v1.0
+# =====================================================================
+
+- name: /etc/etcd dizini
+  ansible.builtin.file:
+    path: /etc/etcd
+    state: directory
+    owner: etcd
+    group: etcd
+    mode: "0750"
+
+- name: /var/lib/etcd veri dizini
+  ansible.builtin.file:
+    path: /var/lib/etcd
+    state: directory
+    owner: etcd
+    group: etcd
+    mode: "0700"
+
+# ── initial-cluster-state kararı ─────────────────────────────────────
+# Kurulu bir kümede 'new' bırakılmamalıdır. Veri dizini sağlamken
+# etcd bu parametreyi yok sayar — risk VERİ DİZİNİ KAYBI senaryosundadır:
+# 'new' ile açılan düğüm mevcut kümeye katılmak yerine yeni küme
+# bootstrap etmeye çalışır. Karar CANLI DURUMDAN türetilir:
+#   • küme erişilebilir (herhangi bir üye sağlıklı)  → existing
+#   • yerel üye dizini var (küme kurulu ama kapalı)  → existing
+#   • ikisi de yok (sıfırdan kurulum / tam sıfırlama)      → new
+# Böylece taze kurulum 'new', mevcut küme 'existing' alır; VM sıfırlama
+# sonrası kendiliğinden 'new'e döner (idempotent).
+- name: "etcd — initial-cluster-state tespiti (canlı durumdan)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    DURUM=new
+    if command -v etcdctl >/dev/null 2>&1; then
+      for ep in {{ nodes | map(attribute='cluster_ip') | join(' ') }}; do
+        if timeout 5 etcdctl --endpoints={{ etcd_scheme }}://${ep}:2379 \
+             {{ etcdctl_tls_flags }} endpoint health >/dev/null 2>&1; then
+          DURUM=existing
+          break
+        fi
+      done
+    fi
+    if [ "$DURUM" = "new" ] && [ -d /var/lib/etcd/member ]; then
+      DURUM=existing
+    fi
+    echo "$DURUM"
+  register: _etcd_state_probe
+  changed_when: false
+  check_mode: false
+
+- name: "etcd — küme durumu (initial-cluster-state)"
+  ansible.builtin.set_fact:
+    etcd_initial_cluster_state: "{{ _etcd_state_probe.stdout | trim }}"
+
+# Sema kilidi: calisan bir etcd uyesinde http ile https arasinda gecis
+# YAPILMAZ. Uyeler sirayla yeniden baslatilirken yeni semayla acilan uye,
+# eski semayla calisan eslerine ulasamaz; cogunluk kaybolur. Test kumesinde
+# goruldu (2026-12-08): infra_ssl_tls calisan kumede degistirildiginde ikinci
+# uyenin yeniden baslatilmasiyla etcd cogunlugu dustu, yazma yaklasik 6 dakika
+# kesildi. Bu denetim etcd_saglik_kapisi ile KAPATILAMAZ. Yuk: bir grep.
+- name: "etcd - şema kilidi (çalışan üyede http/https geçişi yapılmaz)"
+  ansible.builtin.shell: |
+    systemctl is-active --quiet etcd || { echo "ATLANDI: yerel etcd calismiyor"; exit 0; }
+    [ -r /etc/etcd/etcd.conf ] || { echo "ATLANDI: etcd.conf yok"; exit 0; }
+    if grep -q '^listen-peer-urls: *{{ etcd_scheme }}://' /etc/etcd/etcd.conf; then
+      echo "TAMAM: sema ayni ({{ etcd_scheme }})"
+      exit 0
+    fi
+    echo "DURDU: calisan etcd uyesinin semasi hedeften ({{ etcd_scheme }}) farkli."
+    echo "infra_ssl_tls calisan kumede degistirilemez; hicbir dosya degistirilmedi."
+    exit 1
+  register: _etcd_sema
+  changed_when: false
+  check_mode: false
+
+# Saglik kapisi (calisan kumede): bu dugumde etcd calisiyorsa ve uc
+# noktalarin TAMAMI saglikli degilse hicbir dosya degistirilmez. Neden: dosya
+# degisirse "restart etcd" isleyicisi uyeleri sirayla yeniden baslatir; bir uye
+# zaten saglıksizken ikinci uyenin yeniden baslatilmasi cogunlugu dusurur.
+# Yerel etcd calismiyorsa kapi uygulanmaz (ilk kurulum ve durmus uyenin
+# baslatilmasi engellenmez). Yuk: tek etcdctl cagrisi, en cok 5 sn.
+# Kapatmak icin (yalniz bilerek): -e etcd_saglik_kapisi=false
+- name: "etcd - sağlık kapısı (çalışan üyede tüm uç noktalar sağlıklı olmalı)"
+  ansible.builtin.shell: |
+    if ! systemctl is-active --quiet etcd; then
+      echo "ATLANDI: yerel etcd calismiyor"
+      exit 0
+    fi
+    etcdctl --endpoints={{ etcd_client_endpoints }} {{ etcdctl_tls_flags }} \
+      --command-timeout=5s endpoint health 2>&1
+  register: _etcd_kapi
+  changed_when: false
+  check_mode: false
+  when: etcd_saglik_kapisi | default(true) | bool
+
+- name: etcd.conf yapılandır
+  ansible.builtin.template:
+    src: etcd.conf.j2
+    dest: /etc/etcd/etcd.conf
+    owner: etcd
+    group: etcd
+    mode: "0640"
+    # etcd.conf YAML'dir; yazımdan önce sözdizimi doğrula (bozuk
+    # Jinja render'ı servisi düşürmesin).
+    validate: python3 -c "import yaml; yaml.safe_load(open('%s'))"
+  register: _etcd_conf
+
+# Paket servis birimi config dosyasını kullanmayabilir;
+# drop-in override ile /etc/etcd/etcd.conf'un kullanımını garantile.
+- name: etcd systemd override dizini
+  ansible.builtin.file:
+    path: /etc/systemd/system/etcd.service.d
+    state: directory
+    mode: "0755"
+
+- name: etcd systemd override — config dosyasını kullan
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/etcd.service.d/override.conf
+    content: |
+      [Service]
+      # EnvironmentFile= (boş değer) paketin varsayılan EnvironmentFile direktifini
+      # sıfırlar. Aksi hâlde systemd /etc/etcd/etcd.conf'u KEY=VALUE formatında
+      # okumaya çalışır; ancak YAML "initial-cluster:" sözdizimi geçersizdir ve
+      # journald'da LOG_ERR mesajı üretir. etcd, config dosyasını doğrudan
+      # --config-file ile yüklediğinden bu bir işlevsel sorun değildir —
+      # ancak sağlık raporlarında yanıltıcı hata görünmesini önler.
+      EnvironmentFile=
+      ExecStart=
+      ExecStart=/usr/bin/etcd --config-file /etc/etcd/etcd.conf
+    mode: "0644"
+  register: _etcd_override
+  notify:
+    - reload systemd
+
+# Yeniden baslatma isareti: yapilandirma degistiginde /run altina bir isaret
+# dosyasi birakilir; isleyici uyeyi saglikli yeniden baslatinca siler.
+# Isleyici bir uyede durursa (saglik kapisi) dosya diskte yeni, surec eski
+# kalir ve sonraki kosuda sablon "degisiklik yok" der; isaret sayesinde
+# isleyici sonraki kosuda yeniden bildirilir. /run yeniden baslatmada
+# temizlenir: dugum yeniden basladiysa etcd zaten yeni dosyayla acilmistir.
+- name: etcd - yeniden başlatma bekliyor işareti (yapılandırma değişti)
+  ansible.builtin.file:
+    path: /run/etcd-yeniden-baslatma-bekliyor
+    state: touch
+    owner: root
+    group: root
+    mode: "0600"
+  when: _etcd_conf is changed or _etcd_override is changed
+
+- name: etcd - bekleyen yeniden başlatma var mı
+  ansible.builtin.stat:
+    path: /run/etcd-yeniden-baslatma-bekliyor
+  register: _etcd_bekleyen
+
+- name: etcd - bekleyen yeniden başlatmayı işleyiciye bildir
+  ansible.builtin.debug:
+    msg: "etcd yapılandırması değişti; üye sırası gelince yeniden başlatılacak"
+  changed_when: true
+  notify: restart etcd
+  when: _etcd_bekleyen.stat.exists
+
+- name: Tetiklenen handler'ları uygula (daemon-reload önce)
+  ansible.builtin.meta: flush_handlers
+
+# Tüm düğümlerde aynı adımda başlat → peer'ler birbirini bulur.
+- name: etcd başlat ve etkinleştir
+  ansible.builtin.service:
+    name: etcd
+    state: started
+    enabled: true
+
+- name: etcd küme sağlığını doğrula
+  ansible.builtin.command: >-
+    etcdctl
+    --endpoints={{ etcd_client_endpoints }}
+    {{ etcdctl_tls_flags }}
+    endpoint health
+  register: _health
+  until: _health.rc == 0
+  retries: 15
+  delay: 8
+  changed_when: false
+  run_once: true
+
+# ── (devamı) bootstrap sonrası 'new' → 'existing' sabitleme ──────────
+# Küme sağlıklı olduğuna göre bootstrap tamamlandı. Dosya ŞİMDİ düzeltilir
+# (yalnız dosya; servis yeniden BAŞLATILMAZ — parametre yalnız ilk
+# açılışta okunur).
+# Böylece düzeltme İLK koşumda yakınsar; ikinci koşumda şablon zaten
+# 'existing' üretir ve changed=0 korunur (idempotency hedefi).
+- name: "etcd — initial-cluster-state 'existing' olarak sabitle (bootstrap sonrası)"
+  ansible.builtin.replace:
+    path: /etc/etcd/etcd.conf
+    regexp: '^initial-cluster-state: .*$'
+    replace: 'initial-cluster-state: existing'
+  when: (etcd_initial_cluster_state | default('new')) == 'new'
+
+# /backup etcd snapshot dizini
+- name: /backup dizini oluştur (etcd snapshot)
+  ansible.builtin.file:
+    path: /backup
+    state: directory
+    owner: etcd
+    group: etcd
+    mode: "0750"
+
+# etcd snapshot yedekleme: her gün 04:00, 14 günden eski dosyaları sil.
+# KRİTİK: 'etcdctl snapshot save' TEK
+# endpoint ister — çoklu endpoint verilirse "snapshot must be requested to
+# one selected node, not multiple" hatasıyla HER GÜN sessizce başarısız olur
+# (çıktı yalnız /var/spool/mail/etcd'ye düşer). Her düğüm KENDİ yerel
+# endpoint'inden snapshot alır → 3 düğümde 3 bağımsız günlük kopya (DR artısı).
+# 04:00 + [0..119] dk sunucuya özgü sabit kaydırma
+# (yuk_sunucu_ozet) — tüm kümelerin snapshot'ı aynı dakikada değil.
+- name: etcd snapshot yedekleme cron (04:00-05:59, sunucuya özgü)
+  ansible.builtin.cron:
+    name: etcd-snapshot-backup
+    # İşe özgü tuzlu özet (AIDE ile aynı dakikaya düşmesin)
+    minute: "{{ (yuk_sunucu_ozet_etcd | int % 120) % 60 }}"
+    hour: "{{ 4 + (yuk_sunucu_ozet_etcd | int % 120) // 60 }}"
+    user: etcd
+    job: >-
+      etcdctl
+      --endpoints={{ etcd_scheme }}://{{ node_cluster_ip }}:2379
+      {{ etcdctl_tls_flags }}
+      snapshot save /backup/etcd-$(date +\%F).db
+      && find /backup -name 'etcd-*.db' -mtime +14 -delete
+
+# Gün-0 DCS yedeği: ilk cron 04:00'e
+# kadar /backup boş kalır — kurulum ile ilk yedek arasında DCS korumasız
+# pencere oluşur (ETCD-06). Taze kurulumda hemen bir snapshot alınır;
+# dosya varsa atlanır (idempotent).
+- name: İlk etcd snapshot (taze kurulumda — /backup boşsa)
+  ansible.builtin.shell: |
+    set -o pipefail
+    ls /backup/etcd-*.db >/dev/null 2>&1 && { echo "snapshot-zaten-var"; exit 0; }
+    su -s /bin/bash etcd -c "etcdctl \
+      --endpoints={{ etcd_scheme }}://{{ node_cluster_ip }}:2379 \
+      {{ etcdctl_tls_flags }} \
+      snapshot save /backup/etcd-$(date +%F).db" >/dev/null 2>&1 \
+      && echo "gun-0-snapshot-alindi" || { echo "snapshot-alinamadi"; exit 1; }
+  register: _etcd_snap0
+  changed_when: "'gun-0-snapshot-alindi' in _etcd_snap0.stdout"
+
+# ── Haftalık zamanlı DEFRAG (sağlık-korumalı) ────────────────────────
+# Compaction (auto-compaction-retention) mantıksal geçmişi siler; fiziksel
+# alan yalnız defrag ile geri döner. Script: tüm endpoint'ler healthy
+# değilse ÇALIŞMAZ; yalnız YEREL endpoint defrag edilir; düğümler timer
+# saatinde 20dk kaydırma ile sıralanır → quorum hiçbir anda riske girmez.
+- name: etcd-defrag script
+  ansible.builtin.template:
+    src: etcd-defrag.sh.j2
+    dest: /usr/local/sbin/etcd-defrag.sh
+    owner: root
+    group: root
+    mode: "0750"
+  when: etcd_defrag_enabled | default(true) | bool
+
+- name: etcd-defrag systemd service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/etcd-defrag.service
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=etcd haftalik defrag (saglik-korumali, yalniz yerel endpoint)
+      After=etcd.service
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/etcd-defrag.sh
+  when: etcd_defrag_enabled | default(true) | bool
+
+- name: etcd-defrag dakikası (taban + küme kaydırması + düğüm dizini × 20)
+  ansible.builtin.set_fact:
+    _etcd_defrag_dk: >-
+      {{ (etcd_defrag_calendar_base_hour | default(5) | int) * 60
+         + (yuk_kume_ozet | int % 120)
+         + ((nodes | map(attribute='name') | list).index(node_name) * 20
+            if node_name in (nodes | map(attribute='name') | list) else 0) }}
+  when: etcd_defrag_enabled | default(true) | bool
+
+- name: etcd-defrag systemd timer (düğüm-sıralı haftalık)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/etcd-defrag.timer
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=etcd haftalik defrag zamanlayicisi
+      [Timer]
+      OnCalendar=Sun *-*-* {{ '%02d:%02d' | format((_etcd_defrag_dk | int) // 60, (_etcd_defrag_dk | int) % 60) }}:00
+      Persistent=false
+      [Install]
+      WantedBy=timers.target
+  register: _etcd_defrag_timer
+  when: etcd_defrag_enabled | default(true) | bool
+
+- name: etcd-defrag timer etkinleştir
+  ansible.builtin.systemd:
+    name: etcd-defrag.timer
+    enabled: true
+    state: started
+    daemon_reload: "{{ _etcd_defrag_timer is changed }}"
+  when: etcd_defrag_enabled | default(true) | bool
+
+- name: etcd-defrag timer kapalıysa kaldır (yakınsama)
+  ansible.builtin.systemd:
+    name: etcd-defrag.timer
+    enabled: false
+    state: stopped
+  failed_when: false
+  when: not (etcd_defrag_enabled | default(true) | bool)

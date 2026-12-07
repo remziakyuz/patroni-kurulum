@@ -1,0 +1,60 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# PSI (Pressure Stall Information) — KB 5211481.
+# RHEL 8.1+ destekler, VARSAYILAN KAPALI; açmak için çekirdek komut
+# satırına psi=1 eklenir ve REBOOT gerekir. Bu rol reboot ETMEZ:
+# parametreyi kalıcı yazar ve gerekliliği işaretler; yeniden başlatma
+# 03-security'nin koşullu reboot aşamasında (canlı ≠ istenen) yapılır.
+
+- name: PSI canlı durumu (/proc/pressure)
+  ansible.builtin.stat:
+    path: /proc/pressure/cpu
+  register: _psi_canli
+
+- name: Çekirdek komut satırında psi=1 var mı? (yapılandırılmış)
+  ansible.builtin.shell: |
+    set -o pipefail
+    if ! command -v grubby >/dev/null 2>&1; then
+      echo "grubby-yok"
+      exit 0
+    fi
+    if grubby --info=ALL 2>/dev/null | grep -E "^args=" | grep -q "psi=1"; then
+      echo "yapilandirilmis"
+    else
+      echo "eksik"
+    fi
+  register: _psi_cmdline
+  changed_when: false
+  check_mode: false
+
+- name: "psi=1 çekirdek parametresini ekle (tüm çekirdekler)"
+  ansible.builtin.command: grubby --update-kernel=ALL --args=psi=1
+  when: (_psi_cmdline.stdout | trim) == 'eksik'
+  register: _psi_grubby
+
+- name: "PSI reboot işareti ({{ kernel_tune_psi_marker }})"
+  ansible.builtin.copy:
+    dest: "{{ kernel_tune_psi_marker }}"
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      psi=1 cekirdek parametresi yazildi, /proc/pressure henuz YOK.
+      Etkinlesmesi icin yeniden baslatma gerekir (KB 5211481).
+      Bu dosya tmpfs'tedir; reboot sonrasi kendiliginden kaybolur.
+  when:
+    - not _psi_canli.stat.exists
+    - (_psi_cmdline.stdout | trim) != 'grubby-yok'
+
+- name: "PSI durumu"
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'PSI ETKİN — /proc/pressure/{cpu,memory,io} mevcut'
+         if _psi_canli.stat.exists
+         else ('PSI parametresi yazıldı (psi=1) ancak HENÜZ ETKİN DEĞİL —
+               yeniden başlatma gerekiyor. 03-security koşullu reboot
+               aşaması bunu üstlenir; tek başına koşuyorsanız düğümü
+               bakım penceresinde yeniden başlatın.'
+               if (_psi_cmdline.stdout | trim) != 'grubby-yok'
+               else 'grubby bulunamadı — PSI parametresi yazılamadı (elle: grubby --update-kernel=ALL --args=psi=1)') }}

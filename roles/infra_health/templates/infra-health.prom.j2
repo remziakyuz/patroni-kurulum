@@ -1,0 +1,48 @@
+# infra_health — Prometheus textfile collector çıktısı
+# node_exporter --collector.textfile.directory ile tüketilebilir.
+# Yalnızca güvenilir sayısal alanlar yayınlanır (string parse edilmez).
+# HELP patroni_ha_up Host sağlık raporuna yanıt verdi (her zaman 1)
+# TYPE patroni_ha_up gauge
+{% for h in prom_hosts %}
+patroni_ha_up{host="{{ h.hostname }}",group="{{ h.group }}"} 1
+{% endfor %}
+# HELP patroni_ha_memory_mb Toplam RAM (MB)
+# TYPE patroni_ha_memory_mb gauge
+{% for h in prom_hosts %}
+patroni_ha_memory_mb{host="{{ h.hostname }}"} {{ h.memory_mb | int }}
+{% endfor %}
+# HELP patroni_ha_cpu_count vCPU sayısı
+# TYPE patroni_ha_cpu_count gauge
+{% for h in prom_hosts %}
+patroni_ha_cpu_count{host="{{ h.hostname }}"} {{ h.cpu_count | int }}
+{% endfor %}
+# HELP patroni_ha_patroni_api_status Patroni REST /health HTTP kodu (200=sağlıklı)
+# TYPE patroni_ha_patroni_api_status gauge
+{% for h in prom_hosts if 'patroni' in h.group %}
+patroni_ha_patroni_api_status{host="{{ h.hostname }}"} {{ h.patroni_api_status | int }}
+{% endfor %}
+# HELP patroni_ha_replica_lsn_diff_bytes Replika replay LSN farkı (byte; 0=yakalanmış). Alarm önerisi: > 104857600 (100MB) → UYARI
+# TYPE patroni_ha_replica_lsn_diff_bytes gauge
+{% for h in prom_hosts if 'patroni' in h.group %}
+{% set _rl = (h.pg_repl_lag | default('')) %}
+{% if '|lsn_diff=' in _rl %}
+{% set _parts = _rl.split('|lsn_diff=') %}
+{% if _parts[1] | trim | regex_search('^-?[0-9]+$') %}
+patroni_ha_replica_lsn_diff_bytes{host="{{ h.hostname }}"} {{ _parts[1] | trim | int }}
+{% endif %}
+{% endif %}
+{% endfor %}
+# HELP patroni_ha_replica_replay_age_seconds Replikanın son replay zamanından bu yana geçen süre (boşta kümede büyür — tek başına alarm KAYNAĞI DEĞİL, lsn_diff ile birlikte değerlendirin)
+# TYPE patroni_ha_replica_replay_age_seconds gauge
+{% for h in prom_hosts if 'patroni' in h.group %}
+{% set _rl = (h.pg_repl_lag | default('')) %}
+{% if '|lsn_diff=' in _rl %}
+{% set _sec = _rl.split('|lsn_diff=')[0] | trim %}
+{% if _sec | regex_search('^[0-9]+(\.[0-9]+)?$') %}
+patroni_ha_replica_replay_age_seconds{host="{{ h.hostname }}"} {{ _sec }}
+{% endif %}
+{% endif %}
+{% endfor %}
+# HELP patroni_ha_report_timestamp Raporun üretildiği Unix zamanı
+# TYPE patroni_ha_report_timestamp gauge
+patroni_ha_report_timestamp {{ report_epoch }}

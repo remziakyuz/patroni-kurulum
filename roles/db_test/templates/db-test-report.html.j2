@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<title>DB Test Raporu — {{ ansible_date_time.date }}</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Segoe UI',Arial,sans-serif;font-size:14px;background:#f0f2f5;color:#222}
+header{background:linear-gradient(135deg,#1a2940 0%,#0d4f8c 100%);color:#fff;padding:24px 40px;display:flex;align-items:center;justify-content:space-between}
+header h1{font-size:20px;font-weight:600}
+header h1 span{display:block;font-size:12px;font-weight:400;opacity:.75;margin-top:4px}
+.header-meta{text-align:right;font-size:12px;opacity:.85;line-height:1.8}
+.container{max-width:1100px;margin:0 auto;padding:24px 20px}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:22px}
+.card{background:#fff;border-radius:8px;padding:18px;box-shadow:0 1px 4px rgba(0,0,0,.08);text-align:center;border-top:4px solid #ddd}
+.card.blue{border-top-color:#3a7bd5}.card.green{border-top-color:#28a745}.card.orange{border-top-color:#fd7e14}.card.purple{border-top-color:#6f42c1}
+.card-val{font-size:32px;font-weight:700;line-height:1.1}
+.card.blue .card-val{color:#3a7bd5}.card.green .card-val{color:#28a745}.card.orange .card-val{color:#fd7e14}.card.purple .card-val{color:#6f42c1}
+.card-label{font-size:12px;color:#666;margin-top:5px;font-weight:500}
+.section{background:#fff;border-radius:8px;box-shadow:0 1px 4px rgba(0,0,0,.08);margin-bottom:20px;overflow:hidden}
+.section-header{background:#f7f9fc;border-bottom:2px solid #e2e8f0;padding:12px 20px}
+.section-header h2{font-size:14px;font-weight:600;color:#1a2940}
+.section-body{padding:18px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{background:#1a2940;color:#fff;padding:8px 12px;text-align:left;font-size:12px}
+td{padding:8px 12px;border-bottom:1px solid #eef0f3;vertical-align:top}
+tr:nth-child(even) td{background:#fafbfc}
+.badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600}
+.badge.ok{background:#d4edda;color:#155724}
+.badge.warn{background:#fff3cd;color:#856404}
+.badge.info{background:#d1ecf1;color:#0c5460}
+pre{background:#1a1a2e;color:#e0e0e0;padding:14px;border-radius:6px;font-size:11px;line-height:1.6;overflow-x:auto;white-space:pre-wrap;word-break:break-all}
+footer{text-align:center;color:#999;font-size:11px;padding:14px}
+.two-col{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>pgbench — HAProxy DB Test Raporu
+      <span>Patroni HA Kümesi | pgbench scale={{ db_test_scale }} (~{{ db_test_scale | int * 16 }}MB)</span>
+    </h1>
+  </div>
+  <div class="header-meta">
+    <div><strong>Tarih:</strong> {{ ansible_date_time.date }} {{ ansible_date_time.time }}</div>
+    <div><strong>Test sunucusu:</strong> {{ inventory_hostname }}</div>
+    <div><strong>HAProxy VIP:</strong> {{ db_test_haproxy_host }}</div>
+    <div><strong>Yük (PgBouncer):</strong> yazma {{ db_test_load_write_port }} / okuma {{ db_test_load_read_port }} | <strong>Yönetim (doğrudan):</strong> {{ db_test_write_port }}</div>
+  </div>
+</header>
+
+<div class="container">
+
+{% set write_out = (_pgbench_write.stdout + _pgbench_write.stderr) %}
+{% set read_out  = (_pgbench_read.stdout  + _pgbench_read.stderr)  %}
+
+{% set write_tps_line = write_out | regex_search('tps = ([0-9.]+) \\(without', '\\1') %}
+{% set read_tps_line  = read_out  | regex_search('tps = ([0-9.]+) \\(without', '\\1') %}
+{% set write_lat_line = write_out | regex_search('latency average = ([0-9.]+)', '\\1') %}
+{% set read_lat_line  = read_out  | regex_search('latency average = ([0-9.]+)', '\\1') %}
+
+{% set write_tps = write_tps_line[0] if write_tps_line else '—' %}
+{% set read_tps  = read_tps_line[0]  if read_tps_line  else '—' %}
+{% set write_lat = write_lat_line[0] if write_lat_line else '—' %}
+{% set read_lat  = read_lat_line[0]  if read_lat_line  else '—' %}
+
+<!-- KARTLAR -->
+<div class="cards">
+  <div class="card blue">
+    <div class="card-val">{{ _db_size.stdout | trim }}</div>
+    <div class="card-label">DB Boyutu</div>
+  </div>
+  <div class="card green">
+    <div class="card-val">{{ write_tps }}</div>
+    <div class="card-label">Yazma TPS</div>
+  </div>
+  <div class="card orange">
+    <div class="card-val">{{ read_tps }}</div>
+    <div class="card-label">Okuma TPS</div>
+  </div>
+  <div class="card purple">
+    <div class="card-val">{{ _cache_hit.stdout | trim }}%</div>
+    <div class="card-label">Cache Hit</div>
+  </div>
+</div>
+
+<!-- TEST PARAMETRELERİ -->
+<div class="section">
+  <div class="section-header"><h2>&#9881; Test Parametreleri</h2></div>
+  <div class="section-body">
+    <table>
+      <tr><th>Parametre</th><th>Değer</th><th>Açıklama</th></tr>
+      <tr><td>pgbench scale</td><td>{{ db_test_scale }}</td><td>~{{ db_test_scale | int * 16 }} MB veri</td></tr>
+      <tr><td>İstemci sayısı</td><td>{{ db_test_clients }}</td><td>Eş zamanlı bağlantı</td></tr>
+      <tr><td>Thread sayısı</td><td>{{ db_test_threads }}</td><td>Worker thread</td></tr>
+      <tr><td>Test süresi</td><td>{{ db_test_duration }}s</td><td>Her test için</td></tr>
+      <tr><td>Yazma yükü</td><td>{{ db_test_haproxy_host }}:{{ db_test_load_write_port }}</td><td>PgBouncer → HAProxy (yerel) → Patroni master</td></tr>
+      <tr><td>Okuma yükü</td><td>{{ db_test_haproxy_host }}:{{ db_test_load_read_port }}</td><td>PgBouncer → HAProxy (yerel) → Patroni replica (leastconn)</td></tr>
+      <tr><td>PostgreSQL</td><td>{{ _pg_version.stdout | trim | truncate(60) }}</td><td></td></tr>
+    </table>
+  </div>
+</div>
+
+<!-- YAZMA / OKUMA SONUÇLARI -->
+<div class="two-col" style="margin-bottom:20px">
+
+  <div class="section" style="margin:0">
+    <div class="section-header"><h2>&#9998; Yazma Testi (PgBouncer {{ db_test_load_write_port }} → master)</h2></div>
+    <div class="section-body">
+      <table>
+        <tr><th>Metrik</th><th>Değer</th></tr>
+        <tr><td>TPS (bağlantı hariç)</td><td><strong>{{ write_tps }}</strong></td></tr>
+        <tr><td>Ortalama gecikme</td><td>{{ write_lat }} ms</td></tr>
+        <tr><td>İstemci</td><td>{{ db_test_clients }}</td></tr>
+        <tr><td>Süre</td><td>{{ db_test_duration }}s</td></tr>
+      </table>
+      <pre style="margin-top:12px">{{ write_out | trim }}</pre>
+    </div>
+  </div>
+
+  <div class="section" style="margin:0">
+    <div class="section-header"><h2>&#128269; Okuma Testi (PgBouncer {{ db_test_load_read_port }} → replikalar)</h2></div>
+    <div class="section-body">
+      <table>
+        <tr><th>Metrik</th><th>Değer</th></tr>
+        <tr><td>TPS (bağlantı hariç)</td><td><strong>{{ read_tps }}</strong></td></tr>
+        <tr><td>Ortalama gecikme</td><td>{{ read_lat }} ms</td></tr>
+        <tr><td>İstemci</td><td>{{ db_test_clients }}</td></tr>
+        <tr><td>Süre</td><td>{{ db_test_duration }}s</td></tr>
+      </table>
+      <pre style="margin-top:12px">{{ read_out | trim }}</pre>
+    </div>
+  </div>
+
+</div>
+
+<!-- TABLO İSTATİSTİKLERİ -->
+<div class="section">
+  <div class="section-header"><h2>&#128202; Tablo İstatistikleri</h2></div>
+  <div class="section-body" style="padding:0">
+    <table>
+      <tr>
+        <th>Tablo</th><th>Satır</th><th>Boyut</th>
+        <th>Seq Scan</th><th>Idx Scan</th>
+        <th>INSERT</th><th>UPDATE</th><th>DELETE</th>
+      </tr>
+{% for line in _tbl_stats.stdout_lines %}
+{% if line | trim != '' %}
+{% set cols = line.split('|') %}
+      <tr>
+        <td><code>{{ cols[0] }}</code></td>
+        <td>{{ cols[1] | default('') }}</td>
+        <td>{{ cols[2] | default('') }}</td>
+        <td>{{ cols[3] | default('') }}</td>
+        <td>{{ cols[4] | default('') }}</td>
+        <td>{{ cols[5] | default('') }}</td>
+        <td>{{ cols[6] | default('') }}</td>
+        <td>{{ cols[7] | default('') }}</td>
+      </tr>
+{% endif %}
+{% endfor %}
+    </table>
+  </div>
+</div>
+
+<!-- REPLIKASYON DURUMU -->
+<div class="section">
+  <div class="section-header"><h2>&#128257; Replikasyon Durumu</h2></div>
+  <div class="section-body" style="padding:0">
+    <table>
+      <tr><th>Replica</th><th>State</th><th>Write Lag</th><th>Replay Lag</th><th>Sync State</th></tr>
+{% for line in _repl_detail.stdout_lines %}
+{% if line | trim != '' %}
+{% set cols = line.split('|') %}
+      <tr>
+        <td>{{ cols[0] | default('') }}</td>
+        <td><span class="badge {{ 'ok' if cols[1]|default('')=='streaming' else 'warn' }}">{{ cols[1] | default('') }}</span></td>
+        <td>{{ cols[2] | default('0') }}</td>
+        <td>{{ cols[3] | default('0') }}</td>
+        <td>{{ cols[4] | default('') }}</td>
+      </tr>
+{% endif %}
+{% endfor %}
+{% if _repl_detail.stdout | trim == '' %}
+      <tr><td colspan="5" style="color:#888;text-align:center">Replikasyon verisi bulunamadı</td></tr>
+{% endif %}
+    </table>
+  </div>
+</div>
+
+<!-- HAProxy BAĞLANTI BİLGİSİ -->
+<div class="section">
+  <div class="section-header"><h2>&#128260; HAProxy Bağlantı Özeti</h2></div>
+  <div class="section-body">
+    <table>
+      <tr><th>Bağlantı</th><th>Host:Port</th><th>Yön</th><th>Backend</th><th>Sonuç</th></tr>
+      <tr>
+        <td>Yazma (TPC-B)</td>
+        <td><code>{{ db_test_haproxy_host }}:{{ db_test_load_write_port }}</code></td>
+        <td>HAProxy → <strong>Master</strong></td>
+        <td>pg_primary (/master health check)</td>
+        <td><span class="badge ok">&#10003; {{ write_tps }} TPS</span></td>
+      </tr>
+      <tr>
+        <td>Okuma (SELECT only)</td>
+        <td><code>{{ db_test_haproxy_host }}:{{ db_test_load_read_port }}</code></td>
+        <td>HAProxy → <strong>Replica</strong></td>
+        <td>pg_replicas leastconn (/replica health check)</td>
+        <td><span class="badge ok">&#10003; {{ read_tps }} TPS</span></td>
+      </tr>
+    </table>
+  </div>
+</div>
+
+</div>
+<footer>pgbench DB Test Raporu — {{ ansible_date_time.iso8601 }} | pgbench scale={{ db_test_scale }}</footer>
+</body>
+</html>

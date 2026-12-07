@@ -1,0 +1,51 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  sizes.yml — Efektif bellek değerlerini hesapla (ortak)
+#  slice.yml ve cap.yml tarafından include edilir. gather_facts kapalı
+#  play'lerde de çalışsın diye yalnız hardware alt kümesi toplanır.
+# =====================================================================
+
+- name: Sistem belleği topla (otomatik slice boyutları için)
+  ansible.builtin.setup:
+    gather_subset:
+      - "!all"
+      - "!min"
+      - hardware
+  when: ansible_memtotal_mb is not defined
+
+- name: Efektif slice bellek değerlerini hesapla
+  ansible.builtin.set_fact:
+    _ha_mem_min: >-
+      {{ ha_slice_memory_min if ha_slice_memory_min
+         else ((ansible_memtotal_mb * ha_slice_memory_min_pct / 100) | int // 64 * 64) ~ 'M' }}
+    _ha_mem_low: >-
+      {{ ha_slice_memory_low if ha_slice_memory_low
+         else ((ansible_memtotal_mb * ha_slice_memory_low_pct / 100) | int // 64 * 64) ~ 'M' }}
+    _sys_mem_high: >-
+      {{ system_slice_memory_high if system_slice_memory_high
+         else ((ansible_memtotal_mb * system_slice_memory_high_pct / 100) | int // 64 * 64) ~ 'M' }}
+    _sys_mem_max: >-
+      {{ system_slice_memory_max if system_slice_memory_max
+         else ((ansible_memtotal_mb * system_slice_memory_max_pct / 100) | int // 64 * 64) ~ 'M' }}
+
+# Bayt dönüşümü: assert'ler ve cgroup dosya karşılaştırmaları için.
+- name: Bayt karşılıkları
+  ansible.builtin.set_fact:
+    _ha_mem_min_b: "{{ _ha_mem_min | human_to_bytes }}"
+    _ha_mem_low_b: "{{ _ha_mem_low | human_to_bytes }}"
+    _sys_mem_high_b: "{{ _sys_mem_high | human_to_bytes }}"
+    _sys_mem_max_b: "{{ _sys_mem_max | human_to_bytes }}"
+    _sys_swap_max_b: "{{ system_slice_memory_swap_max | human_to_bytes }}"
+
+- name: Boyut tutarlılığı (min ≤ low, high ≤ max, toplam RAM'e sığar)
+  ansible.builtin.assert:
+    that:
+      - _ha_mem_min_b | int <= _ha_mem_low_b | int
+      - _sys_mem_high_b | int <= _sys_mem_max_b | int
+      - (_ha_mem_low_b | int + _sys_mem_max_b | int) < (ansible_memtotal_mb * 1024 * 1024)
+    fail_msg: >-
+      Slice bellek değerleri tutarsız: {{ ha_slice_name }} min={{ _ha_mem_min }}
+      low={{ _ha_mem_low }}, system.slice high={{ _sys_mem_high }} max={{ _sys_mem_max }},
+      RAM={{ ansible_memtotal_mb }}MB. ha_slice_* / system_slice_* değişkenlerini düzeltin.

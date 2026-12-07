@@ -1,0 +1,35 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  logging — ana dispatch
+# =====================================================================
+
+- name: logging devre dışı
+  ansible.builtin.debug:
+    msg: "logging_enabled=false — journald/rsyslog/logrotate yönetimi atlandı."
+  when: not logging_enabled | bool
+
+- name: journald yapılandırması (tüm düğümler)
+  ansible.builtin.include_tasks: journald.yml
+  when: logging_enabled | bool
+
+- name: HAProxy/PgBouncer log ayrıştırma + rotasyon (LB düğümleri)
+  ansible.builtin.include_tasks: haproxy_logs.yml
+  when:
+    - logging_enabled | bool
+    - inventory_hostname in groups.get('haproxy', [])
+
+- name: PostgreSQL log/denetim dizini budama (patroni düğümleri)
+  ansible.builtin.include_tasks: pg_logs.yml
+  when:
+    - logging_enabled | bool
+    - inventory_hostname in groups.get('patroni', [])
+
+- name: systemd-rc-local-generator gürültüsü (KB 7047932 — tüm düğümler)
+  ansible.builtin.include_tasks: rc_local.yml
+  when: logging_enabled | bool
+
+- name: logrotate zamanlayıcı doğrulaması (tüm düğümler)
+  ansible.builtin.include_tasks: logrotate.yml
+  when: logging_enabled | bool

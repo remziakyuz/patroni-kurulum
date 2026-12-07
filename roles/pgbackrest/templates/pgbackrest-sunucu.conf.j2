@@ -1,0 +1,21 @@
+# {{ pgbackrest_repo_sunucu_dir }}/{{ pgbackrest_stanza }}.conf - {{ pgbackrest_stanza }} kümesinin TLS sunucusu
+# ansible tarafından yönetilir (pgbackrest rolü) - elle düzenlemeyin.
+# Birim: pgbackrest-tls-server@{{ pgbackrest_stanza }}.service
+#   (pgbackrest --config=<bu dosya> server)
+# Depo ayarları burada DEĞİL: sunucunun bağlantı başına açtığı alt süreç
+# onları varsayılan yollardan okur ({{ pgbackrest_repo_conf_d }}/{{ pgbackrest_stanza }}.conf).
+
+[global]
+log-level-console=info
+log-level-file=detail
+log-path=/var/log/pgbackrest
+
+tls-server-address=*
+tls-server-port={{ pgbackrest_repo_tls_port }}
+tls-server-ca-file={{ pgbackrest_repo_tls_dir }}/ca.crt
+tls-server-cert-file={{ pgbackrest_repo_tls_dir }}/server.crt
+tls-server-key-file={{ pgbackrest_repo_tls_dir }}/server.key
+# İstemci CN -> stanza yetkisi: yalnız bu kümenin düğümleri, yalnız bu stanza
+{% for h in groups['patroni'] %}
+tls-server-auth={{ hostvars[h].node_name | default(h) }}={{ pgbackrest_stanza }}
+{% endfor %}

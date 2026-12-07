@@ -1,0 +1,129 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  cap.yml — AŞAMA 3: system.slice tavanı (asıl koruma)
+#
+#  YALNIZCA kritik birimler <ha_slice_name> altına taşındıysa uygulanır.
+#  Aksi hâlde tavan anında aşılır ve çekirdek system.slice'taki en büyük
+#  süreci (PostgreSQL) öldürür. Bu dosya
+#  yapılandırmaya değil GERÇEK cgroup durumuna bakar ve taşınmamış birim
+#  varsa AÇIK HATA verir — playbook sırası ne olursa olsun.
+#
+#  Tavan daemon-reload ile ANINDA yürürlüğe girer; yeniden başlatma
+#  gerekmez. O anda system.slice anon kullanımı tavanın üstündeyse
+#  öldürme olur — bu yüzden uygulamadan önce memory.stat ölçülür.
+# =====================================================================
+
+- name: Bellek boyutlarını hesapla
+  ansible.builtin.include_tasks: sizes.yml
+
+- name: Gerçek cgroup durumu
+  ansible.builtin.include_tasks: cgstate.yml
+
+- name: "system.slice tavanı KAPALI (system_slice_cap_enabled=false) — kaldır"
+  ansible.builtin.file:
+    path: /etc/systemd/system/system.slice.d/50-bellek-tavani.conf
+    state: absent
+  when: not (system_slice_cap_enabled | bool) or not (ha_slice_enabled | bool)
+  notify: ha_slice daemon-reload
+
+- name: system.slice tavanı
+  when:
+    - system_slice_cap_enabled | bool
+    - ha_slice_enabled | bool
+  block:
+
+    # ── ÇIKIŞ KRİTERİ: system.slice içinde kritik birim YOK ────────
+    - name: "Kritik birimler system.slice'ta OLMAMALI (tavan öncesi çıkış kriteri)"
+      ansible.builtin.assert:
+        that: _ha_misplaced | length == 0
+        fail_msg: >-
+          system.slice tavanı UYGULANMADI: {{ _ha_misplaced | join(', ') }} hâlâ
+          {{ ha_slice_name }} dışında ({{ _ha_cg }}). Tavan bu durumda konursa
+          çekirdek system.slice içindeki en büyük süreci öldürür. Önce taşıma
+          (migrate) tamamlanmalı — ha_slice_migrate / ha_slice_leader_switchover
+          değişkenlerine ve bekleyen uyarılara bakın.
+
+    # ── Anlık kullanım tavanın altında mı ──────────────────────────
+    # memory.current dosya önbelleğini de sayar ve önbellek kazanılabilir;
+    # bakılacak yer anon'dur (ölçüm: current 1812–3384 MB iken anon 259 MB).
+    - name: system.slice anon kullanımı
+      ansible.builtin.shell: |
+        set -o pipefail
+        awk '/^anon /{a=$2} /^unevictable /{u=$2} END{print a+u}' /sys/fs/cgroup/system.slice/memory.stat
+      register: _sys_anon
+      changed_when: false
+      check_mode: false   # salt okunur yoklama (--check'te de koşar)
+
+    - name: Anlık anon kullanım tavanın %80'inin altında olmalı
+      ansible.builtin.assert:
+        that: (_sys_anon.stdout | int) < (_sys_mem_max_b | int * 0.8)
+        fail_msg: >-
+          system.slice anon+unevictable {{ (_sys_anon.stdout | int / 1048576) | int }} MB,
+          tavan {{ _sys_mem_max }} — tavan konursa ÖLDÜRME olur. Önce system.slice'ta
+          ne büyümüş bulun: systemd-cgtop -m -n1 -b --order=memory | head
+
+    # ── Tavanı yaz ─────────────────────────────────────────────────
+    - name: system.slice drop-in dizini
+      ansible.builtin.file:
+        path: /etc/systemd/system/system.slice.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: "system.slice — MemoryHigh/MemoryMax (50-bellek-tavani.conf)"
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/system.slice.d/50-bellek-tavani.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Ansible/ha_slice — elle değiştirmeyin
+          # Habersiz kurulan her ajan system.slice'a düşer; sınır birim adını
+          # bilmeden hepsini kapsar. Kritik yığın {{ ha_slice_name }} altındadır.
+          [Slice]
+          # MemoryHigh: varsayılan max'a EŞİT. Takas tavanı varken high < max
+          # bir araf yaratır: sızıntı kısma altında duvara SAATLERCE varamaz
+          # ve tüm system.slice (sshd dahil) yanıt veremez olur
+          # (ölçüm: ~1,1 MB/dk, duvara ~15 saat).
+          MemoryHigh={{ _sys_mem_high }}
+          # MemoryMax: sert duvar. Aşan birim BU KAPSAMDA öldürülür;
+          # constraint=CONSTRAINT_MEMCG olduğundan vm.panic_on_oom=1 DEVREYE GİRMEZ.
+          MemoryMax={{ _sys_mem_max }}
+          # MemorySwapMax: takas sınırsız kalırsa sızan ajan MemoryHigh
+          # kısmasıyla takasa süpürülür ve duvar hiç devreye girmez
+          # (ölçüm: 4G sızıntı → yalnız high sayacı arttı, kill yok).
+          MemorySwapMax={{ system_slice_memory_swap_max }}
+      notify: ha_slice daemon-reload
+
+    - name: Tavanı uygula (daemon-reload şimdi)
+      ansible.builtin.meta: flush_handlers
+
+    # ── Gerçek cgroup dosyalarıyla doğrula ─────────────────────────
+    - name: cgroup dosyaları (memory.high / memory.max)
+      ansible.builtin.command:
+        cmd: cat /sys/fs/cgroup/system.slice/memory.high /sys/fs/cgroup/system.slice/memory.max /sys/fs/cgroup/system.slice/memory.swap.max
+      register: _sys_cg
+      changed_when: false
+      check_mode: false   # salt okunur yoklama (--check'te de koşar)
+
+    - name: Tavan çekirdekte yürürlükte olmalı
+      ansible.builtin.assert:
+        that:
+          - _sys_cg.stdout_lines[0] | trim == _sys_mem_high_b | string
+          - _sys_cg.stdout_lines[1] | trim == _sys_mem_max_b | string
+          - _sys_cg.stdout_lines[2] | trim == _sys_swap_max_b | string
+        fail_msg: >-
+          system.slice cgroup değerleri beklenen değil: high={{ _sys_cg.stdout_lines[0] }}
+          max={{ _sys_cg.stdout_lines[1] }} (beklenen {{ _sys_mem_high_b }}/{{ _sys_mem_max_b }})
+      # Değişiklik SONRASI doğrulama: check modunda değişiklik uygulanmaz.
+      when: not ansible_check_mode
+
+    - name: system.slice tavan özeti
+      ansible.builtin.debug:
+        msg: >-
+          system.slice: MemoryHigh={{ _sys_mem_high }} MemoryMax={{ _sys_mem_max }}
+          · anlık anon {{ (_sys_anon.stdout | int / 1048576) | int }} MB
+          · kritik birimler {{ ha_slice_name }} altında: {{ _ha_cg }}

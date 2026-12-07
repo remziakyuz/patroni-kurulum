@@ -1,0 +1,46 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  os_tune — RHEL tuned entegrasyonu + KSM yönetimi  — v1.0
+#
+#  RHEL 9'da tuned varsayılan olarak AKTİFTİR ve VM'lerde 'virtual-guest'
+#  profili uygulanır. Bu profil DB iş yüküne uygun değildir:
+#    - vm.swappiness=30 (bizim hedef: 1)      → reapply_sysctl=1 sayesinde
+#      /etc/sysctl.d bizim değeri geri yazar, AMA:
+#    - disk readahead '=>4096' (min 4MB)      → pg_tune'un NVMe için yazdığı
+#      readahead=0 udev kuralını boot'ta SESSİZCE EZER
+#    - CPU governor / force_latency yönetilmez → OLTP gecikme fırsatı kaçar
+#
+#  Bu rol, RHEL'in resmi 'tuned-profiles-postgresql' paket profilini temel
+#  alan proje profillerini kurar (paket profili içeriği 2.27.0-1.el9
+#  RPM'inden doğrulanmıştır) ve projeyle çelişen noktaları düzeltir:
+#    THP: paket de proje de 'never' (explicit
+#         HugeTLB THP'den bağımsız; never, huge_pages=try/on'u bozmaz).
+#    dirty: paket mutlak bayt kullanır (512MB/64MB) — büyük RAM'de doğru
+#           yaklaşım; pg_tune sysctl şablonu da aynı politikaya geçirildi
+#           (pg_os_dirty_* değişkenleri — İKİ kaynak AYNI değeri yazar).
+#
+#  KSM (Kernel Samepage Merging): yalnızca VM HOST'larında anlamlıdır.
+#  DB sunucusunda CPU tüketir ve sayfa birleştirme copy-on-write gecikme
+#  sıçramaları üretir → ksm/ksmtuned kapatılır ve maskelenir.
+# =====================================================================
+
+os_tune_enabled: true
+
+# Profil adları (dizin: /etc/tuned/<ad>/tuned.conf)
+os_tune_profile_patroni: patroni-postgresql
+os_tune_profile_haproxy: patroni-haproxy
+
+# tuned-adm verify çıktısı bilgilendirme amaçlıdır: sanal makinede donanım
+# knob'ları (ör. energy_perf_bias) bulunmadığından verify kısmen FAIL
+# dönebilir — bu bir hata değildir; rapor debug ile gösterilir.
+os_tune_run_verify: true
+
+# KSM yönetimi (ksm.service / ksmtuned.service varsa durdur + maskele)
+os_tune_disable_ksm: true
+
+# ── vm.swappiness koruması → security rolüne taşındı ────
+# Değişkenler: swappiness_fix_conflicting / swappiness_project_files
+# (roles/security/defaults/main.yml). os_tune tuned uygulandıktan sonra
+# aynı korumayı include_role ile yeniden koşar.

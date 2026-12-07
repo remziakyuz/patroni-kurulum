@@ -1,0 +1,39 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  vault.yml.example — Hassas değişkenler için ŞABLON / secrets TEMPLATE
+#
+#  Bu dosya ÖRNEKTİR ve düz metindir; gerçek sır içermez.
+#  This file is a TEMPLATE in plain text; it contains no real secrets.
+#
+#  Kullanım / Usage:
+#    1) Vault parolanızı belirleyin (depo kökünde, git'e GİRMEZ). Örnek dosya
+#       .vault_pass.example yalnız biçimi gösterir; KENDİ parolanızı yazın:
+#         umask 077; printf '%s\n' 'cok-gizli-vault-parolasi' > .vault_pass
+#    2) Bu dosyayı kopyalayın:
+#         cp inventory/group_vars/all/vault.yml.example inventory/group_vars/all/vault.yml
+#    3) Her değeri kendi parolanızla SATIR-İÇİ şifreleyip vault.yml içindeki
+#       ilgili satırın yerine yapıştırın:
+#         ansible-vault encrypt_string 'YeniDeger' --name 'vault_repl_password'
+#    4) İç CA'yı üretin (vault.yml'e şifreli yazar):
+#         ansible-playbook playbooks/15-pki-kalici.yml
+#
+#  Neden satır-içi vault: AWX SCM envanter senkronu tüm-dosya şifrelemeyi
+#  çözemez; satır-içi şifreli değerleri çözmeden taşır.
+#
+#  Buradaki yer tutucu değerlerle kurulum YAPMAYIN: preflight bunları
+#  "varsayılan parola" olarak tanır (kurulum_ortami: uretim iken durur).
+#  Do NOT deploy with these placeholders; preflight detects them.
+# =====================================================================
+vault_repl_password: "DEGISTIRIN-replikasyon-parolasi"
+vault_super_password: "DEGISTIRIN-postgres-parolasi"
+vault_vbmc_password: "DEGISTIRIN-vbmc-parolasi"
+# keepalived VRRP auth_pass en çok 8 karakterdir / max 8 characters.
+vault_keepalived_auth_pass: "DEGISTIR"
+vault_haproxy_stats_pass: "DEGISTIRIN-haproxy-stats-parolasi"
+vault_pgbackrest_cipher_pass: "DEGISTIRIN-pgbackrest-sifreleme-parolasi"
+vault_patroni_rest_pass: "DEGISTIRIN-patroni-rest-parolasi"
+vault_pcp_monitor_password: "DEGISTIRIN-pcp-izleme-parolasi"
+# İç PKI (vault_tls_ca_key + tls_ca_crt) buraya playbooks/15-pki-kalici.yml
+# tarafından eklenir; elle yazmayın. / Added by playbooks/15-pki-kalici.yml.

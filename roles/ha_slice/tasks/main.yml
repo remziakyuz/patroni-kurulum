@@ -1,0 +1,176 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  ha_slice/main.yml — AŞAMA 1+2a: slice birimi + Slice= drop-in'leri
+#
+#  Yalnızca DOSYA yazar ve daemon-reload yapar; çalışan servise dokunmaz.
+#  Sıfırdan kurulumda servis play'lerinden ÖNCE koşar → birimler ilk
+#  baştan <ha_slice_name> altında başlar, taşıma gerekmez.
+#  Mevcut kümede ise Slice= yazılmış ama süreçler eski cgroup'ta kalır;
+#  taşımayı tasks_from: migrate_patroni.yml / migrate_lb.yml yapar.
+#
+#  Diğer giriş noktaları (include_role tasks_from):
+#    migrate_patroni.yml  küme-bilinçli taşıma (serial: 1 play'den)
+#    migrate_lb.yml       VIP-bilinçli taşıma (serial: 1 play'den)
+#    cap.yml              system.slice tavanı (taşıma bittikten sonra)
+#    verify.yml           ControlGroup + cgroup dosyaları doğrulaması
+# =====================================================================
+
+- name: ha_slice girdi doğrulaması
+  ansible.builtin.assert:
+    that:
+      - ha_slice_name | length > 0
+      - ha_slice_name is match('^[a-z][a-z0-9_-]*\.slice$')
+      - ha_slice_units | length > 0
+    fail_msg: >-
+      ha_slice_name ("{{ ha_slice_name }}") '<ad>.slice' biçiminde olmalı ve
+      ha_slice_units boş olmamalı — play vars: bölümünü kontrol edin.
+
+- name: Rol kapalı — bilgi
+  ansible.builtin.debug:
+    msg: "ha_slice_enabled=false → slice yalıtımı atlandı ({{ inventory_hostname }})"
+  when: not (ha_slice_enabled | bool)
+
+- name: Slice yalıtımı
+  when: ha_slice_enabled | bool
+  block:
+
+    # ── Ön koşullar ────────────────────────────────────────────────
+    - name: cgroup v2 + memory denetleyicisi + recursiveprot
+      ansible.builtin.shell: |
+        set -o pipefail
+        stat -fc %T /sys/fs/cgroup
+        cat /sys/fs/cgroup/cgroup.controllers
+        findmnt -no OPTIONS /sys/fs/cgroup
+      register: _cg_probe
+      changed_when: false
+      # Salt okunur yoklama: check modunda da koşmalı; aksi hâlde çıktı boş
+      # kalır ve aşağıdaki assert --check koşusunu düşürür.
+      check_mode: false
+
+    # memory_recursiveprot: MemoryMin/Low slice'ta tanımlıyken alt birimlere
+    # (patroni.service → postgres ağacı) KENDİLİĞİNDEN geçer. Bu seçenek
+    # olmadan çocuklar korunmaz (çekirdek memory.min'i hiyerarşik dağıtır;
+    # çocuğun kendi memory.min'i 0 kalır). systemd 249+ varsayılan mount eder.
+    - name: cgroup ön koşulları sağlanmalı
+      ansible.builtin.assert:
+        that:
+          - _cg_probe.stdout_lines[0] == 'cgroup2fs'
+          - "'memory' in _cg_probe.stdout_lines[1].split()"
+          - "'memory_recursiveprot' in _cg_probe.stdout_lines[2]"
+        fail_msg: >-
+          cgroup ön koşulu eksik (cgroup2fs / memory denetleyicisi /
+          memory_recursiveprot): {{ _cg_probe.stdout_lines | join(' | ') }}.
+          RHEL 9 + systemd 252'de hepsi varsayılandır; bu düğüm farklı.
+
+    - name: Bellek boyutlarını hesapla
+      ansible.builtin.include_tasks: sizes.yml
+
+    # ── Slice birimi ───────────────────────────────────────────────
+    - name: "{{ ha_slice_name }} birimi"
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ ha_slice_name }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Ansible/ha_slice — elle değiştirmeyin
+          [Unit]
+          Description={{ ha_slice_description }}
+          Documentation=man:systemd.slice(5) man:systemd.resource-control(5)
+          Before=slices.target
+
+          [Slice]
+          # MemoryMin: bu kadar bellek ASLA geri kazanılmaz (sert koruma).
+          MemoryMin={{ _ha_mem_min }}
+          # MemoryLow: baskıda en son buradan alınır (yumuşak koruma).
+          MemoryLow={{ _ha_mem_low }}
+          # Tavan YOK: korunan yığına sınır koymak amacın tersidir.
+          # MemoryMax yazılmaz; system.slice tavanı cap.yml'dedir.
+      notify: ha_slice daemon-reload
+
+    # ── Birim drop-in'leri ─────────────────────────────────────────
+    # 10- öneki: resource_limits (oom-protect.conf) ve security
+    # (security.conf) drop-in'leriyle aynı dizinde, çakışmayan anahtar.
+    - name: Birim drop-in dizinleri
+      ansible.builtin.file:
+        path: "/etc/systemd/system/{{ item }}.service.d"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop: "{{ ha_slice_units }}"
+
+    - name: "Birimler → {{ ha_slice_name }} (10-slice.conf)"
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item }}.service.d/10-slice.conf"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Ansible/ha_slice — elle değiştirmeyin.
+          # Slice= değişikliği birim YENİDEN BAŞLATILINCA etkili olur;
+          # gerçek durum: systemctl show {{ item }} -p ControlGroup
+          [Service]
+          Slice={{ ha_slice_name }}
+      loop: "{{ ha_slice_units }}"
+      notify: ha_slice daemon-reload
+
+    # ── PostgreSQL arka uç OOM skoru (opt-in, plan Aşama 6) ────────
+    - name: "patroni — arka uç OOM skoru drop-in'i (20-oom.conf)"
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/patroni.service.d/20-oom.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Ansible/ha_slice (ha_slice_pg_oom_adjust_children=true)
+          # postmaster -1000 kalır (oom-protect.conf'tan miras); PostgreSQL bu
+          # iki değişkenle ÇOCUKLARINI normal skora döndürür ("so that the OOM
+          # killer can still target them at need" — PostgreSQL belgesi).
+          [Service]
+          Environment=PG_OOM_ADJUST_FILE=/proc/self/oom_score_adj
+          Environment=PG_OOM_ADJUST_VALUE=0
+      when:
+        - "'patroni' in ha_slice_units"
+        - ha_slice_pg_oom_adjust_children | bool
+      notify: ha_slice daemon-reload
+
+    - name: "patroni — arka uç OOM skoru drop-in'i kaldır (opt-in kapalı)"
+      ansible.builtin.file:
+        path: /etc/systemd/system/patroni.service.d/20-oom.conf
+        state: absent
+      when:
+        - "'patroni' in ha_slice_units"
+        - not (ha_slice_pg_oom_adjust_children | bool)
+      notify: ha_slice daemon-reload
+
+    # daemon-reload ŞİMDİ: sonraki play'ler servisleri başlatacak —
+    # Slice= okunmuş olmalı ki birim doğrudan yeni slice'ta doğsun.
+    - name: Slice tanımlarını uygula (daemon-reload şimdi)
+      ansible.builtin.meta: flush_handlers
+
+    - name: Slice yapılandırması doğrula
+      ansible.builtin.command:
+        cmd: systemctl show {{ ha_slice_name }} -p MemoryMin -p MemoryLow -p MemoryMax
+      register: _slice_show
+      changed_when: false
+      check_mode: false   # salt okunur yoklama (--check'te de koşar)
+
+    - name: Slice değerleri beklenen olmalı
+      ansible.builtin.assert:
+        that:
+          - "('MemoryMin=' ~ _ha_mem_min_b) in _slice_show.stdout_lines"
+          - "('MemoryLow=' ~ _ha_mem_low_b) in _slice_show.stdout_lines"
+          - "'MemoryMax=infinity' in _slice_show.stdout_lines"
+        fail_msg: "{{ ha_slice_name }} beklenen değerleri taşımıyor: {{ _slice_show.stdout_lines }}"
+      # Değişiklik SONRASI doğrulama: check modunda değişiklik uygulanmaz.
+      when: not ansible_check_mode
+
+    - name: Slice özeti
+      ansible.builtin.debug:
+        msg: >-
+          {{ ha_slice_name }}: MemoryMin={{ _ha_mem_min }} MemoryLow={{ _ha_mem_low }}
+          (RAM {{ ansible_memtotal_mb }}MB) · birimler: {{ ha_slice_units | join(', ') }}
+          · system.slice hedefi: high={{ _sys_mem_high }} max={{ _sys_mem_max }} (cap.yml)

@@ -1,0 +1,148 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# ── HAProxy servis durumu ─────────────────────────────────────────────
+- name: HAProxy servis durumu
+  ansible.builtin.shell: |
+    set -o pipefail
+    state=$(systemctl is-active haproxy 2>/dev/null || echo "not-installed")
+    enabled=$(systemctl is-enabled haproxy 2>/dev/null || echo "not-installed")
+    pid=$(systemctl show -p MainPID haproxy 2>/dev/null | cut -d= -f2)
+    since=$(systemctl show -p ActiveEnterTimestamp haproxy 2>/dev/null | cut -d= -f2)
+    echo "state=$state enabled=$enabled pid=$pid since=$since"
+  register: _haproxy_svc
+  changed_when: false
+
+# ── HAProxy istatistikleri (Unix socket) ──────────────────────────────
+- name: socat kullanılabilirliği
+  ansible.builtin.shell: command -v socat && echo "available" || echo "not-available"
+  register: _socat_check
+  changed_when: false
+  ignore_errors: true
+
+- name: HAProxy stats — show stat (socket)
+  ansible.builtin.shell: |
+    # haproxy-cli: GÜNCEL worker (master CLI '@1'); yoksa eski yol.
+    socket=$(find /run/haproxy /var/lib/haproxy 2>/dev/null -name "*.sock" -o -name "admin.sock" | head -1)
+    if [ -x /usr/local/sbin/haproxy-cli ]; then
+      /usr/local/sbin/haproxy-cli show stat 2>/dev/null
+    elif [ -n "$socket" ] && command -v socat >/dev/null 2>&1; then
+      echo "show stat" | socat "$socket" stdio 2>/dev/null
+    elif [ -n "$socket" ] && command -v nc >/dev/null 2>&1; then
+      echo -e "show stat\n" | nc -U "$socket" 2>/dev/null
+    else
+      echo "socket-not-available"
+    fi
+  register: _haproxy_stat
+  changed_when: false
+  ignore_errors: true
+
+- name: HAProxy stats — show info (socket)
+  ansible.builtin.shell: |
+    # haproxy-cli: GÜNCEL worker (master CLI '@1'); yoksa eski yol.
+    socket=$(find /run/haproxy /var/lib/haproxy 2>/dev/null -name "*.sock" -o -name "admin.sock" | head -1)
+    if [ -x /usr/local/sbin/haproxy-cli ]; then
+      /usr/local/sbin/haproxy-cli show info 2>/dev/null
+    elif [ -n "$socket" ] && command -v socat >/dev/null 2>&1; then
+      echo "show info" | socat "$socket" stdio 2>/dev/null
+    elif [ -n "$socket" ] && command -v nc >/dev/null 2>&1; then
+      echo -e "show info\n" | nc -U "$socket" 2>/dev/null
+    else
+      echo "socket-not-available"
+    fi
+  register: _haproxy_info
+  changed_when: false
+  ignore_errors: true
+
+- name: HAProxy stats — show servers state (socket)
+  ansible.builtin.shell: |
+    # haproxy-cli: GÜNCEL worker (master CLI '@1'); yoksa eski yol.
+    socket=$(find /run/haproxy /var/lib/haproxy 2>/dev/null -name "*.sock" -o -name "admin.sock" | head -1)
+    if [ -x /usr/local/sbin/haproxy-cli ]; then
+      /usr/local/sbin/haproxy-cli show servers state 2>/dev/null
+    elif [ -n "$socket" ] && command -v socat >/dev/null 2>&1; then
+      echo "show servers state" | socat "$socket" stdio 2>/dev/null
+    elif [ -n "$socket" ] && command -v nc >/dev/null 2>&1; then
+      echo -e "show servers state\n" | nc -U "$socket" 2>/dev/null
+    else
+      echo "socket-not-available"
+    fi
+  register: _haproxy_servers
+  changed_when: false
+  ignore_errors: true
+
+# ── HAProxy stats HTTP endpoint ───────────────────────────────────────
+- name: HAProxy stats HTTP(S) endpoint
+  ansible.builtin.uri:
+    url: "{{ health_stats_scheme }}://127.0.0.1:{{ health_haproxy_stats_port }}/;csv"
+    method: GET
+    timeout: 5
+    return_content: true
+    url_username: "{{ haproxy_stats_user | default('admin') }}"
+    url_password: "{{ haproxy_stats_pass | default('') }}"
+    force_basic_auth: true
+    ca_path: "{{ (tls_dir_haproxy ~ '/ca.crt') if (infra_tls_enabled | bool) else omit }}"
+  register: _haproxy_stats_http
+  ignore_errors: true
+  no_log: true
+
+# ── HAProxy yapılandırma özeti ────────────────────────────────────────
+- name: HAProxy backend sayısı ve yapılandırma özeti
+  ansible.builtin.shell: |
+    if [ -f /etc/haproxy/haproxy.cfg ]; then
+      echo "backends=$(grep -c '^backend' /etc/haproxy/haproxy.cfg)"
+      echo "frontends=$(grep -c '^frontend' /etc/haproxy/haproxy.cfg)"
+      echo "servers=$(grep -c '^\s*server ' /etc/haproxy/haproxy.cfg)"
+      grep -E '^\s*(frontend|backend|server |bind )' /etc/haproxy/haproxy.cfg | head -30
+    else
+      echo "config-not-found"
+    fi
+  register: _haproxy_cfg_summary
+  changed_when: false
+  ignore_errors: true
+
+# ── HAProxy log analizi ────────────────────────────────────────────────
+- name: HAProxy hata logları (son {{ health_since_hours }} saat)
+  ansible.builtin.shell: |
+    journalctl -u haproxy --since "{{ health_since_hours }} hours ago" \
+      --no-pager -p warning -n {{ health_log_lines }} 2>/dev/null \
+      || grep -h -E 'haproxy.*error|haproxy.*warning|haproxy.*critical' \
+           /var/log/haproxy.log /var/log/messages 2>/dev/null \
+      | tail -{{ health_log_lines }} || echo "no-haproxy-errors"
+  register: _haproxy_errors
+  changed_when: false
+  ignore_errors: true
+
+- name: HAProxy backend down olayları (son {{ health_since_hours }} saat)
+  ansible.builtin.shell: |
+    _n={{ health_log_lines }}
+    journalctl -u haproxy --since "{{ health_since_hours }} hours ago" \
+      --no-pager -n "$_n" \
+      -g "DOWN|UP|Server|health|backend" 2>/dev/null \
+      || echo "no-backend-events"
+  register: _haproxy_backend_events
+  changed_when: false
+  ignore_errors: true
+
+- name: HAProxy son 20 journal kaydı
+  ansible.builtin.shell: |
+    journalctl -u haproxy --no-pager -n 20 2>/dev/null || echo "no-journal"
+  register: _haproxy_recent
+  changed_when: false
+  ignore_errors: true
+
+# ── Backend sağlık (Patroni REST API) ────────────────────────────────
+- name: Patroni backend sağlık kontrolü (her node için)
+  ansible.builtin.uri:
+    url: "{{ health_rest_scheme }}://{{ item.ip }}:{{ health_patroni_rest_port }}/health"
+    method: GET
+    timeout: 5
+    status_code: [200, 503]
+    return_content: true
+    ca_path: "{{ (tls_dir_haproxy ~ '/ca.crt') if (infra_tls_enabled | bool) else omit }}"
+  register: _backend_health
+  loop: "{{ patroni_nodes | default([]) }}"
+  loop_control:
+    label: "{{ item.name }}"
+  ignore_errors: true
+  when: patroni_nodes is defined

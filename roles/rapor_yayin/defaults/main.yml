@@ -1,0 +1,23 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  rapor_yayin — raporların KALICI kopyası  (v1.0)
+#
+#  NEDEN: tüm raporlar controller'daki reports/ altına yazılıyordu.
+#  AWX/EE koşumlarında bu dizin konteynerle birlikte YOK OLUR — koşum
+#  bitince elde hiçbir rapor kalmaz. Kalıcı kopya bu yüzden kümenin
+#  İLK PATRONİ DÜĞÜMÜNE yazılır.
+#
+#  NEDEN yedek sunucusu değil: yedekleme sunucusu opsiyoneldir (kurulum
+#  yedeksiz yapılabilir ya da yedekleme ayrı bir uygulamayla alınabilir).
+#  İlk patroni düğümü HER kurulumda vardır → "raporlar nerede?" sorusu
+#  ortadan kalkar.
+# =====================================================================
+
+rapor_yayin_enabled: true
+# Hedef: envanterdeki İLK patroni düğümü (sabit ve öngörülebilir).
+rapor_yayin_hedef: "{{ (groups['patroni'] | default([]) | sort)[0] | default('') }}"
+rapor_yayin_dizin: /var/log/patroni-kurulum
+# Çağıran playbook doldurur: controller üzerindeki tam dosya yolları
+rapor_yayin_dosyalar: []

@@ -1,0 +1,40 @@
+# ansible tarafından yönetilir (patroni rolü) - elle düzenlemeyin
+# lider kaydı: liderde, kayıt güncel lideri göstermiyorsa tek satırı
+# günceller; replikada hiçbir şey yapmaz. Yetkisiz (postgres), yerel soket.
+[Unit]
+Description=lider kaydi (lider degisince tek satiri gunceller)
+After=patroni.service
+# Betik hiç başlayamıyorsa sonsuz yeniden deneme olmasın: 10 dakikada 5 denemeden
+# sonra birim "failed" kalır ve görünür olur.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=postgres
+Group=postgres
+ExecStart=/usr/local/sbin/lider-kaydi.sh
+SyslogIdentifier=lider-kaydi
+Restart=always
+RestartSec=30
+Nice=10
+CPUQuota=5%
+MemoryMax=64M
+TasksMax=16
+OOMScoreAdjust=800
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

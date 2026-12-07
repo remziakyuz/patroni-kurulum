@@ -1,0 +1,226 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  Dosya Sistemi Sertleştirme
+#
+#  1. /tmp: tmpfs olarak noexec,nosuid,nodev seçenekleriyle bağla
+#     - noexec : /tmp'den ikili dosya çalıştırılamaz
+#     - nosuid : SUID bit /tmp'de işe yaramaz
+#     - nodev  : blok/karakter aygıt dosyası çalışmaz
+#     - size   : /tmp büyüklük limiti (RAM'in tükenmesini önler)
+#
+#  2. Core dump: hem sysctl hem systemd seviyesinde engelle
+#
+#  3. Umask: yeni oluşturulan dosyalar için güvenli varsayılan
+# =====================================================================
+
+# ── /tmp sertleştirme ────────────────────────────────────────────────
+
+- name: /tmp tmpfs systemd mount unit oluştur
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/tmp.mount
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # /tmp güvenli tmpfs bağlantısı — ansible tarafından yönetilir
+      [Unit]
+      Description=Temporary Directory /tmp (secure)
+      Documentation=man:hier(7)
+      DefaultDependencies=no
+      Conflicts=umount.target
+      Before=local-fs.target umount.target
+
+      [Mount]
+      What=tmpfs
+      Where=/tmp
+      Type=tmpfs
+      Options={{ sec_tmp_mount_options }}
+
+      [Install]
+      WantedBy=local-fs.target
+  notify: systemd daemon-reload
+
+- name: /tmp mount unit etkinleştir ve bağla
+  ansible.builtin.systemd:
+    name: tmp.mount
+    state: started
+    enabled: true
+    daemon_reload: true
+
+- name: /tmp bağlantısını doğrula
+  ansible.builtin.command: findmnt -n -o OPTIONS /tmp
+  register: _tmp_mount_opts
+  changed_when: false
+  failed_when: false
+
+- name: /tmp mount seçeneklerini göster
+  ansible.builtin.debug:
+    msg: "/tmp seçenekleri: {{ _tmp_mount_opts.stdout }}"
+
+# ── /dev/shm güvenlik ────────────────────────────────────────────────
+# PostgreSQL /dev/shm kullanabilir (shared memory). noexec yeterli.
+# nosuid: güvenli. nodev: güvenli. exec OLMAMALI.
+
+- name: /dev/shm — noexec,nosuid,nodev kontrolü
+  ansible.builtin.command: findmnt -n -o OPTIONS /dev/shm
+  register: _shm_opts
+  changed_when: false
+  failed_when: false
+
+- name: /dev/shm tmpfs seçeneklerini düzelt (noexec eksikse)
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    regexp: '^\s*tmpfs\s+/dev/shm\s+'
+    line: "tmpfs                   /dev/shm                tmpfs   defaults,noexec,nosuid,nodev 0 0"
+    state: present
+  when: "'noexec' not in _shm_opts.stdout"
+
+# Reboot beklemeden ONLINE uygula — remount mevcut shm içeriğini korur.
+# Böylece bu değişiklik reboot nedeni olmaktan çıkar (reboot_check.yml).
+- name: /dev/shm seçeneklerini anında uygula (remount)
+  ansible.builtin.command: mount -o remount,noexec,nosuid,nodev /dev/shm
+  when: "'noexec' not in _shm_opts.stdout"
+  changed_when: true
+  failed_when: false
+
+# ── Global core dump engeli ──────────────────────────────────────────
+# sysctl seviyesinde de engellenir (sysctl_suid_dumpable=0).
+# Burada systemd coredump yapılandırması da kapatılır.
+
+- name: Core dump depolama dizini
+  ansible.builtin.file:
+    path: /etc/systemd/coredump.conf.d
+    state: directory
+    mode: "0755"
+  tags: [sysctl, kernel]
+
+- name: Core dump tamamen devre dışı bırak
+  ansible.builtin.copy:
+    dest: /etc/systemd/coredump.conf.d/disable.conf
+    owner: root
+    group: root
+    mode: "0644"
+    # sec_coredump_tani (varsayılan false): true iken döküm TANI için açılır;
+    # ayrıntı ve uyarılar defaults/main.yml. Dosya adı bilerek aynı kalır (tek sahip).
+    content: |
+      {% if sec_coredump_tani | bool %}
+      # Core dump TANI için AÇIK (sec_coredump_tani=true) — ansible tarafından yönetilir
+      [Coredump]
+      Storage=external
+      Compress=yes
+      ProcessSizeMax=1G
+      ExternalSizeMax=1G
+      MaxUse={{ sec_coredump_tani_azami_toplam }}
+      KeepFree={{ sec_coredump_tani_bos_birak }}
+      {% else %}
+      # Core dump engeli — ansible tarafından yönetilir
+      [Coredump]
+      Storage=none
+      ProcessSizeMax=0
+      {% endif %}
+  notify: systemd daemon-reload
+  tags: [sysctl, kernel]
+
+- name: sysctl core dump engeli (kernel.core_pattern)
+  ansible.posix.sysctl:
+    name: kernel.core_pattern
+    value: "{{ sec_coredump_desen }}"    # varsayılan |/bin/false (yok eder); tanı anahtarı: defaults
+    sysctl_file: /etc/sysctl.d/80-ha-security.conf
+    reload: true
+    state: present
+  tags: [sysctl, kernel]
+
+# Tanı anahtarı: sertleştirilmiş imajlar kernel.core_pattern'i kendi sysctl.d
+# dosyasıyla da yazar (PCI imajı: /etc/sysctl.d/kernel_core_pattern.conf, CCE-83961-3). O dosya
+# sözlük sırasında 80-ha-security.conf'tan SONRA gelir ve değeri geri ezer (lab'da görüldü).
+# İmajın dosyasına DOKUNULMAZ; tanı anahtarı açıkken en sona sıralanan ayrı bir dosya yazılır,
+# kapalıyken kaldırılır (imajın ve rolün engeli yeniden geçerli olur).
+
+- name: Core dump tanı - imaj sysctl dosyasını geçersiz kılan dosya (yalnız tanı açıkken)
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/zz-ha-coredump-tani.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # ansible tarafından yönetilir (security rolü) - GEÇİCİ, sec_coredump_tani=true
+      # Tanı bitince anahtar kapatılır; bu dosya kaldırılır.
+      kernel.core_pattern = {{ sec_coredump_desen }}
+  when: sec_coredump_tani | bool
+  tags: [sysctl, kernel]
+
+- name: Core dump tanı - geçersiz kılan dosyayı kaldır (tanı kapalı)
+  ansible.builtin.file:
+    path: /etc/sysctl.d/zz-ha-coredump-tani.conf
+    state: absent
+  when: not (sec_coredump_tani | bool)
+  tags: [sysctl, kernel]
+
+- name: Core dump - çalışan çekirdekteki kernel.core_pattern (salt okunur)
+  ansible.builtin.command: sysctl -n kernel.core_pattern
+  register: _sec_core_desen_canli
+  changed_when: false
+  check_mode: false
+  tags: [sysctl, kernel]
+
+- name: Core dump - çalışan çekirdeğe istenen kernel.core_pattern değerini uygula
+  ansible.builtin.command:
+    argv:
+      - sysctl
+      - -w
+      - "kernel.core_pattern={{ sec_coredump_desen }}"
+  when: (_sec_core_desen_canli.stdout | trim) != (sec_coredump_desen | trim)
+  tags: [sysctl, kernel]
+
+- name: "UYARI - core dump TANI AÇIK (sec_coredump_tani=true; geçici olmalı, canlıda ve sürümde kapalı)"
+  ansible.builtin.debug:
+    msg: >-
+      Süreç çekirdek dökümü bu sunucuda AÇIK (tanı anahtarı). Sıkılaştırma temeli gevşemiştir:
+      kanıt alınınca envanterde sec_coredump_tani kaldırılır ve /var/lib/systemd/coredump temizlenir.
+  when: sec_coredump_tani | bool
+  tags: [sysctl, kernel]
+
+# ── /proc hardening ──────────────────────────────────────────────────
+# hidepid=2: kullanıcılar birbirinin proseslerini /proc'ta göremez
+
+- name: /proc hidepid ayarını kontrol et
+  ansible.builtin.command: findmnt -n -o OPTIONS /proc
+  register: _proc_opts
+  changed_when: false
+  failed_when: false
+
+- name: /proc hidepid=2 fstab kaydı
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    regexp: '^\s*proc\s+/proc\s+'
+    line: "proc                    /proc                   proc    defaults,hidepid=2,gid=wheel 0 0"
+    state: present
+  # hidepid: gid=wheel (sudoers) full görüş; diğerleri kısıtlı
+  # NOT: Bu değişiklik sonraki reboot'ta aktif olur.
+  # Anlık uygulama: mount -o remount,hidepid=2,gid=wheel /proc
+  register: _proc_fstab
+
+# Handler DEĞİL bilinçli: fstab değişikliğinin ANINDA uygulanması gerekir
+# (sonraki görevler hidepid varsayımıyla doğrulama yapar).
+- name: /proc'u anlık remount et (hidepid=2)  # noqa: no-handler
+  ansible.builtin.command: mount -o remount,hidepid=2,gid=wheel /proc
+  when: _proc_fstab.changed
+  changed_when: true
+  failed_when: false   # Containerized env'da çalışmayabilir
+
+# ── Güvenli umask ────────────────────────────────────────────────────
+# Varsayılan umask 022 → yeni dosyalar group/other tarafından okunabilir.
+# 027 → group okuyabilir, other hiç okuyamaz.
+
+- name: /etc/profile.d — güvenli umask
+  ansible.builtin.copy:
+    dest: /etc/profile.d/50-security-umask.sh
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Güvenli varsayılan umask — ansible tarafından yönetilir
+      # Yeni dosyalar: owner=rwx, group=rx, other=---
+      umask 027

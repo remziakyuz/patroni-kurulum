@@ -1,0 +1,331 @@
+{% set _ts = ansible_date_time.date ~ 'T' ~ ansible_date_time.time %}
+{% set ns = namespace(all_hosts=[], unreachable_hosts=[]) %}
+{% for h in groups['all'] if h != 'localhost' and hostvars[h]._health is defined %}
+{% set _ = ns.all_hosts.append(h) %}
+{% endfor %}
+{% for h in groups['all'] if h != 'localhost' and hostvars[h]._health is not defined %}
+{% set _ = ns.unreachable_hosts.append(h) %}
+{% endfor %}
+================================================================================
+INFRA HEALTH CHECK - DETAYLI CALISTIRMA LOGU
+Tarih/Saat : {{ _ts }}
+Kapsam     : Son {{ health_since_hours }} saat
+Sunucular  : {{ ns.all_hosts | join(', ') }}
+{% if ns.unreachable_hosts | length > 0 %}
+[!] ULASILAMAYAN (veri yok) : {{ ns.unreachable_hosts | join(', ') }}
+{% endif %}Playbook   : infra-health.yml
+================================================================================
+
+{% for h in ns.all_hosts %}
+{% set hv = hostvars[h]._health %}
+################################################################################
+# HOST: {{ h }}
+# Grup : {{ hv.group }}
+# OS   : {{ hv.os }} | Kernel: {{ hv.kernel }} | Arch: {{ hv.arch }}
+# CPU  : {{ hv.cpu_count }} core | RAM: {{ hv.memory_mb }} MB
+################################################################################
+
+--- [SISTEM METRIKLERI] ---
+Uptime     : {{ hv.uptime }}
+CPU Kullanim: {{ hv.cpu_usage }}
+Yuk Ortalama: {{ hv.load_avg }}
+Bellek     : {{ hv.mem_usage }}
+
+--- [DISK KULLANIMI] ---
+{{ hv.disk_usage }}
+
+--- [I/O ISTATISTIGI] ---
+{{ hv.io_stats }}
+
+--- [AG ISTATISTIGI] ---
+{{ hv.net_stats }}
+
+--- [EN COK CPU KULLANAN 10 PROSES] ---
+{{ hv.top_cpu }}
+
+--- [EN COK BELLEK KULLANAN 10 PROSES] ---
+{{ hv.top_mem }}
+
+--- [YUKSEK I/O BEKLEYEN PROSESLER] ---
+{{ hv.io_waiter if hv.io_waiter not in ['iotop-not-installed', ''] else '(yok)' }}
+
+--- [BAGLANTI ISTATISTIGI] ---
+{{ hv.conn_stats }}
+
+--- [SERVIS DURUMLARI] ---
+{{ hv.svc_status }}
+
+--- [BASARISIZ SYSTEMD UNITLERI] ---
+{{ hv.failed_units }}
+
+--- [ZOMBIE PROSESLER] ---
+{{ hv.zombie_procs }}
+
+--- [DOSYA LIMITLERI] ---
+{{ hv.file_limits }}
+
+--- [KERNEL PARAMETRELERI] ---
+{{ hv.kernel_params }}
+
+--- [SWAP KULLANIMI] ---
+{{ hv.swap_detail }}
+
+--- [DMESG HATALARI] ---
+{{ hv.dmesg_errors if hv.dmesg_errors | length > 2 else '(yok)' }}
+
+--- [OOM OLAYLARI] ---
+{{ hv.oom_events if hv.oom_events not in ['no-oom-events', ''] else '(yok)' }}
+
+--- [SELINUX DURUMU] ---
+{{ hv.selinux }}
+
+--- [AVC DENIAL DETAYI] ---
+{{ hv.avc_denials if hv.avc_denials not in ['no-avc-denials', ''] else '(yok)' }}
+
+--- [SSH GIRIS HATALARI] ---
+{{ hv.ssh_fail_count }}
+{{ hv.ssh_failures if hv.ssh_failures not in ['no-ssh-failures', ''] else '(yok)' }}
+
+--- [LOG ANALIZI: KRITIK LOGLAR] ---
+{{ hv.sys_critical if hv.sys_critical not in ['no-critical-logs', ''] else '(yok)' }}
+
+--- [LOG ANALIZI: DISK I/O HATALARI] ---
+{{ hv.disk_errors if hv.disk_errors not in ['no-disk-errors', ''] else '(yok)' }}
+
+--- [LOG ANALIZI: AG HATALARI] ---
+{{ hv.net_errors if hv.net_errors not in ['no-network-errors', ''] else '(yok)' }}
+
+--- [LOG ANALIZI: SERVIS YENiDEN BASLAMA] ---
+{{ hv.svc_restarts }}
+
+--- [LOG ANALIZI: KERNEL PANIK / WATCHDOG] ---
+{{ hv.kernel_panics if hv.kernel_panics not in ['no-panic-events', ''] else '(yok)' }}
+
+--- [LOG ANALIZI: CORE DUMP] ---
+{{ hv.coredumps if hv.coredumps not in ['no-coredumps', ''] else '(yok)' }}
+
+--- [LOG ANALIZI: AUDIT OLAYLARI] ---
+{{ hv.audit_events if hv.audit_events not in ['ausearch-not-available', ''] else '(yok)' }}
+
+--- [LOG ANALIZI: /VAR/LOG/MESSAGES HATALARI] ---
+{{ hv.varlog_errors if hv.varlog_errors not in ['log-file-not-found', ''] else '(yok)' }}
+
+{% if 'patroni' in hv.group %}
+--- [PATRONI SERVIS DURUMU] ---
+{{ hv.patroni_svc }}
+
+--- [PATRONI CLUSTER LISTESI] ---
+{{ hv.patroni_list }}
+
+--- [PATRONI API SAGLIGI (HTTP {{ hv.patroni_api_status }})] ---
+{{ hv.patroni_api_health if hv.patroni_api_health | length > 2 else '(bos)' }}
+
+--- [PATRONI API CLUSTER] ---
+{{ hv.patroni_api_cluster if hv.patroni_api_cluster | length > 2 else '(bos)' }}
+
+--- [PATRONI HATALARI] ---
+{{ hv.patroni_errors if hv.patroni_errors | length > 2 else '(yok)' }}
+
+--- [PATRONI LIDER DEGISIMI / FAILOVER] ---
+{{ hv.patroni_failover if hv.patroni_failover not in ['no-failover-events', ''] else '(yok)' }}
+
+--- [PATRONI SON KAYITLAR] ---
+{{ hv.patroni_recent if hv.patroni_recent not in ['no-journal', ''] else '(yok)' }}
+
+--- [ETCD DURUMU] ---
+{{ hv.etcd_status }}
+
+--- [POSTGRESQL PROSES] ---
+{{ hv.pg_process }}
+
+--- [POSTGRESQL SURUM] ---
+{{ hv.pg_version }}
+
+--- [POSTGRESQL BAGLANTILAR] ---
+{{ hv.pg_connections }}
+
+--- [POSTGRESQL REPLIKASYON] ---
+{{ hv.pg_replication if hv.pg_replication | length > 2 else '(birincil veya yok)' }}
+
+--- [POSTGRESQL REPLIKASYON GECIKMESI] ---
+{{ hv.pg_repl_lag }}
+
+--- [POSTGRESQL VERITABANI BOYUTLARI] ---
+{{ hv.pg_db_sizes }}
+
+--- [POSTGRESQL UZUN SORGULAR] ---
+{{ hv.pg_long_queries if hv.pg_long_queries | length > 2 else '(yok)' }}
+
+--- [POSTGRESQL BGWRITER] ---
+{{ hv.pg_bgwriter }}
+
+--- [POSTGRESQL CACHE HIT] ---
+{{ hv.pg_cache_hit }}
+
+--- [POSTGRESQL BLOAT] ---
+{{ hv.pg_bloat if hv.pg_bloat | length > 2 else '(yok)' }}
+
+--- [POSTGRESQL KILITLER] ---
+{{ hv.pg_locks if hv.pg_locks | length > 2 else '(yok)' }}
+
+--- [POSTGRESQL WAL BOYUTU] ---
+{{ hv.pg_wal_size }}
+
+--- [POSTGRESQL REPLIKASYON SLOTLARI] ---
+{{ hv.pg_repl_slots if hv.pg_repl_slots | length > 2 else '(yok)' }}
+
+--- [DOGRULAMA v2: XID WRAPAROUND] ---
+{{ hv.pg_xid_wrap if hv.pg_xid_wrap | length > 2 else '(veri yok)' }}
+{{ hv.pg_xid_tables if hv.pg_xid_tables | length > 2 else '' }}
+
+--- [DOGRULAMA v2: VERI BUTUNLUGU (CHECKSUMS)] ---
+{{ hv.pg_checksums if hv.pg_checksums | length > 2 else '(veri yok)' }}
+
+--- [DOGRULAMA v2: IDLE-IN-TX / DB ISTATISTIK / SEQUENCE / 2PC] ---
+{{ hv.pg_idle_tx }}
+{{ hv.pg_db_stats }}
+{{ hv.pg_sequences if hv.pg_sequences | length > 2 else '(sequence yok)' }}
+{{ hv.pg_prepared if hv.pg_prepared | length > 2 else '(2PC yok)' }}
+
+--- [DOGRULAMA v2: PATRONI PAUSE / WATCHDOG / ETCD ALARM / SNAPSHOT] ---
+{{ hv.patroni_pause }}
+{{ hv.watchdog_state }}
+{{ hv.etcd_alarms }}
+{{ hv.etcd_snap }}
+
+--- [OLAY IMZASI: TTL KURALI / GOZCU CAPRAZ / SENKRON (PAT-07)] ---
+{{ hv.clock_guard | default('(veri yok)') }}
+
+--- [BELLEK GERI KAZANIM (MEM-01 MGLRU / MEM-02 reclaim)] ---
+{{ hv.mem_reclaim | default('(veri yok)') }}
+
+--- [PAKET SERI SAPMASI (PKG-01)] ---
+{{ hv.pkg_drift | default('(veri yok)') }}
+
+--- [TEK SAAT DUZENLEYICI (TIME-03)] ---
+{{ hv.time_regulator | default('(veri yok)') }}
+
+--- [SAAT SICRAMASI TANIKLARI] ---
+{{ hv.clock_jumps | default('(veri yok)') }}
+
+--- [DOGRULAMA v2: CHRONY / INODE / SERTIFIKA] ---
+{{ hv.chrony_sync }}
+{{ hv.inode_usage if hv.inode_usage | trim | length > 0 else '(inode temiz)' }}
+{{ hv.cert_expiry }}
+
+--- [POSTGRESQL WAL ARSIVLEYICI] ---
+{{ hv.pg_archiver if hv.pg_archiver | length > 2 else '(yok)' }}
+{% endif %}
+
+{% if 'haproxy' in hv.group %}
+--- [HAPROXY SERVIS DURUMU] ---
+{{ hv.haproxy_svc }}
+
+--- [HAPROXY ISTATISTIGI] ---
+{{ hv.haproxy_stat }}
+
+--- [HAPROXY BILGI] ---
+{{ hv.haproxy_info }}
+
+--- [HAPROXY SUNUCULARI] ---
+{{ hv.haproxy_servers }}
+
+--- [HAPROXY KONFIGURASYON OZETI] ---
+{{ hv.haproxy_cfg_summary }}
+
+--- [HAPROXY HATALARI] ---
+{{ hv.haproxy_errors if hv.haproxy_errors | length > 2 else '(yok)' }}
+
+--- [HAPROXY BACKEND OLAYLARI] ---
+{{ hv.haproxy_backend_events if hv.haproxy_backend_events not in ['no-backend-events', ''] else '(yok)' }}
+
+--- [HAPROXY HTTP STATS (yedek HTTP endpoint)] ---
+{{ hv.haproxy_stats_http if hv.haproxy_stats_http | length > 2 else '(erisim yok)' }}
+
+--- [PGBOUNCER SERVIS DURUMU] ---
+{{ hv.pgb_svc }}
+
+--- [PGBOUNCER ISTATISTIK (yazma)] ---
+{{ hv.pgb_stats_write if hv.pgb_stats_write not in ['pgbouncer-admin-not-accessible', ''] else '(erisim yok)' }}
+
+--- [PGBOUNCER HAVUZLAR (yazma)] ---
+{{ hv.pgb_pools_write if hv.pgb_pools_write not in ['pgbouncer-admin-not-accessible', ''] else '(erisim yok)' }}
+
+--- [PGBOUNCER SUNUCULAR (yazma)] ---
+{{ hv.pgb_servers_write if hv.pgb_servers_write not in ['pgbouncer-admin-not-accessible', ''] else '(erisim yok)' }}
+
+--- [PGBOUNCER AKTIF ISTEMCI SAYISI (yazma portu)] ---
+{{ hv.pgb_clients_write }}
+
+--- [PGBOUNCER KONFIGURASYON] ---
+{{ hv.pgb_config if hv.pgb_config not in ['pgbouncer-admin-not-accessible', ''] else '(erisim yok)' }}
+
+--- [PGBOUNCER HATALARI] ---
+{{ hv.pgb_errors if hv.pgb_errors not in ['no-pgbouncer-errors', ''] else '(yok)' }}
+
+--- [PGBOUNCER HAVUZ DOLULUGU] ---
+{{ hv.pgb_pool_full }}
+
+--- [KEEPALIVED SERVIS DURUMU] ---
+{{ hv.kp_svc }}
+
+--- [VIP DURUMU] ---
+{{ hv.kp_vip }}
+{{ hv.kp_vips }}
+
+--- [KEEPALIVED VRRP DURUM DOSYASI] ---
+{{ hv.kp_state_file if hv.kp_state_file not in ['state-file-not-found', ''] else '(durum dosyasi bulunamadi)' }}
+
+--- [KEEPALIVED KONFIGURASYON] ---
+{{ hv.kp_cfg }}
+
+--- [KEEPALIVED HATALARI/GECISLER] ---
+{{ hv.kp_errors if hv.kp_errors not in ['no-keepalived-logs', ''] else '(yok)' }}
+
+--- [VRRP GECIS OLAYLARI] ---
+{{ hv.kp_transitions if hv.kp_transitions not in ['no-vrrp-transitions', ''] else '(yok)' }}
+
+--- [VIP PING TESTI] ---
+{{ hv.kp_vip_ping }}
+{% endif %}
+
+--- [PCP DURUMU] ---
+PCP Kurulum: {{ hv.pcp_available }}
+{% if hv.pcp_available == 'installed' %}
+Servisler  : {{ hv.pcp_services }}
+Anlik Metrik: {{ hv.pcp_current }}
+
+--- [PMSTAT KOLON ACIKLAMASI] ---
+  loadavg : 1 dakikalik yuk ortalamasi
+  swpd    : swap kullanim (KB)
+  free    : bos bellek (KB)
+  buff    : tampon onbellegi (KB)
+  cache   : sayfa onbellegi (KB; m=MB)
+  si / so : swap giris / cikis (KB/s)
+  bi / bo : disk blok giris / cikis (blok/s)
+  in      : kesmeler/saniye (interrupt)
+  cs      : baglan degisimi/saniye (context switch)
+  us/sy/id: kullanici% / sistem% / bosta%
+pmstat Ozeti: {{ hv.pcp_pmstat }}
+{% if hv.pcp_history not in ['pcp-archive-not-found','pcp-not-installed',''] and hv.pcp_history | length > 10 %}
+
+--- [GECMIS METRIKLER (son {{ health_since_hours }}h, {{ health_pcp_history_step }} aralik)] ---
+Kolon sirasi (ilk iki satir baslik, sonrasi CSV veri):
+  Zaman, CPU-kullanici%, CPU-sistem%, CPU-iowait%, Bellek(KB), Disk-okuma(B/s), Disk-yazma(B/s)
+Ornekleme adimi {{ health_pcp_history_step }} → kisa sureli anomaliler (spike, latency burst) tabloda gorunur.
+{{ hv.pcp_history }}
+{% endif %}
+{% if hv.pcp_top_consumers not in ['pcp-not-installed','arsiv-bulunamadi',''] and hv.pcp_top_consumers | length > 10 %}
+
+--- [EN FAZLA KAYNAK KULLANANLAR (son {{ health_pcp_analysis_hours }}h)] ---
+{{ hv.pcp_top_consumers }}
+{% endif %}
+{% endif %}
+
+================================================================================
+{% endfor %}
+Rapor Dosyalari:
+  HTML : {{ health_report_dir }}/infra-health-{{ ansible_date_time.date }}-{{ ansible_date_time.hour }}{{ ansible_date_time.minute }}.html
+  TXT  : {{ health_report_dir }}/infra-health-{{ ansible_date_time.date }}-{{ ansible_date_time.hour }}{{ ansible_date_time.minute }}.txt
+  LOG  : {{ health_log_dir }}/infra-health-{{ ansible_date_time.date }}-{{ ansible_date_time.hour }}{{ ansible_date_time.minute }}.log
+================================================================================

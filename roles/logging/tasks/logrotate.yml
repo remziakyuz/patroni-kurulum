@@ -1,0 +1,52 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  logrotate — zamanlayıcı ve yapılandırma doğrulaması
+#  RHEL 9'da logrotate cron değil systemd timer ile çalışır; timer
+#  kapalıysa TÜM rotasyonlar sessizce durur → burada garanti edilir.
+# =====================================================================
+
+- name: logrotate kurulu
+  ansible.builtin.dnf:
+    name: logrotate
+    state: present
+
+- name: logrotate.timer etkin ve çalışıyor
+  ansible.builtin.systemd:
+    name: logrotate.timer
+    state: started
+    enabled: true
+
+# Taze sistemde /var/lib/logrotate/logrotate.status henüz YOKTUR ve
+# 'logrotate -d' bunun için "error: error opening state file" basar →
+# aşağıdaki denetim yanlış pozitif FAIL verir.
+# Durum dosyası yoksa logrotate bir kez gerçek koşturulur
+# (zararsız — normal günlük işlem) ve dosya oluşur; creates: idempotent.
+- name: logrotate durum dosyasını oluştur (yalnız taze sistemde)
+  ansible.builtin.command: logrotate /etc/logrotate.conf
+  args:
+    creates: /var/lib/logrotate/logrotate.status
+
+# Tüm logrotate yapılandırmasının sözdizimi denetimi (kuru çalışma —
+# hiçbir dosya döndürülmez). Bozuk bir /etc/logrotate.d dosyası tüm
+# rotasyonu durdurabilir; hatayı deploy anında yakala.
+- name: logrotate yapılandırma denetimi (kuru çalışma)
+  ansible.builtin.command: logrotate -d /etc/logrotate.conf
+  register: _logrotate_check
+  changed_when: false
+  failed_when: >-
+    _logrotate_check.rc != 0 or
+    ('error:' in _logrotate_check.stderr | lower)
+
+- name: Log disk kullanım özeti
+  ansible.builtin.shell: |
+    set -o pipefail
+    du -sh /var/log 2>/dev/null | awk '{print "/var/log toplam: "$1}'
+    df -h /var/log | awk 'NR>1 {print "fs: kullanılan="$3" / toplam="$2" ("$5")"}'
+  register: _log_disk
+  changed_when: false
+
+- name: Log yönetimi durumu
+  ansible.builtin.debug:
+    msg: "{{ _log_disk.stdout_lines + ['logrotate: sözdizimi TEMİZ, timer etkin'] }}"

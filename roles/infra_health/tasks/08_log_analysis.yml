@@ -1,0 +1,215 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# ── Sistem geneli kritik loglar ───────────────────────────────────────
+- name: Sistem kritik logları (son {{ health_since_hours }} saat, p0-p3)
+  ansible.builtin.shell: |
+    _n={{ health_log_lines }}
+    journalctl --since "{{ health_since_hours }} hours ago" \
+      -p 0..3 --no-pager -n "$_n" 2>/dev/null \
+      || grep -h -E 'emerg|alert|crit|error' \
+           /var/log/messages /var/log/syslog 2>/dev/null \
+      | tail -"$_n" || echo "no-critical-logs"
+  register: _sys_critical
+  changed_when: false
+  ignore_errors: true
+
+- name: Sistem hata logları özet (son {{ health_since_hours }} saat, servis bazlı)
+  ansible.builtin.shell: |
+    result=$(journalctl --since "{{ health_since_hours }} hours ago" \
+      -p 0..3 --no-pager 2>/dev/null \
+      | grep -v "^-- No entries" \
+      | awk '{print $5}' | sort | uniq -c | sort -rn | head -20)
+    if [ -z "$result" ]; then echo "no-critical-logs"; else echo "$result"; fi
+  register: _sys_err_summary
+  changed_when: false
+  ignore_errors: true
+
+# ── /var/log/messages özeti ───────────────────────────────────────────
+# NOT: Ansible modül çağrıları syslog'a "ansible-..." satırları yazar ve bu
+# satırlar parametre metinleri yüzünden (örn. "ignoreerrors=False") hata
+# desenine yanlış eşleşir — kendi sağlık koşumuzun izlerini dışlıyoruz.
+- name: /var/log/messages — son {{ health_log_lines }} satır hata
+  ansible.builtin.shell: |
+    if [ -f /var/log/messages ]; then
+      grep -E 'error|ERROR|WARN|CRIT|FAIL' /var/log/messages \
+        | grep -v 'ansible-' | tail -{{ health_log_lines }}
+    else
+      echo "log-file-not-found"
+    fi
+  register: _varlog_errors
+  changed_when: false
+  ignore_errors: true
+
+# ── Disk I/O hataları ─────────────────────────────────────────────────
+# NOT: "XFS" veya "EXT4" tek başına kullanılmaz — boot sırasında
+# "XFS (dm-2): Ending clean mount" gibi NORMAL mesajlar da eşleşir.
+# Sadece hata/bozulma içeren mesajlar hedeflenir.
+- name: Disk I/O ve dosya sistemi hataları
+  ansible.builtin.shell: |
+    _n={{ health_log_lines }}
+    journalctl --since "{{ health_since_hours }} hours ago" \
+      --no-pager -k -n "$_n" \
+      -g "I/O error|XFS.*error|XFS.*corruption|XFS.*failed|XFS.*corrupt|EXT4.*error|EXT4.*corruption|LVM.*error|SCSI.*error|nvme.*error|block.*error" 2>/dev/null \
+      | grep -v "Ending clean mount\|Starting recovery\|Recovery complete\|mounted filesystem\|log size\|quotacheck" \
+      || echo "no-disk-errors"
+  register: _disk_errors
+  changed_when: false
+  ignore_errors: true
+
+# ── Ağ hataları ───────────────────────────────────────────────────────
+# NOT: Geniş "TCP" deseni boot sırasındaki "TCP hash table entries"
+# mesajlarını yakalar. "ata*: SATA link down" ağ sorunu değil,
+# sanal makinede bağlı olmayan SATA portlarının normal mesajıdır.
+- name: Ağ bağlantı hataları (son {{ health_since_hours }} saat)
+  ansible.builtin.shell: |
+    _n={{ health_log_lines }}
+    journalctl --since "{{ health_since_hours }} hours ago" \
+      --no-pager -k -n "$_n" \
+      -g "link down|network.*error|dropped packets|packet.*dropped|unreachable" 2>/dev/null \
+      | grep -v "ata[0-9]\|SStatus\|SControl\|TCP.*entries\|TCP.*configured\|MPTCP\|hash table" \
+      || echo "no-network-errors"
+  register: _net_errors
+  changed_when: false
+  ignore_errors: true
+
+# ── Servis yeniden başlatma geçmişi ───────────────────────────────────
+- name: Servis yeniden başlatmaları (son {{ health_since_hours }} saat)
+  ansible.builtin.shell: |
+    for svc in patroni haproxy keepalived pgbouncer etcd postgresql; do
+      count=$(journalctl --since "{{ health_since_hours }} hours ago" \
+        -u $svc --no-pager 2>/dev/null \
+        | grep -c "Started\|Stopped\|start request\|stop request" || true)
+      echo "$svc restarts/events=$count"
+    done
+  register: _svc_restarts
+  changed_when: false
+  ignore_errors: true
+
+# ── Saat sıçraması tanıkları ───────────────────────────────
+# DÖRT BAĞIMSIZ TANIK aranır; tek kaynak yetmez:
+#   journald  "Time jumped backwards, rotating."     → bağımsız gözlem
+#   chronyd   "time jump detected"                   → GÖZLEM (chronyd YAPMADI)
+#   chronyd   "System clock was stepped by X"        → EYLEM (chronyd yaptı)
+#   etcd      "prober found high clock drift"        → akranlar arası ölçüm
+#
+# KAYNAK DARALTMA (ilk sürüm hatası): geniş `journalctl -g`
+# deseni, sağlık koşusunun KENDİ ansible komut metnini journal'da
+# eşleştiriyordu ve çok-satırlı kaydın devam satırları `grep -v` ile
+# ayıklanamıyordu (coredump kontrolünde öğrenilen tuzağın aynısı) —
+# rapora betiğin kendi metni düşüyordu. Çözüm: her tanık KENDİ
+# kaynağından (-t systemd-journald / -t chronyd / -u etcd) sorgulanır.
+#
+# Küçük adımlar (|X| < 0,5 sn) kümeyi etkilemez ve chrony'nin normal
+# düzeltmesidir; ayrıca SAYILIR ama tanık listesine girmez.
+#
+# BAĞLAM AYRIMI (taze kurulum bulgusu): sıfırlanmış bir VM
+# açıldığında saati geride olur; chronyd kurulum sırasında başlatılınca
+# farkı ADIMLAYARAK kapatır (ör. +1,12 sn). Bu, Patroni HENÜZ ÇALIŞMIYORKEN
+# olur ve kümeyi etkilemesi imkânsızdır — ama ilk sürüm bunu canlı kümedeki
+# sıçramayla aynı kırmızı tanık olarak raporluyordu. Her taze kurulumda
+# çıkan bir kırmızı, operatörü kırmızıyı yok saymaya alıştırır.
+# Ayrım ölçütü: tanığın damgası, düğümün journal'ındaki İLK Patroni
+# kaydından ÖNCE mi? Öncesiyse KURULUM-PENCERESI (bilgi), sonrasıysa
+# CANLI-TANIK (kırmızı). Gerçek kazada Patroni günlerdir çalışmaktadır ve
+# ilk kayıt sıçramadan çok öncedir → tanık kırmızı kalır, GİZLENMEZ.
+# Patroni hiç kurulmamış düğümlerde (LB/yedek) ayrım yapılmaz: CANLI sayılır.
+# UYARI: bu satırlar asla 'sort' ile sıralanmaz — geri adımlanmış damga
+# kronolojik yerinden kayar ve olayı GİZLER.
+- name: Saat sıçraması tanıkları (son {{ health_since_hours }} saat)
+  ansible.builtin.shell: |
+    PEN="{{ health_since_hours }} hours ago"
+    A=$(journalctl --since "$PEN" -t systemd-journald -o short-iso --no-pager \
+        -g 'Time jumped backwards' 2>/dev/null | grep -v '^-- ')
+    B=$(journalctl --since "$PEN" -t chronyd -o short-iso --no-pager \
+        -g 'time jump detected' 2>/dev/null | grep -v '^-- ')
+    C=$(journalctl --since "$PEN" -t chronyd -o short-iso --no-pager \
+        -g 'System clock was stepped by' 2>/dev/null | grep -v '^-- ')
+    D=$(journalctl --since "$PEN" -u etcd -o short-iso --no-pager \
+        -g 'clock drift' 2>/dev/null | grep -v '^-- ')
+    BUYUK=$(printf '%s\n' "$C" | awk '{for(i=1;i<=NF;i++) if($i=="by"){v=$(i+1)+0; if(v<0) v=-v; if(v>=0.5) print}}')
+    KUCUK=$(printf '%s\n' "$C" | awk 'NF{for(i=1;i<=NF;i++) if($i=="by"){v=$(i+1)+0; if(v<0) v=-v; if(v<0.5) c++}} END{print c+0}')
+    # Patroni'nin journal'daki İLK kaydı (bu damgadan onceki tanik kurulum
+    # penceresine aittir). Kayit yoksa (LB/yedek dugum) ayrim yapilmaz.
+    PILK=$(journalctl -u patroni -o short-iso --no-pager 2>/dev/null \
+           | grep -v '^-- ' | head -1 | awk '{print $1}')
+    PILK_E=0
+    [ -n "$PILK" ] && PILK_E=$(date -d "$PILK" +%s 2>/dev/null || echo 0)
+    TANIK=$(printf '%s\n%s\n%s\n%s\n' "$A" "$B" "$BUYUK" "$D" | grep -v '^$')
+    if [ -z "$TANIK" ]; then
+      echo "saat-sicramasi-yok (kucuk_duzeltme=${KUCUK})"
+    else
+      CANLI=0
+      printf '%s\n' "$TANIK" | while IFS= read -r satir; do
+        [ -z "$satir" ] && continue
+        TS=$(printf '%s' "$satir" | awk '{print $1}')
+        TS_E=$(date -d "$TS" +%s 2>/dev/null || echo 0)
+        if [ "$PILK_E" -gt 0 ] && [ "$TS_E" -gt 0 ] && [ "$TS_E" -lt "$PILK_E" ]; then
+          echo "KURULUM-PENCERESI (Patroni henuz baslamamisti) $satir"
+        else
+          echo "CANLI-TANIK $satir"
+        fi
+      done
+      echo "(kucuk_duzeltme=${KUCUK} — |X| < 0,5 sn, bilgi · patroni_ilk_kayit=${PILK:-yok})"
+    fi
+  register: _clock_jumps
+  changed_when: false
+  ignore_errors: true
+
+# ── Watchdog ve sistem panik ──────────────────────────────────────────
+# NOT: "panic" yerine "kernel panic" kullanılır.
+# softdog init mesajı "soft_panic=0" içerir ve geniş "panic" deseniyle
+# yanlış eşleşir — bu bir hata DEĞİL, watchdog modülünün başlatma mesajıdır.
+- name: Kernel panic ve watchdog olayları (son {{ health_since_hours }} saat)
+  ansible.builtin.shell: |
+    result=$(journalctl --since "{{ health_since_hours }} hours ago" \
+      --no-pager -k -n 50 \
+      -g "kernel panic|Kernel panic|RIP:|Call Trace:|segfault at|BUG: " 2>/dev/null \
+      | grep -v "^-- " \
+      | grep -v "soft_panic\|softdog\|soft_noboot\|soft_margin")
+    if [ -z "$result" ]; then echo "no-panic-events"; else echo "$result"; fi
+  register: _kernel_panics
+  changed_when: false
+  ignore_errors: true
+
+# ── coredump ──────────────────────────────────────────────────────────
+# NOT: journalctl -g deseni tüm journal'da arar; önceki sağlık koşusunun
+# journal'a loglanan ansible komut metinleri de ("segfault", "coredump"
+# kelimeleri komutun içinde geçer) eşleşir ve çok-satırlı kayıtların devam
+# satırları grep -v ile ayıklanamaz. Kesin çözüm: kaynak daraltma —
+# gerçek coredump'lar yalnızca 'kernel' (segfault at ...) ve
+# 'systemd-coredump' (Process ... dumped core) identifier'larından gelir.
+- name: Core dump olayları (son {{ health_since_hours }} saat)
+  ansible.builtin.shell: |
+    result=$(journalctl --since "{{ health_since_hours }} hours ago" \
+      --no-pager -n 20 -t kernel -t systemd-coredump \
+      -g "core dump|coredump|segfault|SIGSEGV" 2>/dev/null \
+      | grep -v "^-- ")
+    if [ -z "$result" ]; then echo "no-coredumps"; else echo "$result"; fi
+  register: _coredumps
+  changed_when: false
+  ignore_errors: true
+
+# ── Son yeniden başlatma zamanı ───────────────────────────────────────
+- name: Son sistem başlatma zamanı
+  ansible.builtin.shell: |
+    set -o pipefail
+    last_boot=$(who -b 2>/dev/null | awk '{print $3,$4}')
+    uptime_sec=$(awk '{print $1}' /proc/uptime | cut -d. -f1)
+    uptime_days=$((uptime_sec/86400))
+    uptime_hrs=$(( (uptime_sec%86400)/3600 ))
+    uptime_min=$(( (uptime_sec%3600)/60 ))
+    echo "last_boot=$last_boot"
+    echo "uptime=${uptime_days}d ${uptime_hrs}h ${uptime_min}m"
+  register: _last_boot
+  changed_when: false
+
+# ── Auditd önemli olaylar ─────────────────────────────────────────────
+- name: Auditd önemli olayları (son {{ health_since_hours }} saat)
+  ansible.builtin.shell: |
+    ausearch -ts "{{ health_since_hours }} hours ago" -m USER_AUTH,USER_LOGIN \
+      --no-locale 2>/dev/null | tail -30 \
+      || echo "ausearch-not-available"
+  register: _audit_events
+  changed_when: false
+  ignore_errors: true

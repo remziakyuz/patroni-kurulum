@@ -1,0 +1,40 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  kume-db-on-kapi.yml — DB düğümüne DOKUNMADAN ÖNCE küme sağlık kapısı
+#  (19-kontrollu-yama ve 03-security AŞAMA 3 ortak kullanır)
+#
+#  Şart: tam 1 lider (running); tüm üyeler running/streaming; tüm
+#  replikaların gecikmesi SAYI ve ≤ kume_lag_esik_mb (quorum kipinde alan
+#  adı 'Replay Lag'; 'unknown' sağlıklı SAYILMAZ); beklenen tüm üyeler
+#  listede; etcd tüm uçlar sağlıklı. Çıktı: _kume_on.stdout = lider adı,
+#  _kume_lider_mi = bu düğüm lider mi.
+# =====================================================================
+- name: "Ön kapı: küme sağlıklı (1 lider, üyeler streaming, gecikme ≤ {{ kume_lag_esik_mb | default(16) }} MB, etcd tam)"
+  ansible.builtin.shell: |
+    set -eo pipefail
+    patronictl -c /etc/patroni/patroni.yml list -f json | python3 -c '
+    import json, sys
+    d = json.load(sys.stdin)
+    lag = lambda m: m.get("Replay Lag", m.get("Lag in MB"))
+    lider = [m for m in d if m.get("Role") == "Leader" and m.get("State") == "running"]
+    kotu = [m["Member"] for m in d if m.get("State") not in ("running", "streaming")]
+    gec = [m["Member"] for m in d if m.get("Role") != "Leader"
+           and not (m.get("State") == "streaming" and isinstance(lag(m), (int, float))
+                    and lag(m) <= {{ kume_lag_esik_mb | default(16) }})]
+    beklenen = set({{ groups['patroni'] | map('extract', hostvars, 'node_name') | list | to_json }})
+    eksik = sorted(beklenen - {m["Member"] for m in d})
+    assert len(lider) == 1 and not kotu and not gec and not eksik, (len(lider), kotu, gec, eksik)
+    print(lider[0]["Member"])'
+    etcdctl --endpoints={{ etcd_client_endpoints }} {{ etcdctl_tls_flags }} endpoint health >/dev/null
+  register: _kume_on
+  check_mode: false   # salt okunur kapı — --check'te de değerlendirilir
+  retries: "{{ kume_on_kapi_deneme | default(30) }}"
+  delay: 10
+  until: _kume_on.rc == 0
+  changed_when: false
+
+- name: Bu düğüm lider mi (kapıdan yeni okunan lider)
+  ansible.builtin.set_fact:
+    _kume_lider_mi: "{{ (_kume_on.stdout_lines | first | trim) == node_name }}"

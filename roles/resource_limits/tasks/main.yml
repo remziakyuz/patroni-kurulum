@@ -1,0 +1,168 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  resource_limits — OOM Killer koruması + kullanıcı kaynak kısıtı  — v1.0
+#
+#  TASARIM:
+#    1. Kritik servisler (etcd, patroni, haproxy, vb.) + sshd için
+#       OOMScoreAdjust=-1000 → OOM Killer tarafından asla seçilmez.
+#    2. KATMANLI kullanıcı izolasyonu (user_slices.yml):
+#       user.slice toplam güvenlik ağı + user-.slice.d KULLANICI-BAŞINA
+#       şablon + root muafiyeti. Bir kullanıcı kendi limitine takılır;
+#       diğer kullanıcıları, root'u ve servisleri ETKİLEYEMEZ.
+#    3. Non-root SSH kullanıcıları PAM üzerinden OOM skoru yükseltilir
+#       → bellek baskısında servislere (-1000) göre önce hedef alınır.
+# =====================================================================
+
+# --- 1) Kritik servisler: OOM koruması --------------------------------
+
+- name: Kritik servis override dizinleri
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}.service.d"
+    state: directory
+    mode: "0755"
+  loop: "{{ protected_services }}"
+
+- name: "Kritik servisler — OOMScoreAdjust=-1000"
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/{{ item }}.service.d/oom-protect.conf"
+    mode: "0644"
+    content: |
+      [Service]
+      OOMScoreAdjust=-1000
+      MemorySwapMax=0
+  loop: "{{ protected_services }}"
+  notify: systemd daemon-reload
+
+- name: sshd override dizini
+  ansible.builtin.file:
+    path: /etc/systemd/system/sshd.service.d
+    state: directory
+    mode: "0755"
+
+- name: sshd — OOM koruması (listening parent)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/sshd.service.d/oom-protect.conf
+    mode: "0644"
+    content: |
+      [Service]
+      OOMScoreAdjust=-1000
+  notify: systemd daemon-reload
+
+# --- 2+3) Katmanlı kullanıcı kaynak izolasyonu ------------------------
+#
+# user.slice toplamları + user-.slice.d kullanıcı-başına şablonu +
+# root muafiyeti. Tek doğruluk kaynağı: user_slices.yml (security rolü
+# de aynı dosyayı include_role ile çalıştırır — çift yönetim yok).
+
+- name: Katmanlı kullanıcı slice limitleri (toplam + kullanıcı-başına + root)
+  ansible.builtin.import_tasks: user_slices.yml
+
+# --- 4) PAM limitleri — proses ve dosya tanıtıcı sayısı --------------
+# nproc hard, kullanıcı-başına TasksMax ile hizalı (256) — TOPLAM
+# TasksMax (32768) DEĞİL: PAM oturum-bazlı, cgroup slice-bazlı katman.
+
+- name: /etc/security/limits.d/10-user-limits.conf
+  ansible.builtin.copy:
+    dest: /etc/security/limits.d/10-user-limits.conf
+    mode: "0644"
+    content: |
+      # Tüm kullanıcılar için hard limitler (root ve postgres hariç)
+      *         hard  nproc   {{ user_slice_user_tasks_max }}
+      *         hard  nofile  4096
+      *         hard  nice    19
+      # Servis hesapları — kısıtlama yok
+      root      -     nproc   unlimited
+      postgres  -     nproc   unlimited
+      postgres  -     nofile  65536
+
+# --- 5) Kullanıcı oturumu OOM skoru — kabuk başlangıcında --
+#
+# NEDEN pam_exec DEĞİL: eski
+# pam_exec kancası HİÇ çalışmıyordu — (1) pam_exec oturum aşamasında ROOT
+# olarak koşar, betikteki "id -u = 0 ise çık" her zaman çıktı; (2) $$
+# kullanıcının kabuğu değil betiğin kendi PID'iydi. Oturumlar değeri
+# sshd'den (OOMScoreAdjust=-1000) miras alıyordu: TÜM SSH oturumları ve
+# onlardan başlatılan araçlar OOM'a karşı BAĞIŞIKTI (ölçülen: -1000).
+#
+# Yeni yöntem: süreç kendi oom_score_adj değerini ayrıcalıksız YÜKSELTEBİLİR
+# (düşürmek CAP_SYS_RESOURCE ister). /etc/profile.d betiği oturum kabuğunda
+# değeri yükseltir; kabuktan doğan her araç miras alır:
+#   root dışı kullanıcı → 500 (bellek baskısında önce hedef)
+#   root               → 0   (eski belgenin niyeti: "root ~0")
+# Kapsam: login kabukları (profile) + "ssh host komut" (bash, ~/.bashrc →
+# /etc/bashrc → profile.d). Ansible'ın /bin/sh -c komutları kapsam dışı.
+# SINIR (bilinçli): çekirdek, sürecin miras aldığı en düşük değere
+# (oom_score_adj_min = -1000) geri inmesine izin verir — bu bir KAZA
+# önceliğidir, kötü niyetli kullanıcıya karşı sınır DEĞİLDİR; o sınır
+# user-*.slice MemoryMax/TasksMax'tir. Yük: oturum başına tek dosya yazımı.
+- name: Kullanıcı oturumu OOM skoru (profile.d — yalnız yükseltir)
+  ansible.builtin.copy:
+    dest: /etc/profile.d/zz-oom-skor.sh
+    mode: "0644"
+    content: |
+      # patroni-kurulum resource_limits — oturum OOM önceliği
+      # Root dışı 500, root 0; yalnız YÜKSELTİR (düşürmez). Ayrıntı: ADMIN-HANDBOOK 15.4
+      _oom_h=500
+      [ "$(id -u)" -eq 0 ] && _oom_h=0
+      _oom_s=$(cat /proc/$$/oom_score_adj 2>/dev/null)
+      if [ -n "$_oom_s" ] && [ "$_oom_s" -lt "$_oom_h" ] 2>/dev/null; then
+        echo "$_oom_h" > /proc/$$/oom_score_adj 2>/dev/null
+      fi
+      unset _oom_h _oom_s
+
+- name: Eski (çalışmayan) PAM OOM kancasını kaldır
+  ansible.builtin.lineinfile:
+    path: /etc/pam.d/sshd
+    line: "session    optional     pam_exec.so /usr/local/sbin/set-user-oom-score.sh"
+    state: absent
+
+- name: Eski PAM OOM betiğini kaldır
+  ansible.builtin.file:
+    path: /usr/local/sbin/set-user-oom-score.sh
+    state: absent
+
+# --- 6) SSH login mesajı ---------------------------------------------
+
+- name: /etc/profile.d/00-resource-limits-notice.sh
+  ansible.builtin.copy:
+    dest: /etc/profile.d/00-resource-limits-notice.sh
+    mode: "0644"
+    content: |
+      #!/bin/bash
+
+      # UTF-8 karakter sayısına göre sağ boşluk ekle → kutu her zaman hizalı
+      # C.UTF-8 kullanılır (glibc >= 2.35 her zaman mevcut): en_US.UTF-8
+      # taze imajlarda kurulu olmayabiliyor ve her SSH oturumunda
+      # "setlocale: LC_ALL: cannot change locale" uyarısı basıyordu.
+      # Amaç aynı: tr_TR
+      # locale'de wc -m'nin bayt saymasını önlemek.
+      _pa() {
+        local text="$1" w=66
+        local len; len=$(LC_ALL=C.UTF-8 printf '%s' "$text" | LC_ALL=C.UTF-8 wc -m)
+        local pad=$(( w - len < 0 ? 0 : w - len ))
+        printf "│%s%*s│\n" "$text" "$pad" ""
+      }
+
+      OOM=$(cat /proc/$$/oom_score_adj 2>/dev/null || echo "?")
+      echo ""
+      echo "┌──────────────────────────────────────────────────────────────────┐"
+      _pa "   UYARI: KRİTİK HA SUNUCUSU — KİŞİSEL KAYNAK LİMİTLERİ AKTİF     "
+      echo "├──────────────────────────────────────────────────────────────────┤"
+      _pa "  Limitler KULLANICI BAŞINADIR (user-\$(id -u).slice):"
+      _pa "  CPU  Kota    : en fazla {{ user_slice_user_cpu_quota }}  (kişisel mutlak sınır)"
+      _pa "  RAM  Soft    : {{ _eff_user_mem_high }}  (throttle — SİZİN işleminiz yavaşlar)"
+      _pa "  RAM  Hard    : {{ _eff_user_mem_max }}  (OOM kill — SİZİN işleminiz ölür)"
+      _pa "  OOM  Skoru   : $OOM  (servisler=-1000; siz önce hedef)"
+      _pa "  Proses Limit : {{ user_slice_user_tasks_max }} proses/thread  (kişisel hard limit)"
+      echo "├──────────────────────────────────────────────────────────────────┤"
+      _pa "  Limit aşımı YALNIZCA sizi etkiler — diğer kullanıcılar, root   "
+      _pa "  ve HA servisleri (DB/etcd/haproxy) etkilenmez.                  "
+      _pa "  Durumunuz: systemctl status user-\$(id -u).slice                 "
+      echo "└──────────────────────────────────────────────────────────────────┘"
+      echo ""
+
+# Koşulsuz daemon-reload görevi KALDIRILDI: drop-in yazan
+# görevler zaten 'systemd daemon-reload' handler'ını bildiriyor —
+# değişiklik yoksa reload da yok (idempotent koşuda changed=0 hedefi).

@@ -1,0 +1,25 @@
+# {{ ansible_managed }}
+# Merkezi syslog iletimi (merkezi_izleme rolü). Tüm kayıtlar (imjournal
+# üzerinden journal dahil) {{ izleme_syslog_sunucu }}:{{ izleme_syslog_port }}/{{ izleme_syslog_protokol }}
+# adresine iletilir. Merkez erişilemezken kayıtlar disk destekli kuyrukta
+# bekler (en çok {{ izleme_syslog_kuyruk_azami }}), bağlantı gelince gönderilir.
+# queue.timeoutEnqueue="0". Bu ayar yokken (varsayılan: ileti başına 2 sn
+# bekleme) kuyruk dolunca YEREL günlükleme de fiilen duruyordu: lab ölçümünde (merkez kapalı, sınır
+# 1 MB, 4000 ileti) /var/log/messages 1242 iletide kaldı ve 30 sn boyunca ilerlemedi. "0" ile kuyruk
+# sınıra kadar diske yazılır (1044 KB), sınır aşılınca yalnız MERKEZE gidecek kopya atılır; yerel
+# dosyalara 4000/4000 yazıldı. Diskte yer varken ölçülen hızda ileti atılmadı: 1 sn içinde verilen
+# 15000 iletide kuyruk boyutu ayarlı ve ayarsız aynı (46476 KB). Daha yüksek hız ÖLÇÜLMEDİ.
+# Sınırlar: kuyruk dolunca atılan merkez kopyası sayılmaz ve alarm üretmez (izlenmiyor); merkez
+# dönünce kuyruğun boşalma hızı SINIRLANMAZ (etkisi ölçülmedi; merkez tarafında izlenir).
+action(type="omfwd"
+       target="{{ izleme_syslog_sunucu }}"
+       port="{{ izleme_syslog_port }}"
+       protocol="{{ izleme_syslog_protokol }}"
+       template="RSYSLOG_SyslogProtocol23Format"
+       queue.type="LinkedList"
+       queue.filename="merkezi_ilet"
+       queue.maxDiskSpace="{{ izleme_syslog_kuyruk_azami }}"
+       queue.saveOnShutdown="on"
+       queue.timeoutEnqueue="0"
+       action.resumeRetryCount="-1"
+       action.resumeInterval="10")

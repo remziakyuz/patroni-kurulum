@@ -1,0 +1,12 @@
+module my-gpg 1.0;
+
+require {
+    type gpg_agent_exec_t;
+    type rhsmcertd_t;
+    class file execute;
+}
+
+# rhsm (Red Hat Subscription Manager) sertifika yenileme servisi,
+# sistem kimliğini gpg ile imzalamak için gpg_agent çalıştırır.
+# RHEL 9 varsayılan politikası bu çalıştırmaya izin vermiyor.
+allow rhsmcertd_t gpg_agent_exec_t:file execute;

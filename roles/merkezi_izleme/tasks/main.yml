@@ -1,0 +1,362 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  merkezi_izleme — syslog iletimi + PCP merkezi erişim
+# =====================================================================
+
+# ── syslog ────────────────────────────────────────────────────────────
+# SELinux: RHEL'de 514/tcp rsh_port_t'dir (syslogd_port_t yalnız 601,
+# 20514/tcp). Etiketlenmezse rsyslogd bağlanamaz ve kayıtları SESSİZCE
+# kuyrukta biriktirir. seport tanımlıysa değiştirir (-m), yoksa ekler.
+- name: syslog — hedef portu SELinux'ta syslogd_port_t
+  ansible.builtin.shell: |
+    set -o pipefail
+    # Aynı port hem politika (rsh_port_t) hem yerel değişiklik (syslogd_port_t)
+    # satırında görünür; HERHANGİ bir syslogd_port_t satırı aranır — "ilk
+    # satır" (head -1) her koşuda yeniden etiketliyordu.
+    t=$(semanage port -l | awk -v p="{{ izleme_syslog_port }}" -v pr="{{ izleme_syslog_protokol }}" \
+        '$2==pr { n=split($0,a,/[ ,]+/); for(i=3;i<=n;i++) if(a[i]==p) print $1 }')
+    echo "$t" | grep -qx syslogd_port_t && {{ '{' }} echo "zaten"; exit 0; {{ '}' }}
+    if [ -n "$t" ]; then
+      semanage port -m -t syslogd_port_t -p {{ izleme_syslog_protokol }} {{ izleme_syslog_port }}
+    else
+      semanage port -a -t syslogd_port_t -p {{ izleme_syslog_protokol }} {{ izleme_syslog_port }}
+    fi
+    echo "etiketlendi"
+  register: _izl_seport
+  changed_when: "'etiketlendi' in _izl_seport.stdout"
+  when: izleme_syslog_sunucu | length > 0 and izleme_syslog_hazir | bool
+
+- name: syslog — merkezi iletim yapılandırması
+  ansible.builtin.template:
+    src: 90-merkezi-syslog.conf.j2
+    dest: /etc/rsyslog.d/90-merkezi-syslog.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: rsyslogd -N1 -f %s
+  notify: restart rsyslog
+  when: izleme_syslog_sunucu | length > 0 and izleme_syslog_hazir | bool
+
+- name: syslog — merkez tanımsız ya da hazır değilse iletim dosyasını kaldır
+  ansible.builtin.file:
+    path: /etc/rsyslog.d/90-merkezi-syslog.conf
+    state: absent
+  notify: restart rsyslog
+  when: izleme_syslog_sunucu | length == 0 or not (izleme_syslog_hazir | bool)
+
+# ── PCP: yalnız tanımlı merkezlere, kaynak kısıtlı ───────────────────
+# pmcd'nin dış arabirimde dinlemesi (PMCD_LOCAL=0) pcp_setup rolünde aynı
+# değişkenle belirlenir (izleme_pmlogger_kaynaklari) — iki rol çekişmez.
+- name: PCP — pmcd (44321) yalnız merkezi pmlogger'dan
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule family="ipv4" source address="{{ item }}/32"
+      port port="44321" protocol="tcp" accept
+    zone: public
+    permanent: true
+    immediate: true
+    state: enabled
+  loop: "{{ izleme_pmlogger_kaynaklari }}"
+
+- name: PCP — pmproxy (44322) yalnız Grafana/Prometheus'tan
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule family="ipv4" source address="{{ item }}/32"
+      port port="44322" protocol="tcp" accept
+    zone: public
+    permanent: true
+    immediate: true
+    state: enabled
+  loop: "{{ izleme_pmproxy_kaynaklari }}"
+
+# Patroni REST /metrics (yerleşik Prometheus çıktısı; salt okunur GET, istemci
+# sertifikası gerekmez, TLS iç CA ile). YÜK: istek başına ~50 ms, 5 KB (lab).
+- name: Patroni REST (metrik) - yalnız Grafana/Prometheus'tan
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule family="ipv4" source address="{{ item }}/32"
+      port port="{{ patroni_rest_port | default(8008) }}" protocol="tcp" accept
+    zone: public
+    permanent: true
+    immediate: true
+    state: enabled
+  loop: "{{ izleme_patroni_metrik_kaynaklari }}"
+  when: inventory_hostname in groups.get('patroni', [])
+
+# -- PgBouncer iç havuz istatistikleri (mmv.ha.pgb.*) ------------------
+# Toplayıcı pgbouncer kullanıcısıyla koşar (yönetim soketi parolasız, salt okunur
+# SHOW komutları); durum dosyasını ha-metrik-yayinci yayınlar. Yük: betik başlığı.
+- name: PgBouncer toplayıcısı gerekli mi
+  ansible.builtin.set_fact:
+    _pgb_toplayici_gerekli: >-
+      {{ (izleme_metrik_yayinci_enabled | bool) and (izleme_pgb_durum_enabled | bool)
+         and inventory_hostname in groups.get('haproxy', []) }}
+
+- name: pgb-durum-toplayici betiği
+  ansible.builtin.template:
+    src: pgb-durum-toplayici.py.j2
+    dest: /usr/local/sbin/pgb-durum-toplayici.py
+    owner: root
+    group: root
+    mode: "0755"
+  notify: restart pgb-durum-toplayici
+  when: _pgb_toplayici_gerekli | bool
+
+- name: pgb-durum-toplayici systemd birimi (sürekli süreç, pgbouncer kullanıcısı)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/pgb-durum-toplayici.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # ansible tarafından yönetilir (merkezi_izleme rolü) - elle düzenlemeyin
+      [Unit]
+      Description=PgBouncer ic havuz istatistiklerini durum dosyasina yazar (mmv.ha.pgb kaynagi)
+      After=pgbouncer.service pgbouncer-ro.service
+
+      [Service]
+      Type=simple
+      User=pgbouncer
+      Group=pgbouncer
+      RuntimeDirectory=pgb-durum
+      RuntimeDirectoryMode=0755
+      ExecStart=/usr/local/sbin/pgb-durum-toplayici.py
+      Restart=on-failure
+      RestartSec=30
+      CPUQuota=5%
+      MemoryMax=64M
+      OOMScoreAdjust=800
+      Nice=10
+      NoNewPrivileges=true
+      ProtectSystem=strict
+      ProtectHome=true
+      PrivateTmp=true
+
+      [Install]
+      WantedBy=multi-user.target
+  register: _pgb_toplayici_birim
+  notify: restart pgb-durum-toplayici
+  when: _pgb_toplayici_gerekli | bool
+
+- name: pgb-durum-toplayici etkin ve çalışıyor
+  ansible.builtin.systemd:
+    name: pgb-durum-toplayici.service
+    enabled: true
+    state: started
+    # Yeniden yükleme yalnız birim dosyası değiştiyse (önceden her
+    # koşuda koşulsuzdu: 2000 sunucuda koşu başına binlerce gereksiz yeniden yükleme)
+    daemon_reload: "{{ _pgb_toplayici_birim is changed }}"
+  when:
+    - _pgb_toplayici_gerekli | bool
+    - not (ansible_check_mode and _pgb_toplayici_birim is changed)
+
+- name: pgb-durum-toplayici birimi var mı (gerekmiyorsa kaldırmak için)
+  ansible.builtin.stat:
+    path: /etc/systemd/system/pgb-durum-toplayici.service
+  register: _pgb_toplayici_eski
+  when: not (_pgb_toplayici_gerekli | bool)
+
+- name: pgb-durum-toplayici devre dışı (gerekmiyor)
+  ansible.builtin.systemd:
+    name: pgb-durum-toplayici.service
+    enabled: false
+    state: stopped
+  when:
+    - not (_pgb_toplayici_gerekli | bool)
+    - _pgb_toplayici_eski.stat.exists
+
+# -- Sertifika bitiş tarihleri (mmv.ha.sistem.sertifika_*) -------------
+- name: Sertifika durum servisi gerekli mi
+  ansible.builtin.set_fact:
+    _sertifika_durum_gerekli: >-
+      {{ (izleme_metrik_yayinci_enabled | bool) and (izleme_sistem_durum_enabled | bool) }}
+
+- name: ha-sertifika-durum betiği
+  ansible.builtin.template:
+    src: ha-sertifika-durum.py.j2
+    dest: /usr/local/sbin/ha-sertifika-durum.py
+    owner: root
+    group: root
+    mode: "0755"
+  notify: restart ha-sertifika-durum
+  when: _sertifika_durum_gerekli | bool
+
+- name: ha-sertifika-durum systemd birimi (sürekli süreç, yalnız okuma yetkisi)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/ha-sertifika-durum.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # ansible tarafından yönetilir (merkezi_izleme rolü) - elle düzenlemeyin
+      [Unit]
+      Description=Sertifika bitis tarihlerini durum dosyasina yazar (mmv.ha.sistem kaynagi)
+
+      [Service]
+      Type=simple
+      RuntimeDirectory=ha-sertifika-durum
+      RuntimeDirectoryMode=0755
+      ExecStart=/usr/local/sbin/ha-sertifika-durum.py
+      Restart=on-failure
+      # 60 yerine 300 sn. Okuma aralığı saatlerdir; kalıcı hatada her
+      # yeniden başlatma günlüğe (ve merkezi syslog'a) satır yazar (günde 1440 yerine 288).
+      RestartSec=300
+      CPUQuota=5%
+      MemoryMax=64M
+      OOMScoreAdjust=800
+      Nice=10
+      # Yalnız dosya okuma yetkisi; başka ayrıcalık yok, sistem salt okunur
+      CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+      NoNewPrivileges=true
+      ProtectSystem=strict
+      ProtectHome=true
+      PrivateTmp=true
+      PrivateNetwork=true
+      ProtectKernelTunables=true
+      ProtectControlGroups=true
+      RestrictAddressFamilies=AF_UNIX
+
+      [Install]
+      WantedBy=multi-user.target
+  register: _sertifika_durum_birim
+  notify: restart ha-sertifika-durum
+  when: _sertifika_durum_gerekli | bool
+
+- name: ha-sertifika-durum etkin ve çalışıyor
+  ansible.builtin.systemd:
+    name: ha-sertifika-durum.service
+    enabled: true
+    state: started
+    # Yeniden yükleme yalnız birim dosyası değiştiyse (önceden her
+    # koşuda koşulsuzdu: 2000 sunucuda koşu başına binlerce gereksiz yeniden yükleme)
+    daemon_reload: "{{ _sertifika_durum_birim is changed }}"
+  when:
+    - _sertifika_durum_gerekli | bool
+    - not (ansible_check_mode and _sertifika_durum_birim is changed)
+
+- name: ha-sertifika-durum birimi var mı (gerekmiyorsa kaldırmak için)
+  ansible.builtin.stat:
+    path: /etc/systemd/system/ha-sertifika-durum.service
+  register: _sertifika_durum_eski
+  when: not (_sertifika_durum_gerekli | bool)
+
+- name: ha-sertifika-durum devre dışı (gerekmiyor)
+  ansible.builtin.systemd:
+    name: ha-sertifika-durum.service
+    enabled: false
+    state: stopped
+  when:
+    - not (_sertifika_durum_gerekli | bool)
+    - _sertifika_durum_eski.stat.exists
+
+# -- Arşiv/yedek durum metrikleri (mmv.ha.*) ---------------------------
+- name: Metrik yayıncısı grupları (düğüm rolüne göre)
+  ansible.builtin.set_fact:
+    _yayinci_gruplar: >-
+      {{ (['arsiv'] if ((backup_enabled | default(false) | bool) and inventory_hostname in groups.get('patroni', [])) else [])
+         + (['yedek'] if ((backup_enabled | default(false) | bool) and inventory_hostname in groups.get('backup', [])) else [])
+         + (['lb'] if ((izleme_lb_durum_enabled | bool) and inventory_hostname in groups.get('haproxy', [])) else [])
+         + (['pgb'] if (_pgb_toplayici_gerekli | bool) else [])
+         + (['sistem'] if (izleme_sistem_durum_enabled | bool) else []) }}
+
+- name: Metrik yayıncısı gerekli mi
+  ansible.builtin.set_fact:
+    _yayinci_gerekli: >-
+      {{ (izleme_metrik_yayinci_enabled | bool) and (_yayinci_gruplar | length > 0) }}
+
+- name: ha-metrik-yayinci betiği
+  ansible.builtin.template:
+    src: ha-metrik-yayinci.py.j2
+    dest: /usr/local/sbin/ha-metrik-yayinci.py
+    owner: root
+    group: root
+    mode: "0755"
+  notify: restart ha-metrik-yayinci
+  when: _yayinci_gerekli | bool
+
+- name: ha-metrik-yayinci systemd birimi (sürekli süreç, pcp kullanıcısı)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/ha-metrik-yayinci.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # ansible tarafından yönetilir (merkezi_izleme rolü) - elle düzenlemeyin
+      [Unit]
+      Description=Arsiv, yedek, yuk dengeleyici, PgBouncer, saat ve sertifika durumunu PCP metrigi (mmv.ha) olarak yayinlar
+      After=pmcd.service
+
+      [Service]
+      Type=simple
+      User=pcp
+      Group=pcp
+      ExecStart=/usr/local/sbin/ha-metrik-yayinci.py {{ _yayinci_gruplar | join(' ') }}
+      Restart=on-failure
+      RestartSec=30
+      # Çıkış kodu 3 = yedek stanza listesi değişti, yeniden kayıt için
+      # bilerek çıkış. Hata sayılmaz (birim "failed" görünmez) ama yine yeniden başlatılır.
+      SuccessExitStatus=3
+      RestartForceExitStatus=3
+      CPUQuota=5%
+      MemoryMax=96M
+      OOMScoreAdjust=800
+      Nice=10
+
+      [Install]
+      WantedBy=multi-user.target
+  register: _yayinci_birim
+  notify: restart ha-metrik-yayinci
+  when: _yayinci_gerekli | bool
+
+- name: ha-metrik-yayinci etkin ve çalışıyor
+  ansible.builtin.systemd:
+    name: ha-metrik-yayinci.service
+    enabled: true
+    state: started
+    # Yeniden yükleme yalnız birim dosyası değiştiyse (önceden her
+    # koşuda koşulsuzdu: 2000 sunucuda koşu başına binlerce gereksiz yeniden yükleme)
+    daemon_reload: "{{ _yayinci_birim is changed }}"
+  when:
+    - _yayinci_gerekli | bool
+    - not (ansible_check_mode and _yayinci_birim is changed)
+
+- name: ha-metrik-yayinci birimi var mı (gerekmiyorsa kaldırmak için)
+  ansible.builtin.stat:
+    path: /etc/systemd/system/ha-metrik-yayinci.service
+  register: _yayinci_eski
+  when: not (_yayinci_gerekli | bool)
+
+- name: ha-metrik-yayinci devre dışı (gerekmiyor)
+  ansible.builtin.systemd:
+    name: ha-metrik-yayinci.service
+    enabled: false
+    state: stopped
+  when:
+    - not (_yayinci_gerekli | bool)
+    - _yayinci_eski.stat.exists
+
+- name: Merkezi syslog adresi kayıtlı, merkez henüz hazır değil
+  ansible.builtin.debug:
+    msg: >-
+      BİLGİ: merkezi syslog {{ izleme_syslog_sunucu }} kayıtlı fakat
+      izleme_syslog_hazir=false — iletim KAPALI. Merkez hazır bildirilince
+      vars.yml'de izleme_syslog_hazir: true yapıp
+      'ansible-playbook playbooks/04-pcp-setup.yml --tags izleme' koşun.
+  run_once: true
+  when: izleme_syslog_sunucu | length > 0 and not (izleme_syslog_hazir | bool)
+
+- name: Merkezi izleme adresleri eksik
+  ansible.builtin.debug:
+    msg: >-
+      UYARI: merkezi izleme adresi tanımlı değil —
+      {{ 'syslog ' if (izleme_syslog_sunucu | length == 0) else '' }}{{
+         'pmlogger ' if (izleme_pmlogger_kaynaklari | length == 0) else '' }}{{
+         'pmproxy' if (izleme_pmproxy_kaynaklari | length == 0) else '' }}.
+      Yeni sistem kurumsal izlemeye EKLENMEDİ. inventory/group_vars/all/vars.yml
+      izleme_* değişkenlerini doldurup 04-pcp-setup.yml'yi yeniden koşun.
+  run_once: true
+  when: >-
+    izleme_syslog_sunucu | length == 0 or izleme_pmlogger_kaynaklari | length == 0
+    or izleme_pmproxy_kaynaklari | length == 0

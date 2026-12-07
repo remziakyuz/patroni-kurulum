@@ -1,0 +1,64 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  07-admin-aliases.yml — Sistem Geneli Yönetim Alias'ları  — v2.0
+#
+#  ÜÇ BAĞLAMA dağıtır (şablon group_names'e göre mod seçer):
+#    patroni düğümleri : PG doğrudan düğüm IP'si; patronictl/etcd yerel
+#    haproxy düğümleri : PG VIP üzerinden; socket/pgbouncer yerel
+#    admin (controller): DAĞITILMAZ (Controller Dokunulmaz)
+#
+#  Sırlar /etc/profile.d'ye YAZILMAZ: root ~/.pgpass + ~/.patroni-aliases-secrets
+#  (0600).
+#
+#  Kullanım:
+#    ansible-playbook playbooks/07-admin-aliases.yml
+#
+#  Kurulum sonrası (hedefte):
+#    source /etc/profile.d/99-patroni-aliases.sh
+#    infra-help          # bağlama göre komut listesi
+#    infra-cluster       # her yerden tam küme görünümü
+# =====================================================================
+
+# AIDE onaylı değişiklik aralığının başı (yalnız denetleyicide değişken)
+- name: AIDE onaylı değişiklik aralığı başlangıcı
+  ansible.builtin.import_playbook: ortak/aide-onay-baslangic.yml
+
+- name: Alias'ları tüm altyapı düğümlerine dağıt
+  hosts: patroni:haproxy
+  gather_facts: true
+  any_errors_fatal: false
+  roles:
+    - admin_aliases
+
+# --- Admin sunucusu (Ansible controller) -----------------------------
+#  Mimari dışından yönetim: her zaman tek tek sunuculara girilmez;
+#  kontroller admin makinesinden yapılır. localhost hiçbir gruba üye
+#  olmadığından şablon otomatik 'admin' moduna düşer.
+- name: Controller (admin sunucusu) — DAĞITIM YOK
+  hosts: localhost
+  gather_facts: false
+  become: false
+  tasks:
+    # Controller Dokunulmaz kuralı
+    # controller'a sistem değişikliğini KESİNLİKLE yasaklar. Eski play
+    # "parolasız sudo varsa /etc/profile.d'ye yaz" diyordu; controller
+    # yenilenip parolasız sudo gelince become ile koştu, psql aradı ve adım
+    # 07 HATALI oldu. Sudo'nun varlığı İZİN DEĞİLDİR. Ayrıca
+    # end_play'den sonra bırakılan rol/post_tasks '--start-at-task' ile
+    # yine koşabiliyordu → controller'a yazan TÜM görevler kaldırıldı.
+    - name: "Controller alias dağıtımı yapılmaz (Controller Dokunulmaz kuralı)"
+      ansible.builtin.debug:
+        msg: >-
+          Controller'a sistem-geneli alias/paket/kimlik dosyası yazılmaz.
+          Alias'lar patroni ve haproxy düğümlerine dağıtıldı; oralarda
+          'source /etc/profile.d/99-patroni-aliases.sh' ve 'infra-help'.
+
+# Bu playbook /etc ya da /usr altını değiştirir; gece AIDE taraması
+# tabanı bu işarete göre ek okuma yapmadan günceller (playbooks/ortak/aide-onay-isareti.yml).
+- name: AIDE onaylı değişiklik işareti
+  ansible.builtin.import_playbook: ortak/aide-onay-isareti.yml
+  vars:
+    aide_onay_hedef: patroni:haproxy
+    aide_onay_kaynak: 07-admin-aliases

@@ -1,0 +1,9 @@
+module my-rhsmcertdworke 1.0;
+
+require {
+    type tmpfs_t;
+    type rhsmcertd_t;
+    class dir create;
+}
+
+allow rhsmcertd_t tmpfs_t:dir create;

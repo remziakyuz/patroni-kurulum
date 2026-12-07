@@ -1,0 +1,121 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# ── Rapor ODT kardeşi (KALICI KURAL, kullanıcı) ─────────────
+# Tüm raporlar md/txt/html'e ek olarak ODT biçiminde de bulunur. .txt →
+# depo içi stdlib üretici (tools/odt-uret.py — AWX EE'de de çalışır);
+# yalnız .html olan raporlar (güvenlik, db-test) → pandoc (controller'da
+# varsa). Üretilemezse koşum DÜŞMEZ, tek satır SORUN basılır. ODT'ler
+# kalıcı yayına da eklenir.
+- name: Rapor ODT kardeşlerini üret (controller)
+  ansible.builtin.shell: |
+    set -o pipefail
+    K="{{ playbook_dir }}/.."
+    REF="$K/templates/referans-a4.odt"
+    URETILEN=""; SORUN=""
+    for f in {{ rapor_yayin_dosyalar | map('quote') | join(' ') }}; do
+      [ -f "$f" ] || continue
+      case "$f" in
+        *.txt)  o="${f%.txt}.odt"; [ -f "${f%.txt}.html" ] && [ -f "$o" ] && continue
+                t=$(mktemp --suffix=.md)
+                { echo "# $(basename "$f" .txt)"; echo; echo '```'; cat "$f"; echo '```'; } > "$t"
+                python3 "$K/tools/odt-uret.py" "$t" "$o" --referans "$REF" >/dev/null 2>&1                   && chmod --reference="$f" "$o" && URETILEN="$URETILEN $o" || SORUN="$SORUN $(basename "$f")"
+                rm -f "$t" ;;
+        *.html) b="${f%.html}"; [ -f "$b.txt" ] && continue
+                o="$b.odt"
+                if command -v pandoc >/dev/null 2>&1; then
+                  pandoc "$f" -f html -t odt -o "$o" --reference-doc="$REF" 2>/dev/null                     && chmod --reference="$f" "$o" && URETILEN="$URETILEN $o" || SORUN="$SORUN $(basename "$f")"
+                else SORUN="$SORUN $(basename "$f")(pandoc-yok)"; fi ;;
+      esac
+    done
+    echo "uretilen=${URETILEN# }"
+    echo "sorun=${SORUN# }"
+  register: _rapor_odt
+  delegate_to: localhost
+  run_once: true
+  changed_when: "(_rapor_odt.stdout_lines | first) != 'uretilen='"
+  failed_when: false
+  when:
+    - rapor_odt_uret | default(true) | bool
+    - rapor_yayin_dosyalar | length > 0
+
+- name: "SORUN — bazı raporların ODT kardeşi üretilemedi (koşum etkilenmedi)"
+  ansible.builtin.debug:
+    msg: "SORUN: ODT üretilemedi: {{ _rapor_odt.stdout_lines[1] | default('') | regex_replace('^sorun=', '') }}"
+  run_once: true
+  when:
+    - _rapor_odt is defined
+    - (_rapor_odt.stdout_lines | default(['', 'sorun='])) | length > 1
+    - _rapor_odt.stdout_lines[1] != 'sorun='
+
+# rapor_yayin_dosyalar ROL PARAMETRESİ olarak gelir; set_fact rol
+# parametresini EZEMEZ (değişken önceliği) → ayrı liste kullanılır.
+- name: ODT kardeşlerini yayın listesine ekle
+  ansible.builtin.set_fact:
+    # HER çağrıda yeniden hesaplanır (fact play boyunca yaşar — önceki
+    # çağrının listesi sonraki yayına sızmasın).
+    _rapor_yayin_liste: >-
+      {{ rapor_yayin_dosyalar + (((_rapor_odt.stdout_lines | default(['uretilen='], true) | first)
+         | regex_replace('^uretilen=', '')).split() if (_rapor_odt.stdout_lines is defined) else []) }}
+  run_once: true
+
+# Raporların kalıcı kopyası — ilk patroni düğümü.
+# İLKE: yayın BAŞARISIZ OLSA BİLE koşum düşmez (rapor üretimi kurulumun
+# sonucunu belirlemez). Sorun tek satır SORUN olarak raporlanır.
+- name: Kalıcı rapor yayını (ilk patroni düğümü)
+  when:
+    - rapor_yayin_enabled | bool
+    - rapor_yayin_hedef | length > 0
+    - rapor_yayin_dosyalar | length > 0
+  block:
+    # Yalnız GERÇEKTEN üretilmiş dosyalar kopyalanır (bir rapor adımı
+    # atlanmış olabilir; olmayan dosya yayını düşürmemeli).
+    - name: Yayınlanacak dosyaları denetle
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: "{{ _rapor_yayin_liste | default(rapor_yayin_dosyalar) }}"
+      register: _rapor_stat
+      delegate_to: localhost
+      run_once: true
+      changed_when: false
+
+    - name: "Kalıcı rapor dizini ({{ rapor_yayin_hedef }}:{{ rapor_yayin_dizin }})"
+      ansible.builtin.file:
+        path: "{{ rapor_yayin_dizin }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      delegate_to: "{{ rapor_yayin_hedef }}"
+      run_once: true
+
+    - name: Raporları kalıcı düğüme kopyala
+      ansible.builtin.copy:
+        src: "{{ item.stat.path }}"
+        dest: "{{ rapor_yayin_dizin }}/"
+        owner: root
+        group: root
+        mode: "0644"
+      loop: "{{ _rapor_stat.results | selectattr('stat.exists') | list }}"
+      loop_control:
+        label: "{{ item.stat.path | basename }}"
+      delegate_to: "{{ rapor_yayin_hedef }}"
+      run_once: true
+
+    - name: "Kalıcı rapor kopyası hazır"
+      ansible.builtin.debug:
+        msg: >-
+          Kalıcı kopya: {{ rapor_yayin_hedef }}:{{ rapor_yayin_dizin }}/
+          ({{ _rapor_stat.results | selectattr('stat.exists') | list | length }} dosya)
+      run_once: true
+  rescue:
+    - name: "SORUN — kalıcı rapor kopyası alınamadı (koşum etkilenmedi)"
+      ansible.builtin.debug:
+        msg: >-
+          SORUN: raporların kalıcı kopyası {{ rapor_yayin_hedef }} düğümüne
+          yazılamadı ({{ ansible_failed_result.msg | default('neden bilinmiyor') | truncate(160) }}).
+          Koşumun sonucu bundan ETKİLENMEZ. Controller kopyası
+          {{ proje_rapor_dizin | default('reports/') }} altındadır; AWX/EE
+          koşumlarında controller tarafı geçici olduğundan raporu iş
+          çıktısından almanız gerekebilir.
+      run_once: true

@@ -1,0 +1,86 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  infra.yml — Tüm altyapı (patroni + haproxy)  ·  ÖRNEK ENVANTER / EXAMPLE INVENTORY
+#
+#  Sunucu adları (example.com) ve IP adresleri ÖRNEKTİR; kendi ortamınıza
+#  göre değiştirin. Aynı adlar/adresler group_vars/all/vars.yml içindeki
+#  'nodes', 'haproxy_nodes', 'haproxy_vip' ve ağ tanımlarında da geçer.
+#  Host names and IP addresses are EXAMPLES; adapt them (also in
+#  group_vars/all/vars.yml). SSH erişimi anahtar tabanlıdır / key-based SSH.
+#
+#  ansible.cfg içinde varsayılan envanterdir. Sağlık raporu (06) ve
+#  DB testi (05) gibi tüm altyapıyı gören play'ler için kullanılır.
+#
+#  Kullanım:
+#    ansible-playbook playbooks/06-health-report.yml
+#    ansible-playbook playbooks/04-pcp-setup.yml
+# =====================================================================
+all:
+  hosts:
+    localhost:
+      ansible_connection: local
+      ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  children:
+    patroni:
+      hosts:
+        patroni01.example.com:
+          ansible_host: 10.10.0.44
+          ansible_user: root
+          ansible_ssh_private_key_file: ~/.ssh/id_ed25519
+          ansible_become: false
+          node_name: patroni01.example.com
+          node_public_ip: 10.10.0.44
+          node_cluster_ip: 10.20.0.54
+        patroni02.example.com:
+          ansible_host: 10.10.0.45
+          ansible_user: root
+          ansible_ssh_private_key_file: ~/.ssh/id_ed25519
+          ansible_become: false
+          node_name: patroni02.example.com
+          node_public_ip: 10.10.0.45
+          node_cluster_ip: 10.20.0.55
+        patroni03.example.com:
+          ansible_host: 10.10.0.46
+          ansible_user: root
+          ansible_ssh_private_key_file: ~/.ssh/id_ed25519
+          ansible_become: false
+          node_name: patroni03.example.com
+          node_public_ip: 10.10.0.46
+          node_cluster_ip: 10.20.0.56
+    # ── YEDEKLEME (OPSİYONEL) ────────────────────────────────────────
+    # Bu grup TANIMLIYSA tüm mimari yedekleme sunucusuyla yapılandırılır:
+    # pgBackRest repo host + PG düğümlerinde arşivleme (archive_mode=on) +
+    # repodan replika reinit (create_replica_methods: pgbackrest).
+    # Grup YOKSA / boşsa kurulum yedeklemesiz yapılır (backup_enabled=false).
+    # backup_active: 08-backup.yml'nin doldurduğu DİNAMİK grup — elle host
+    # EKLEMEYİN. Burada boş tanımlanması, yedeksiz modda "could not match
+    # host pattern" uyarısını önler (desen geçerli, 0 host → temiz atlama).
+    backup_active: {}
+    backup:
+      hosts:
+        patroni-backup.example.com:
+          ansible_host: 10.10.0.47
+          ansible_user: root
+          ansible_ssh_private_key_file: ~/.ssh/id_ed25519
+          ansible_become: false
+          node_name: patroni-backup.example.com
+          node_public_ip: 10.10.0.47
+          node_cluster_ip: 10.20.0.57
+    haproxy:
+      hosts:
+        haproxy01:
+          ansible_host: 10.10.0.41
+          ansible_user: root
+          ansible_ssh_private_key_file: ~/.ssh/id_ed25519
+          ansible_become: false
+          keepalived_state: MASTER      # belgeleme amaçlı (config: BACKUP+nopreempt)
+          keepalived_priority: 110
+        haproxy02:
+          ansible_host: 10.10.0.42
+          ansible_user: root
+          ansible_ssh_private_key_file: ~/.ssh/id_ed25519
+          ansible_become: false
+          keepalived_state: BACKUP
+          keepalived_priority: 100

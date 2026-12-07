@@ -1,0 +1,199 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# ── pmlogger_daily saklama — DOĞRU DOSYA + ALANA SIĞDIRMA ──
+# ÖLÜ AYAR DÜZELTMESİ: PCP 6.x'te pmlogger_daily.service parametreyi
+# EnvironmentFile=/etc/sysconfig/pmlogger_timers'tan okur. Eskiden
+# PMLOGGER_DAILY_PARAMS /etc/sysconfig/pcp'ye yazılıyordu — hiçbir birim o
+# dosyayı okumuyordu (bkz. 'systemctl cat pmlogger_daily'),
+# saklama kurulumdan beri paket varsayılanıydı. Eski blok kaldırılır.
+# ALANA SIĞDIRMA:
+#   en az pcp_retention_min_days (8), en çok pcp_retention_max_days (28);
+#   bütçe = /var/log/pcp ayrı LV ise boyutunun %80'i, değilse
+#   pcp_fallback_max_size_gb; k = 2 + (bütçe − 2 × ham − günlük) / xz
+#   (ham = bugün/dün sıkıştırılmamış günlerin en büyüğü, xz = eski günlerin
+#   en büyüğü, günlük = pmlogger/pmcd kendi .log dosyaları — aynı alanda
+#   durur, 100 MB'ı aşabilir). Sonuç 8/14/21/28 KADEMESİNE aşağı
+#   yuvarlanır — arşiv boyutu günden güne oynadığı için ham sayı her koşuda
+#   "changed" üretirdi. Sıkıştırma pmlogger_daily varsayılanıdır (-x/-X
+#   yazılmaz).
+# Taze PCP 6.3.7 kurulumunda /etc/sysconfig/pcp YOKTUR; blockinfile
+# state=absent eksik dosyada "Path does not exist" ile düşer (sıfır
+# kurulumda görülür; eski kurulumlu kümede dosya kaldığı için görünmez).
+- name: /etc/sysconfig/pcp var mı? (eski blok temizliği için)
+  ansible.builtin.stat:
+    path: /etc/sysconfig/pcp
+  register: _pcp_sysconfig_eski
+
+- name: Eski (ölü) pmlogger_daily bloğunu /etc/sysconfig/pcp'den kaldır
+  ansible.builtin.blockinfile:
+    path: /etc/sysconfig/pcp
+    marker: "# {mark} ANSIBLE MANAGED — pmlogger retention"
+    state: absent
+  when: _pcp_sysconfig_eski.stat.exists
+
+- name: PCP alanı ve gün başına arşiv boyutu (salt okunur ölçüm)
+  ansible.builtin.shell: |
+    set -o pipefail
+    AYRI=0
+    [ "$(findmnt -no TARGET -T {{ pcp_fs_check_path }} 2>/dev/null)" = "{{ pcp_fs_check_path }}" ] && AYRI=1
+    if [ "$AYRI" = 1 ]; then
+      BUTCE=$(( $(df -Pm {{ pcp_fs_check_path }} | awk 'NR==2{print $2}') * 8 / 10 ))
+    else
+      BUTCE=$(( {{ pcp_fallback_max_size_gb }} * 1024 ))
+    fi
+    D=/var/log/pcp/pmlogger/$(hostname)
+    [ -d "$D" ] || D=$(find /var/log/pcp/pmlogger -mindepth 1 -maxdepth 1 -type d ! -name '*.*' 2>/dev/null | head -1)
+    HAM=0; XZ=0; GUNLUK=0
+    if [ -n "$D" ] && [ -d "$D" ]; then
+      GUNLUK=$(du -cm "$D"/*.log* /var/log/pcp/pmcd/*.log* 2>/dev/null | tail -1 | cut -f1)
+      BUGUN=$(date +%Y%m%d); DUN=$(date -d yesterday +%Y%m%d)
+      for g in $(ls "$D" | grep -oE '^[0-9]{8}' | sort -u); do
+        b=$(du -cm "$D"/"$g".* 2>/dev/null | tail -1 | cut -f1)
+        if [ "$g" = "$BUGUN" ] || [ "$g" = "$DUN" ]; then [ "$b" -gt "$HAM" ] && HAM=$b
+        else [ "$b" -gt "$XZ" ] && XZ=$b; fi
+      done
+    fi
+    echo "$AYRI $BUTCE $HAM $XZ ${GUNLUK:-0}"
+  register: _pcp_alan
+  changed_when: false
+  check_mode: false
+
+- name: PCP saklama gününü alana sığdır (kademeli)
+  ansible.builtin.set_fact:
+    _pcp_k: >-
+      {%- set o = _pcp_alan.stdout.split() -%}
+      {%- set butce = o[1] | int -%}{%- set ham = o[2] | int -%}
+      {%- set xz = (o[3] | int) if (o[3] | int) > 0 else ([ham, 1] | max) -%}
+      {%- set gunluk = (o[4] | default(0)) | int -%}
+      {%- set sigan = 2 + ((butce - 2 * ham - gunluk) / xz) | int -%}
+      {%- set k = [[sigan, pcp_retention_min_days | int] | max, pcp_retention_max_days | int] | min -%}
+      {{ ([pcp_retention_min_days | int] + ([8, 14, 21, 28] | select('le', k) | list)) | max }}
+
+# ── PMLOGGER_DAILY_PARAMS satırı ─────────────────────────────────────
+# ESKİ HATA: satırın SONUNA "# patroni-kurulum yönetir" yorumu
+# yazılıyordu. Dosya systemd EnvironmentFile olarak okunur ve systemd
+# satır SONU yorumunu TANIMAZ (yorum yalnız satır başında): tırnaktan
+# sonraki metin değere eklendi, pmlogger_daily "-k value (28#) must be
+# number" ile HER GECE düştü — birleştirme, sıkıştırma ve eski arşiv
+# silme hiç çalışmadı (journalctl -u pmlogger_daily:
+# her gece Result=exit-code). Artık değer satırı yalın; işaret
+# AYRI bir yorum satırıdır (satır başında '#').
+# Bayraklar kurulu pmlogger_daily'nin kendi yardımından denetlenir (RHEL
+# 8/9/10 sürümleri farklı): -E paket varsayılanı korunur (birleştirmede
+# tanımı tutarsız metriği ayıkla), -D gece raporunu kapatır.
+# pmlogger_daily ÇALIŞTIRILMAZ (--help bile): betik geçersiz seçenekte
+# syslog'a "pmlogger_daily failed" yazar — her koşuda yanlış alarm.
+# Betik metni salt okunur taranır (seçenek tablosu satır ~338).
+- name: pmlogger_daily bayrak desteği (salt okunur — betik metni)
+  ansible.builtin.shell: |
+    F=/usr/libexec/pcp/bin/pmlogger_daily
+    grep -qE -- '--expunge' "$F" 2>/dev/null && printf 'E '
+    grep -qE -- '--noreport' "$F" 2>/dev/null && printf 'D '
+    echo
+  register: _pcp_daily_bayrak
+  changed_when: false
+  check_mode: false
+
+- name: PMLOGGER_DAILY_PARAMS değerini hesapla
+  ansible.builtin.set_fact:
+    _pcp_daily_params: >-
+      {{ ((['-E'] if 'E' in _pcp_daily_bayrak.stdout.split() else [])
+          + (['-D'] if (pcp_gece_raporu_kapat | bool and 'D' in _pcp_daily_bayrak.stdout.split()) else [])
+          + ['-k', _pcp_k | string]) | join(' ') }}
+
+- name: "pmlogger_daily parametreleri: {{ _pcp_daily_params }} (/etc/sysconfig/pmlogger_timers)"
+  ansible.builtin.lineinfile:
+    path: /etc/sysconfig/pmlogger_timers
+    regexp: '^PMLOGGER_DAILY_PARAMS='
+    line: 'PMLOGGER_DAILY_PARAMS="{{ _pcp_daily_params }}"'
+    create: true
+    mode: "0644"
+
+- name: pmlogger_timers yönetim işareti (AYRI yorum satırı)
+  ansible.builtin.lineinfile:
+    path: /etc/sysconfig/pmlogger_timers
+    regexp: '^# patroni-kurulum yönetir \(pcp_setup\)'
+    line: "# patroni-kurulum yönetir (pcp_setup) — PMLOGGER_DAILY_PARAMS satırına satır sonu yorumu YAZMAYIN (systemd EnvironmentFile)"
+    insertbefore: '^PMLOGGER_DAILY_PARAMS='
+
+# Fail-loud: değer satırında tırnak dışında hiçbir şey olmamalı; dosyada
+# başka (ör. elle eklenmiş) satır sonu yorumlu atama da kalmamalı.
+- name: pmlogger_timers sözdizimi doğru mu? (satır sonu yorumu yok)
+  ansible.builtin.shell: |
+    set -o pipefail
+    F=/etc/sysconfig/pmlogger_timers
+    # TÜM atama satırları denetlenir: systemd SON satırı kullanır
+    [ "$(grep -c '^PMLOGGER_DAILY_PARAMS=' "$F")" = 1 ] || { echo "COKLU_ATAMA"; exit 1; }
+    grep -qE '^PMLOGGER_DAILY_PARAMS="[^"#]*"$' "$F" || { echo "BOZUK_DAILY"; exit 1; }
+    B=$(grep -nE '^[A-Z_]+=.*"[[:space:]]*#' "$F" || true)
+    [ -z "$B" ] || { echo "SATIR_SONU_YORUMU: $B"; exit 1; }
+    echo OK
+  register: _pcp_timers_sozdizim
+  changed_when: false
+  check_mode: false
+  when: not ansible_check_mode
+
+- name: PCP saklama özeti
+  ansible.builtin.debug:
+    msg: >-
+      PCP saklama {{ _pcp_k }} gün (en az {{ pcp_retention_min_days }}, en çok {{ pcp_retention_max_days }});
+      alan {{ 'ayrı LV' if _pcp_alan.stdout.split()[0] == '1' else 'paylaşımlı' }}, bütçe
+      {{ _pcp_alan.stdout.split()[1] }} MB, ham {{ _pcp_alan.stdout.split()[2] }} MB/gün,
+      xz {{ _pcp_alan.stdout.split()[3] }} MB/gün, PCP günlükleri {{ _pcp_alan.stdout.split()[4] | default('0') }} MB;
+      sıkıştırma pmlogger_daily varsayılanı (önceki gün, xz -0)
+
+# ── Özel pmlogger config (kapsamlı metrik listesi) ────────────────────
+# notify ZORUNLU: pmlogger config'i yalnızca başlangıçta okur; restart
+# olmazsa eski metrik listesiyle yazmaya devam eder (saha
+# bulgusu: hotproc geçişinde arşiv eski proc.* içeriğinde kalmıştı).
+- name: Kapsamlı pmlogger metrik config'i yaz
+  ansible.builtin.template:
+    src: pmlogger.conf.j2
+    dest: /etc/pcp/pmlogger/config.patroni-ha
+    owner: root
+    group: root
+    mode: "0644"
+  notify: restart pmlogger
+
+# ── control.d/local — PRIMARY logger ────────────────────────────────
+# PCP 6.x'te primary logger girdi control.d/local dosyasındadır.
+# "y n" → PRIMARY; pmlogger.service --only-primary ile bu girdiye bakar.
+# "y n" olmadan pmlogger_check hiçbir şey başlatmaz → Type=notify için
+# READY=1 gönderilmez → "Failed with result 'protocol'" hatası oluşur.
+- name: pmlogger control.d dizini oluştur
+  ansible.builtin.file:
+    path: /etc/pcp/pmlogger/control.d
+    state: directory
+    mode: "0755"
+
+- name: pmlogger control.d/local dosyasını oluştur
+  ansible.builtin.template:
+    src: pmlogger_control.j2
+    dest: /etc/pcp/pmlogger/control.d/local
+    owner: root
+    group: root
+    mode: "0644"
+  notify: restart pmlogger
+
+# ── pmlogger log dizini ───────────────────────────────────────────────
+- name: PCP log dizini oluştur
+  ansible.builtin.file:
+    path: "{{ pcp_log_dir }}"
+    state: directory
+    owner: pcp
+    group: pcp
+    mode: "0775"
+
+# ── Mevcut primary control dosyasını göster ───────────────────────────
+- name: Güncel primary control dosyası içeriği
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      grep -v '^#\|^$' /etc/pcp/pmlogger/control 2>/dev/null || echo "control dosyası bulunamadı"
+  register: _control_content
+  changed_when: false
+
+- name: Primary control içeriği
+  ansible.builtin.debug:
+    msg: "{{ _control_content.stdout_lines }}"

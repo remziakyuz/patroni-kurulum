@@ -1,0 +1,82 @@
+! Keepalived — {{ inventory_hostname }}
+! VIP: {{ haproxy_vip }}/{{ haproxy_vip_prefix }}
+! Durum: {{ keepalived_state }} (öncelik={{ keepalived_priority }})
+
+global_defs {
+    router_id {{ inventory_hostname }}
+    script_user root
+    enable_script_security
+}
+
+# HAProxy fonksiyonel sağlık kontrolü — HTTP stats endpoint'i sorgular.
+# Sadece proses varlığını değil, HAProxy'nin gerçekten istek işlediğini doğrular.
+# curl keepalived_t domain'inde ağ bağlantısı yapabilir; systemctl
+# çalıştırmanın getirdiği SELinux karmaşıklığı yoktur.
+# Kimlik -K ile 0600 dosyadan: '-u kullanıcı:parola' her 2 sn'de
+# süreç argv'sinde görünüyordu.
+vrrp_script chk_haproxy {
+{% if infra_tls_enabled | bool %}
+    script "/usr/bin/curl -sf -K /etc/keepalived/haproxy-stats.curlrc --cacert {{ tls_dir_haproxy }}/ca.crt https://127.0.0.1:{{ haproxy_stats_port }}/"
+{% else %}
+    script "/usr/bin/curl -sf -K /etc/keepalived/haproxy-stats.curlrc http://127.0.0.1:{{ haproxy_stats_port }}/"
+{% endif %}
+    interval 2
+    # WEIGHT BİLİNÇLİ YOK (tatbikat bulgusu): weight ile script
+    # arızası yalnız ÖNCELİĞİ düşürür, MASTER anons etmeye devam eder ve
+    # nopreempt'li BACKUP düşük öncelikli canlı MASTER'ı ASLA almaz →
+    # VIP bozuk LB'de kalır (tatbikatta doğrulandı: 110→90 düştü, geçiş olmadı).
+    # Weight'siz script arızası instance'ı FAULT'a düşürür → anons durur →
+    # BACKUP nopreempt'e rağmen devralır; düzelen düğüm nopreempt ile geri
+    # çalmaz. nopreempt + track_script'in tek tutarlı bileşimi budur.
+    fall 3
+    rise 2
+}
+
+# PgBouncer (yazma) fonksiyonel denetimi. Ayrıntı:
+# /usr/local/sbin/chk-pgbouncer.sh başlığı. Weight YOK (yukarıdaki gerekçe):
+# arıza instance'ı FAULT'a düşürür → VIP sağlıklı LB'ye geçer. Okuma
+# PgBouncer'ı ({{ pgbouncer_read_port }}) BİLİNÇLİ izlenmez: VIP geçişi yazma
+# bağlantılarını da düşürür; okuma arızası yazmayı kesmeye değmez.
+vrrp_script chk_pgbouncer {
+    script "/usr/local/sbin/chk-pgbouncer.sh"
+    # Betik kendi içinde 3 sn'de keser; keepalived timeout (4) aralıktan (5)
+    # KISA olmalı — aksi hâlde denemeler üst üste biner, keepalived "already
+    # running — skipping" deyip FAULT'u geciktirir (gözlendi). Ölçüt
+    # "yanıt yok": asılı PgBouncer ≈ 15 sn'de FAULT; tepe yükte yavaşlayan
+    # ama çalışan PgBouncer FAULT'a düşmez (VIP ping-pong riski).
+    interval 5
+    timeout 4
+    fall 3
+    rise 2
+}
+
+vrrp_instance VI_PG {
+    # state BACKUP + nopreempt: her iki düğüm BACKUP başlar,
+    # önceliği yüksek olan VIP'i alır. nopreempt ile eski MASTER geri
+    # gelince VIP'i GERİ ÇALMAZ — her VIP geçişi açık istemci
+    # bağlantılarını düşürdüğünden veri düzleminde flap istenmez.
+    # (nopreempt yalnız state BACKUP iken geçerlidir; keepalived_state
+    # envanterde artık yalnız belgeleme amaçlıdır.)
+    state BACKUP
+    nopreempt
+    interface {{ ansible_default_ipv4.interface }}
+    virtual_router_id {{ keepalived_vrid }}
+    priority {{ keepalived_priority }}
+    advert_int 1
+
+    authentication {
+        auth_type PASS
+        auth_pass {{ keepalived_auth_pass }}
+    }
+
+    virtual_ipaddress {
+        {{ haproxy_vip }}/{{ haproxy_vip_prefix }}
+    }
+
+    track_script {
+        chk_haproxy
+{% if keepalived_track_pgbouncer | default(true) | bool %}
+        chk_pgbouncer
+{% endif %}
+    }
+}

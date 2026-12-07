@@ -1,0 +1,8 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# Profil içeriği değiştiğinde aynı profil adıyla yeniden uygulama gerekir;
+# 'tuned-adm profile' mevcut profili de baştan uygular (restart gerekmez).
+- name: reapply tuned profile
+  ansible.builtin.command: "tuned-adm profile {{ _os_tune_target_profile }}"
+  changed_when: true

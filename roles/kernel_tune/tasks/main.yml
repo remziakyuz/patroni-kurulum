@@ -1,0 +1,10 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+- name: MGLRU (Multi-Gen LRU) devre dışı bırak
+  ansible.builtin.include_tasks: mglru.yml
+  when: kernel_tune_mglru_devre_disi | bool
+
+- name: PSI (Pressure Stall Information) etkinleştir
+  ansible.builtin.include_tasks: psi.yml
+  when: kernel_tune_psi_etkin | bool

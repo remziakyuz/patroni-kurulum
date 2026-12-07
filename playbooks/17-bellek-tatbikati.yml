@@ -1,0 +1,182 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  17-bellek-tatbikati.yml — BELLEK YETMEZLİĞİ (OOM) TATBİKATI
+#
+#  Ne kanıtlar: habersiz kurulmuş bir ajan/araç bellek sızdırdığında
+#    1) kendi cgroup'unda (system.slice) ÖLÜR,
+#    2) düğüm PANİK ETMEZ (vm.panic_on_oom=1 olmasına rağmen — memcg
+#       kaynaklı OOM bu sysctl'den muaftır),
+#    3) PostgreSQL/Patroni (db.slice, MemoryMin korumalı) etkilenmez,
+#       küme streaming replikasyona kesintisiz devam eder,
+#    4) sshd yanıt vermeye devam eder (düğüm yönetilebilir kalır).
+#
+#  Tasarım dayanağı (laboratuvar tatbikatları): MemoryHigh == MemoryMax ve MemorySwapMax=1G. Aksi hâlde sızıntı
+#  ya takasa süpürülür (OOM hiç ateşlenmez) ya da "araf"ta kalıp tüm
+#  system.slice'ı yanıt veremez hâle getirir.
+#
+#  Kullanım (ONAY ZORUNLU — hedef düğümde bellek baskısı üretir):
+#    ansible-playbook playbooks/17-bellek-tatbikati.yml -e bellek_onay=EVET
+#    ... -e bellek_hedef=patroni02.example.com
+#
+#  Varsayılan hedef: envanterdeki SON patroni düğümü; LİDER İSE tatbikat
+#  reddedilir (lideri bilerek sarsmayız — kesinti ölçümü ayrı testtir).
+# =====================================================================
+
+- name: Bellek tatbikatı — ön koşullar
+  hosts: localhost
+  gather_facts: false
+  tags: [bellek, oom]
+  tasks:
+    - name: "Ön koşul: onay"
+      ansible.builtin.assert:
+        that:
+          - bellek_onay | default('') == 'EVET'
+        fail_msg: >-
+          Bu tatbikat hedef düğümde bilerek bellek baskısı üretir ve bir
+          sürecin OOM ile öldürülmesini bekler. Onay için:
+          -e bellek_onay=EVET
+        success_msg: "Onay alındı"
+
+- name: Bellek tatbikatı — yürütme
+  hosts: "{{ bellek_hedef | default((groups['patroni'] | sort)[-1]) }}"
+  gather_facts: true
+  tags: [bellek, oom]
+  vars:
+    _birim: slice-oom-kaniti
+  tasks:
+    # Rol tespiti patronictl ile yapılır: REST API basic auth ile korunuyor
+    # olabilir ve 401 yanıtı "yedek" gibi okunurdu (yanlış gerekçe riski).
+    - name: Rol tespiti (lider üzerinde tatbikat yapılmaz)
+      ansible.builtin.shell: |
+        set -o pipefail
+        patronictl -c /etc/patroni/patroni.yml list -f tsv 2>/dev/null \
+          | awk -F'\t' -v h="{{ inventory_hostname }}" \
+              'NR>1 && $2 == h {print tolower($4)}' | head -1
+      register: _rol_ham
+      changed_when: false
+
+    - name: Rolü sadeleştir
+      ansible.builtin.set_fact:
+        _rol_metin: "{{ 'lider' if ('leader' in (_rol_ham.stdout | lower)) else 'yedek' }}"
+
+    - name: "Ön koşul: hedef düğüm lider olmamalı"
+      ansible.builtin.assert:
+        that:
+          - _rol_metin == 'yedek'
+        fail_msg: >-
+          {{ inventory_hostname }} şu anda LİDER. Tatbikat için yedek bir
+          düğüm seçin (-e bellek_hedef=...) veya önce switchover yapın.
+        success_msg: "Hedef düğüm yedek — tatbikat güvenli"
+
+    - name: Tatbikat öncesi durum
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "uptime_epoch=$(date -d "$(uptime -s)" +%s)"
+        echo "sistem_max=$(systemctl show system.slice -p MemoryMax --value)"
+        echo "sistem_swapmax=$(systemctl show system.slice -p MemorySwapMax --value)"
+        echo "db_min=$(systemctl show db.slice -p MemoryMin --value)"
+        echo "panic_on_oom=$(sysctl -n vm.panic_on_oom)"
+        echo "oom_kill_once=$(sysctl -n vm.oom_kill_allocating_task 2>/dev/null || echo -)"
+      register: _once
+      changed_when: false
+
+    - name: Önceki tatbikat kalıntısını temizle
+      ansible.builtin.shell: |
+        systemctl reset-failed {{ _birim }}.service 2>/dev/null || true
+        systemctl stop {{ _birim }}.service 2>/dev/null || true
+        exit 0
+      changed_when: false
+
+    # Sızıntı: system.slice altında, 64 MiB'lik bloklarla sınırsız büyür.
+    # MemoryMax + MemorySwapMax duvarına çarpınca memcg OOM ateşlenmelidir.
+    - name: Sızıntı simülasyonunu başlat (system.slice altında)
+      ansible.builtin.shell: |
+        systemd-run --unit={{ _birim }} --slice=system.slice \
+          --property=MemoryAccounting=yes \
+          /usr/bin/python3 -c "
+        import time
+        bloklar = []
+        while True:
+            bloklar.append(bytearray(64 * 1024 * 1024))
+            time.sleep(0.05)
+        "
+      changed_when: true
+
+    - name: OOM sonucunu bekle (en fazla 120 sn)
+      ansible.builtin.shell: |
+        set -o pipefail
+        CG=/sys/fs/cgroup/system.slice/{{ _birim }}.service/memory.events
+        for i in $(seq 1 60); do
+          if [ -r "$CG" ] && [ "$(awk '/^oom_kill /{print $2}' "$CG")" -ge 1 ] 2>/dev/null; then
+            break
+          fi
+          systemctl is-active --quiet {{ _birim }}.service || break
+          sleep 2
+        done
+        echo "### memory.events"
+        cat "$CG" 2>/dev/null || echo "(cgroup kapandi - birim sonlandi)"
+        echo "### birim durumu"
+        systemctl show {{ _birim }}.service -p Result -p ExecMainStatus --value 2>/dev/null | tr '\n' ' '
+        echo
+      register: _sonuc
+      changed_when: false
+
+    - name: Çekirdek OOM kaydı (kaynak süzgeçli)
+      ansible.builtin.shell: |
+        set -o pipefail
+        journalctl -k --since "-5min" --no-pager -g 'oom-kill|Out of memory|Killed process' 2>/dev/null \
+          | grep -v '^-- ' | tail -6
+        true
+      register: _dmesg
+      changed_when: false
+
+    - name: Tatbikat sonrası durum (panik oldu mu, küme ne âlemde)
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "uptime_epoch=$(date -d "$(uptime -s)" +%s)"
+        echo "sshd=$(systemctl is-active sshd)"
+        echo "patroni=$(systemctl is-active patroni)"
+        echo "postgres=$(systemctl is-active patroni && echo calisiyor)"
+        # Duz metin okunur: govde icinde cok satirli python, YAML blok
+        # skalarini bozar (satirlar sifir sutuna kayar).
+        patronictl -c /etc/patroni/patroni.yml list 2>/dev/null \
+          | awk -F'|' 'NF>5 && $2 !~ /Member/ {gsub(/ /,"",$2); gsub(/ /,"",$4); gsub(/ /,"",$5); print "uye=" $2 ":" $4 ":" $5}'
+      register: _sonra
+      changed_when: false
+
+    - name: Tatbikat birimini temizle
+      ansible.builtin.shell: |
+        systemctl stop {{ _birim }}.service 2>/dev/null || true
+        systemctl reset-failed {{ _birim }}.service 2>/dev/null || true
+        exit 0
+      changed_when: true
+
+    - name: "HÜKÜM — bellek yalıtımı"
+      ansible.builtin.assert:
+        that:
+          # 1) memcg OOM ateşlendi (sızıntı kendi cgroup'unda öldü)
+          - "'oom_kill 0' not in _sonuc.stdout"
+          # 2) düğüm panik etmedi / yeniden başlamadı
+          - (_once.stdout | regex_search('uptime_epoch=(\\d+)', '\\1') | first | int)
+            == (_sonra.stdout | regex_search('uptime_epoch=(\\d+)', '\\1') | first | int)
+          # 3) düğüm yönetilebilir kaldı, Patroni ayakta
+          - "'sshd=active' in _sonra.stdout"
+          - "'patroni=active' in _sonra.stdout"
+        fail_msg: |
+          Bellek yalıtımı BEKLENDİĞİ GİBİ ÇALIŞMADI:
+          {{ _sonuc.stdout }}
+          {{ _sonra.stdout }}
+        success_msg: |
+          Sızıntı kendi cgroup'unda öldürüldü, düğüm panik etmedi,
+          Patroni ve sshd ayakta.
+
+    - name: Tatbikat özeti
+      ansible.builtin.debug:
+        msg: |
+          === BELLEK TATBİKATI ({{ inventory_hostname }}) ===
+          ÖNCE : {{ _once.stdout_lines | join(' · ') }}
+          OOM  : {{ _sonuc.stdout_lines | join(' | ') }}
+          KERNEL: {{ _dmesg.stdout_lines | join(' | ') | default('(kayit yok)', true) }}
+          SONRA: {{ _sonra.stdout_lines | join(' · ') }}

@@ -1,0 +1,96 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  systemd-rc-local-generator gürültüsünü sustur — KB 7047932
+#
+#  BELİRTİ: her reboot ve her 'systemctl daemon-reload' sonrası
+#    systemd-rc-local-generator[NNN]: /etc/rc.d/rc.local is not marked
+#    executable, skipping.
+#  RHEL 9 /etc/rc.d/rc.local dosyasını 0644 ile GÖNDERİR; çalıştırılabilir
+#  olmadığı için üreteç her seferinde bu uyarıyı basar. Kurulum ve
+#  sertleştirme sırasında onlarca daemon-reload olduğundan journal bu
+#  satırlarla dolar — LOG HİJYENİ kuralına aykırıdır (aynı bilgi tekrar
+#  tekrar yazılır, durum değişmez).
+#
+#  RESMİ ÇÖZÜM (KB 7047932): stok üreteci /etc/systemd/system-generators
+#  altına konan AYNI ADLI boş dosyayla gölgele. /etc altındaki üreteç
+#  dizini /usr/lib'e göre önceliklidir; dosya çalıştırılabilir olmadığı
+#  için systemd onu atlar ve stok üreteç HİÇ koşmaz.
+#
+#  DAVRANIŞ DEĞİŞİKLİĞİ: rc.local desteği fiilen kapanır. Bizim
+#  düğümlerimizde rc.local ZATEN çalışmıyordu (0644, çalıştırılabilir
+#  değil) — yani yalnız gürültü kalkar, işlev kaybı yoktur.
+#  Kapatmak için: -e logging_rc_local_sessizlik=false
+# =====================================================================
+
+- name: rc.local üreteç gürültüsü — durum tespiti
+  ansible.builtin.stat:
+    path: /etc/rc.d/rc.local
+  register: _rc_local
+
+- name: rc.local üreteç gürültüsünü sustur (KB 7047932)
+  when:
+    - logging_rc_local_sessizlik | bool
+    - _rc_local.stat.exists
+    - not (_rc_local.stat.xusr | default(false))
+  block:
+    - name: /etc/systemd/system-generators dizini
+      ansible.builtin.file:
+        path: /etc/systemd/system-generators
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Stok üreteci gölgele (boş, çalıştırılamaz dosya)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system-generators/systemd-rc-local-generator
+        content: ""
+        owner: root
+        group: root
+        mode: "0644"
+      register: _rc_local_golge
+
+    # Handler DEĞİL: doğrulama görevi hemen ardından koşar ve üreteçlerin
+    # yeniden yüklenmiş olmasını gerektirir (handler play sonunda çalışırdı).
+    - name: systemd üreteçlerini yeniden yükle  # noqa: no-handler
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: _rc_local_golge is changed
+
+    # Sonuç ölçülür: daemon-reload sonrası uyarı BASILMAMALI.
+    # KAYNAK DARALTMA: serbest metin araması, bu komutun KENDİSİNİ journal'da
+    # eşler (ansible komut satırı journal'a düşer) — tam olarak
+    # bu yanlış pozitif alındı. Üretecin kendi syslog kimliğiyle sorgulanır.
+    - name: Doğrulama — uyarı hâlâ basılıyor mu?
+      ansible.builtin.shell: |
+        set -o pipefail
+        DAMGA=$(date '+%Y-%m-%d %H:%M:%S')
+        sleep 1
+        systemctl daemon-reload
+        sleep 2
+        journalctl --since "$DAMGA" -t systemd-rc-local-generator --no-pager 2>/dev/null \
+          | grep -c "not marked executable" || true
+      register: _rc_local_kontrol
+      changed_when: false
+      check_mode: false
+
+    - name: "rc.local gürültüsü"
+      ansible.builtin.debug:
+        msg: >-
+          {{ 'SUSTURULDU — daemon-reload sonrası uyarı yok (KB 7047932).'
+             if (_rc_local_kontrol.stdout | trim | int) == 0
+             else 'SORUN: uyarı hâlâ basılıyor (' ~ (_rc_local_kontrol.stdout | trim)
+                  ~ ' satır). /etc/systemd/system-generators/systemd-rc-local-generator
+                  dosyasını ve systemd sürümünü denetleyin.' }}
+
+- name: "rc.local zaten çalıştırılabilir — dokunulmadı"
+  ansible.builtin.debug:
+    msg: >-
+      /etc/rc.d/rc.local ÇALIŞTIRILABİLİR; sistemde bilinçli olarak
+      kullanılıyor olabilir. Üreteç uyarısı zaten basılmaz, bu yüzden
+      hiçbir değişiklik yapılmadı.
+  when:
+    - _rc_local.stat.exists
+    - _rc_local.stat.xusr | default(false)

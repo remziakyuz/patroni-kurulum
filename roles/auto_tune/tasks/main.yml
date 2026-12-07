@@ -1,0 +1,26 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  auto_tune — ana dispatch  — v1.0
+#  Inventory grubuna göre node tipini belirler ve ilgili hesaplamaları çalıştırır.
+# =====================================================================
+
+- name: Auto-tune devre dışı — vars.yml değerleri geçerli
+  ansible.builtin.debug:
+    msg: >-
+      auto_tune_enabled=false — vars.yml sabit değerleri kullanılıyor.
+      Etkinleştirmek için: group_vars/all/vars.yml → auto_tune_enabled: true
+  when: not auto_tune_enabled | bool
+
+- name: Patroni düğümü — PostgreSQL parametrelerini hesapla
+  ansible.builtin.include_tasks: patroni.yml
+  when:
+    - auto_tune_enabled | bool
+    - inventory_hostname in groups.get('patroni', [])
+
+- name: HAProxy düğümü — HAProxy/PgBouncer parametrelerini hesapla
+  ansible.builtin.include_tasks: haproxy.yml
+  when:
+    - auto_tune_enabled | bool
+    - inventory_hostname in groups.get('haproxy', [])

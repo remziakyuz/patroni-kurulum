@@ -1,0 +1,128 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  SEÇENEK 3 — Merkezi yedekleme (repo2) TESLİM PAKETİ üretimi
+#
+#  Controller'da (localhost) çalışır; hedef sunuculara DOKUNMAZ.
+#  Çıktı: {{ tls_local_dir }}/repo2-paket/ (gitignore'lu tls/ altında —
+#  ÖZEL ANAHTAR içerir, yalnız güvenli kanalla iletilir):
+#    ca.crt · <CN>.crt · <CN>.key · pgbackrest-<stanza>-parcasi.conf ·
+#    README-merkezi-yedekleme.md
+# =====================================================================
+
+- name: repo2 paket ön koşulları
+  ansible.builtin.assert:
+    that:
+      - pgbackrest_repo2_host | default('') | length > 0
+      - pgbackrest_repo2_host_cn | default('') | length > 0
+    fail_msg: >-
+      Teslim paketi için pgbackrest_repo2_host (IPv4) ve
+      pgbackrest_repo2_host_cn (sertifika CN'i) dolu olmalı —
+      vars.yml BÖLÜM G / SEÇENEK 3 veya -e ile geçin.
+
+# ── İç CA (yoksa üret — certs.yml ile aynı desen/dosyalar) ───────────
+- name: TLS yerel dizini
+  ansible.builtin.file:
+    path: "{{ tls_local_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: CA özel anahtarı (ECDSA secp384r1)
+  community.crypto.openssl_privatekey:
+    path: "{{ tls_local_dir }}/ca.key"
+    type: ECC
+    curve: secp384r1
+    mode: "0600"
+
+- name: CA CSR
+  community.crypto.openssl_csr:
+    path: "{{ tls_local_dir }}/ca.csr"
+    privatekey_path: "{{ tls_local_dir }}/ca.key"
+    common_name: "{{ tls_ca_common_name }}"
+    basic_constraints: ["CA:TRUE"]
+    basic_constraints_critical: true
+    key_usage: [keyCertSign, cRLSign]
+    key_usage_critical: true
+    mode: "0600"
+
+- name: CA sertifikası (self-signed kök)
+  community.crypto.x509_certificate:
+    path: "{{ tls_local_dir }}/ca.crt"
+    privatekey_path: "{{ tls_local_dir }}/ca.key"
+    csr_path: "{{ tls_local_dir }}/ca.csr"
+    provider: selfsigned
+    selfsigned_not_after: "+{{ tls_ca_validity_days }}d"
+    mode: "0644"
+
+# ── Merkezi sunucu sertifikası (CN + IP SAN — istemciler IP ile doğrular)
+- name: "Merkezi sunucu özel anahtarı ({{ pgbackrest_repo2_host_cn }})"
+  community.crypto.openssl_privatekey:
+    path: "{{ tls_local_dir }}/{{ pgbackrest_repo2_host_cn }}.key"
+    type: ECC
+    curve: secp256r1
+    mode: "0600"
+
+- name: "Merkezi sunucu CSR ({{ pgbackrest_repo2_host_cn }})"
+  community.crypto.openssl_csr:
+    path: "{{ tls_local_dir }}/{{ pgbackrest_repo2_host_cn }}.csr"
+    privatekey_path: "{{ tls_local_dir }}/{{ pgbackrest_repo2_host_cn }}.key"
+    common_name: "{{ pgbackrest_repo2_host_cn }}"
+    subject_alt_name:
+      - "DNS:{{ pgbackrest_repo2_host_cn }}"
+      - "IP:{{ pgbackrest_repo2_host }}"
+    key_usage: [digitalSignature, keyEncipherment]
+    key_usage_critical: false
+    extended_key_usage: [serverAuth, clientAuth]
+    mode: "0600"
+
+- name: "Merkezi sunucu sertifikası — CA imzalı"
+  community.crypto.x509_certificate:
+    path: "{{ tls_local_dir }}/{{ pgbackrest_repo2_host_cn }}.crt"
+    csr_path: "{{ tls_local_dir }}/{{ pgbackrest_repo2_host_cn }}.csr"
+    ownca_path: "{{ tls_local_dir }}/ca.crt"
+    ownca_privatekey_path: "{{ tls_local_dir }}/ca.key"
+    ownca_not_after: "+{{ tls_cert_validity_days }}d"
+    provider: ownca
+    mode: "0644"
+
+# ── Paketi derle ─────────────────────────────────────────────────────
+- name: Paket dizini
+  ansible.builtin.file:
+    path: "{{ tls_local_dir }}/repo2-paket"
+    state: directory
+    mode: "0700"
+
+- name: Sertifika dosyalarını pakete kopyala
+  ansible.builtin.copy:
+    src: "{{ tls_local_dir }}/{{ item.src }}"
+    dest: "{{ tls_local_dir }}/repo2-paket/{{ item.src }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: "ca.crt", mode: "0644" }
+    - { src: "{{ pgbackrest_repo2_host_cn }}.crt", mode: "0644" }
+    - { src: "{{ pgbackrest_repo2_host_cn }}.key", mode: "0600" }
+  loop_control:
+    label: "{{ item.src }}"
+
+- name: Karşı taraf yapılandırma parçası
+  ansible.builtin.template:
+    src: repo2-merkezi-pgbackrest-parcasi.conf.j2
+    dest: "{{ tls_local_dir }}/repo2-paket/pgbackrest-{{ pgbackrest_stanza }}-parcasi.conf"
+    mode: "0644"
+
+- name: Teslim README'si
+  ansible.builtin.template:
+    src: repo2-README.md.j2
+    dest: "{{ tls_local_dir }}/repo2-paket/README-merkezi-yedekleme.md"
+    mode: "0644"
+
+- name: Paket hazır
+  ansible.builtin.debug:
+    msg:
+      - "TESLİM PAKETİ: {{ tls_local_dir }}/repo2-paket/"
+      - "İçerik: ca.crt, {{ pgbackrest_repo2_host_cn }}.crt/.key (GİZLİ),"
+      - "  pgbackrest-{{ pgbackrest_stanza }}-parcasi.conf, README-merkezi-yedekleme.md"
+      - "SIRALAMA: (1) paketi GÜVENLİ kanalla iletin → (2) karşı taraf"
+      - "  README adımlarını uygular + 'hazırız' der → (3) vars.yml'de"
+      - "  pgbackrest_repo2_enabled: true → 08-backup.yml'i çalıştırın."

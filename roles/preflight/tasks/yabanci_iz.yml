@@ -1,0 +1,46 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  preflight — BAŞKA ROL OYNATMA KİTABI İZİ
+#  Aynı sunucuya başka bir projenin
+#  önlem playbook'u (patroni-onlem, postgresql-onlem, temel-onlem,
+#  proxy-onlem…) uygulanmışsa, ortak anahtarlarda (vm.swappiness, journald,
+#  PCP saklama, tuned profili) iki yazar oluşur: ikinci koşular "changed"
+#  üretir, gerçek sapmalar gürültüye karışır.
+#  Kurulumu DURDURMAZ; operatörü uyarır. İlke: küme sunucularında ortak
+#  anahtarların TEK sahibi bu projedir; bulunan her iz eski koşulardan
+#  kalıntıdır ya da ilke ihlalidir.
+# =====================================================================
+- name: Başka rol oynatma kitabı izleri
+  ansible.builtin.shell: |
+    set -o pipefail
+    IZ=""
+    for d in /var/backup/*-onlem /var/backup/lab-rol-hazirla; do [ -d "$d" ] && IZ="$IZ yedek:$(basename "$d")"; done
+    for f in /etc/sysctl.d/99-*-bellek.conf /etc/sysctl.d/97-proxy-ag.conf \
+             /etc/systemd/journald.conf.d/00-kalici.conf \
+             /etc/audit/rules.d/60-execve-izleme.rules /etc/systemd/system/pg-thp-kip.service \
+             /etc/audit/rules.d/50-b32-test.rules /etc/rsyslog.d/49-haproxy.conf \
+             /etc/tmpfiles.d/haproxy-lab.conf /usr/libexec/keepalived/haproxy_check.sh; do
+      [ -f "$f" ] && IZ="$IZ dosya:$f"
+    done
+    # logrotate.d/haproxy başka proje içeriğiyle ezilmiş olabilir
+    [ -f /etc/logrotate.d/haproxy ] && grep -qE '[a-z]+-onlem' /etc/logrotate.d/haproxy \
+      && IZ="$IZ logrotate:haproxy"
+    # pmcd.conf içindeki başka proje KAPALI işaretleri (pcp_setup kaldırır)
+    grep -qE '^# [a-z]+-onlem: [a-z]+/pmda[a-z]+ KAPALI' /etc/pcp/pmcd/pmcd.conf 2>/dev/null \
+      && IZ="$IZ pmcd.conf:onlem_isareti"
+    for t in /etc/tuned/*-onlem; do [ -d "$t" ] && IZ="$IZ tuned:$(basename "$t")"; done
+    echo "${IZ:- yok}"
+  register: _pf_yabanci
+  changed_when: false
+  check_mode: false
+
+- name: "UYARI — bu düğümde başka proje önlem izleri var (karar: bu kümeye dokunulmaz)"
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}:{{ _pf_yabanci.stdout }} — küme sunucularında
+      ortak anahtarların tek sahibi patroni-kurulum'dur; iz eski kalıntı ya da ilke ihlalidir.
+      Kalıntıları arşivleyip kaldırmak için sec_yabanci_iz_temizle: true ile 03-security
+      koşun (roles/security/tasks/yabanci_iz_temizle.yml; varsayılan kapalıdır).
+  when: (_pf_yabanci.stdout | trim) != 'yok'

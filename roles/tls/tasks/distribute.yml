@@ -1,0 +1,131 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  tls/distribute.yml  —  Sertifikaları düğümlere dağıt
+#
+#  Controller'daki tls_local_dir'den ilgili düğüme kopyalar. Anahtar
+#  dosyaları root'a ait, servis grubuna okuma izniyle (0640) kurulur:
+#    - PostgreSQL: özel anahtar root sahipli + 0640 grup-okuma → PG kabul eder
+#      (PG kuralı: owner=DB kullanıcısı 0600  VEYA  owner=root 0640).
+#    - etcd / haproxy / pgbouncer: kendi grup üyeleri anahtarı okuyabilir.
+#  ca.crt herkese açık güven köküdür → 0644.
+# =====================================================================
+
+# ── PATRONI DÜĞÜMLERİ: etcd + PostgreSQL/Patroni sertifikaları ───────
+- name: "(patroni) TLS dizinleri (etcd + patroni)"
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "0750"
+  loop:
+    - { path: "{{ tls_dir_etcd }}", owner: root, group: etcd }
+    - { path: "{{ tls_dir_patroni }}", owner: root, group: postgres }
+  loop_control:
+    label: "{{ item.path }}"
+  when: "'patroni' in group_names"
+
+- name: "(patroni) etcd + PostgreSQL/Patroni sertifikalarını kur"
+  ansible.builtin.copy:
+    src: "{{ tls_local_dir }}/{{ item.src }}"
+    dest: "{{ item.dir }}/{{ item.dest }}"
+    owner: root
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    # etcd (grup: etcd)
+    - { src: "ca.crt",                          dir: "{{ tls_dir_etcd }}",    dest: "ca.crt",     group: etcd,     mode: "0644" }
+    - { src: "{{ inventory_hostname }}.crt",    dir: "{{ tls_dir_etcd }}",    dest: "server.crt", group: etcd,     mode: "0644" }
+    - { src: "{{ inventory_hostname }}.key",    dir: "{{ tls_dir_etcd }}",    dest: "server.key", group: etcd,     mode: "0640" }
+    # PostgreSQL + Patroni (grup: postgres)
+    - { src: "ca.crt",                          dir: "{{ tls_dir_patroni }}", dest: "ca.crt",     group: postgres, mode: "0644" }
+    - { src: "{{ inventory_hostname }}.crt",    dir: "{{ tls_dir_patroni }}", dest: "server.crt", group: postgres, mode: "0644" }
+    - { src: "{{ inventory_hostname }}.key",    dir: "{{ tls_dir_patroni }}", dest: "server.key", group: postgres, mode: "0640" }
+  loop_control:
+    label: "{{ item.dir }}/{{ item.dest }}"
+  # Sertifika DEĞİŞTİYSE servisler onu yüklemelidir; yoksa disk ile
+  # sunulan sertifika ayrışır (bkz. handlers/main.yml).
+  notify: tls sertifika degisti
+  when: "'patroni' in group_names"
+
+# ── HAPROXY DÜĞÜMLERİ: haproxy + pgbouncer sertifikaları ─────────────
+# haproxy/pgbouncer kullanıcı ve grupları paket kurulumuyla oluşur. tls rolü
+# servis rollerinden ÖNCE çalıştığından, cert dizin sahipliği için paketleri
+# (ve pgbouncer için PGDG deposunu) burada garanti ediyoruz — hepsi idempotent.
+- name: "(haproxy) PGDG deposunu gerekiyorsa kur (repo_setup — setup_repos kararı)"
+  ansible.builtin.include_role:
+    name: repo_setup
+  vars:
+    repo_setup_pgdg: true
+    repo_setup_epel: false
+    repo_probe_packages:
+      - pgbouncer
+      - haproxy
+  when: "'haproxy' in group_names"
+
+- name: "(haproxy) haproxy + pgbouncer paketleri (kullanıcı/grup için)"
+  ansible.builtin.dnf:
+    name:
+      # Sürüm sabitlemesi: bu rol de paket KURDUĞU için sabitlemeye bağlı
+      # olmalı (aksi hâlde tls rolü sabitsiz seriyi çekebilirdi)
+      - "{{ (pkg_spec | default({})).haproxy | default('haproxy') }}"
+      - "{{ (pkg_spec | default({})).pgbouncer | default('pgbouncer') }}"
+    state: present
+  when: "'haproxy' in group_names"
+
+# HAProxy 'bind ssl crt' tek birleşik PEM ister (key + cert). Controller'da
+# üret — hem generated hem provided modda çalışır (crt/key her iki modda mevcut).
+- name: "(haproxy) stats PEM (key+cert birleşik) — controller"
+  ansible.builtin.copy:
+    dest: "{{ tls_local_dir }}/{{ inventory_hostname }}.pem"
+    content: "{{ lookup('file', tls_local_dir ~ '/' ~ inventory_hostname ~ '.key') }}\n{{ lookup('file', tls_local_dir ~ '/' ~ inventory_hostname ~ '.crt') }}\n"
+    mode: "0600"
+  delegate_to: localhost
+  when: "'haproxy' in group_names"
+
+- name: "(haproxy) TLS dizinleri (haproxy + pgbouncer)"
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "0750"
+  loop:
+    - { path: "{{ tls_dir_haproxy }}", owner: root, group: haproxy }
+    - { path: "{{ tls_dir_pgbouncer }}", owner: root, group: pgbouncer }
+  loop_control:
+    label: "{{ item.path }}"
+  when: "'haproxy' in group_names"
+
+- name: "(haproxy) haproxy + pgbouncer sertifikalarını kur"
+  ansible.builtin.copy:
+    src: "{{ tls_local_dir }}/{{ item.src }}"
+    dest: "{{ item.dir }}/{{ item.dest }}"
+    owner: root
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    # HAProxy (grup: haproxy) — stats.pem: 'bind ssl crt' için key+cert birleşik
+    - { src: "ca.crt",                          dir: "{{ tls_dir_haproxy }}",   dest: "ca.crt",     group: haproxy,   mode: "0644" }
+    - { src: "{{ inventory_hostname }}.crt",    dir: "{{ tls_dir_haproxy }}",   dest: "server.crt", group: haproxy,   mode: "0644" }
+    - { src: "{{ inventory_hostname }}.key",    dir: "{{ tls_dir_haproxy }}",   dest: "server.key", group: haproxy,   mode: "0640" }
+    - { src: "{{ inventory_hostname }}.pem",    dir: "{{ tls_dir_haproxy }}",   dest: "stats.pem",  group: haproxy,   mode: "0640" }
+    # PgBouncer (grup: pgbouncer)
+    - { src: "ca.crt",                          dir: "{{ tls_dir_pgbouncer }}", dest: "ca.crt",     group: pgbouncer, mode: "0644" }
+    - { src: "{{ inventory_hostname }}.crt",    dir: "{{ tls_dir_pgbouncer }}", dest: "server.crt", group: pgbouncer, mode: "0644" }
+    - { src: "{{ inventory_hostname }}.key",    dir: "{{ tls_dir_pgbouncer }}", dest: "server.key", group: pgbouncer, mode: "0640" }
+  loop_control:
+    label: "{{ item.dir }}/{{ item.dest }}"
+  notify: tls sertifika degisti
+  when: "'haproxy' in group_names"
+
+# ── SELinux: restorecon (cert dizinleri doğru etiketlensin) ─────────
+- name: "TLS dizinleri için SELinux bağlamını geri yükle"
+  ansible.builtin.command: "restorecon -R {{ item }}"
+  loop: >-
+    {{ ([tls_dir_etcd, tls_dir_patroni] if 'patroni' in group_names else [])
+       + ([tls_dir_haproxy, tls_dir_pgbouncer] if 'haproxy' in group_names else []) }}
+  changed_when: false
+  failed_when: false

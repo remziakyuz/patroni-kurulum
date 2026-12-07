@@ -1,0 +1,20 @@
+module my-rsyslogd 1.2;
+
+require {
+    type syslogd_t;
+    type haproxy_var_lib_t;
+    type var_log_t;
+    class dir search;
+    class sock_file { create unlink setattr };
+}
+
+# rsyslogd, /var/lib/haproxy/dev/log yoluna ulaşmak için
+# /var/lib/haproxy dizinini (haproxy_var_lib_t) traverse etmek zorundadır.
+# AVC: syslogd_t → haproxy_var_lib_t:dir { search } (denied)
+allow syslogd_t haproxy_var_lib_t:dir search;
+
+# rsyslogd, $AddUnixListenSocket ile /var/lib/haproxy/dev/log (var_log_t)
+# unix soketini bind() ile oluşturur, chmod() ile izinlerini ayarlar,
+# restart'ta eski soketi siler.
+# AVC: syslogd_t → var_log_t:sock_file { create unlink setattr } (denied)
+allow syslogd_t var_log_t:sock_file { create unlink setattr };

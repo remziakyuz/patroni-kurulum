@@ -1,0 +1,126 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# ── CPU ──────────────────────────────────────────────────────────────
+- name: CPU kullanımı (/proc/stat — 1sn örnekleme)
+  ansible.builtin.shell: |
+    set -e
+    read_stat() {
+      awk 'NR==1{print $2,$3,$4,$5,$6,$7,$8,$9,$10}' /proc/stat
+    }
+    s1=$(read_stat); sleep 1; s2=$(read_stat)
+    awk -v s1="$s1" -v s2="$s2" '
+    BEGIN {
+      n=split(s1,a," "); split(s2,b," ")
+      for(i=1;i<=n;i++){dt+=b[i]-a[i]}
+      usr=(b[1]-a[1]+b[2]-a[2])*100/dt
+      sys=(b[3]-a[3])*100/dt
+      iow=(b[5]-a[5])*100/dt
+      idl=(b[4]-a[4])*100/dt
+      ste=(b[7]-a[7])*100/dt
+      printf "usr=%.1f sys=%.1f iow=%.1f idl=%.1f steal=%.1f\n",usr,sys,iow,idl,ste
+    }'
+  register: _cpu_usage
+  changed_when: false
+  ignore_errors: true
+
+- name: CPU çekirdek sayısı
+  ansible.builtin.command: nproc
+  register: _cpu_count
+  changed_when: false
+
+- name: Yük ortalaması
+  ansible.builtin.shell: |
+    set -o pipefail
+    uptime | awk -F'load average:' '{print $2}' | tr -d ' '
+  register: _load_avg
+  changed_when: false
+
+# ── Bellek ───────────────────────────────────────────────────────────
+- name: Bellek kullanımı
+  ansible.builtin.shell: |
+    set -o pipefail
+    free -m | awk '
+      /^Mem:/{printf "total=%s used=%s free=%s shared=%s buff_cache=%s avail=%s\n",$2,$3,$4,$5,$6,$7}
+      /^Swap:/{printf "swap_total=%s swap_used=%s swap_free=%s\n",$2,$3,$4}
+    '
+  register: _mem_usage
+  changed_when: false
+
+# ── Disk ─────────────────────────────────────────────────────────────
+- name: Disk kullanımı
+  ansible.builtin.shell: |
+    if df --output=source,target,pcent,used,avail,fstype /tmp >/dev/null 2>&1; then
+      df --output=source,target,pcent,used,avail,fstype 2>/dev/null \
+        | grep -v -E '^(tmpfs|devtmpfs|overlay|shm|udev|SOURCE)' \
+        | grep -v -E '^/dev/loop'
+    else
+      df -h 2>/dev/null \
+        | grep -v -E '^(tmpfs|devtmpfs|overlay|shm|udev|Filesystem)' \
+        | grep -v -E '^/dev/loop'
+    fi
+  register: _disk_usage
+  changed_when: false
+  ignore_errors: true
+
+- name: Disk I/O istatistikleri (iostat)
+  ansible.builtin.shell: |
+    if command -v iostat >/dev/null 2>&1; then
+      iostat -dx 1 2 | awk '
+        /^Device/{h=1; if(p) print "---"; p=1; print; next}
+        h && NF>5 && !/^Device/{print}
+      ' | tail -n +2
+    else
+      echo "iostat-not-installed"
+    fi
+  register: _io_stats
+  changed_when: false
+  ignore_errors: true
+
+# ── Ağ ───────────────────────────────────────────────────────────────
+- name: Ağ arayüzü istatistikleri
+  ansible.builtin.shell: |
+    set -o pipefail
+    for iface in $(ls /sys/class/net/ | grep -v lo); do
+      rx=$(cat /sys/class/net/$iface/statistics/rx_bytes 2>/dev/null || echo 0)
+      tx=$(cat /sys/class/net/$iface/statistics/tx_bytes 2>/dev/null || echo 0)
+      rx_err=$(cat /sys/class/net/$iface/statistics/rx_errors 2>/dev/null || echo 0)
+      tx_err=$(cat /sys/class/net/$iface/statistics/tx_errors 2>/dev/null || echo 0)
+      rx_drop=$(cat /sys/class/net/$iface/statistics/rx_dropped 2>/dev/null || echo 0)
+      tx_drop=$(cat /sys/class/net/$iface/statistics/tx_dropped 2>/dev/null || echo 0)
+      state=$(cat /sys/class/net/$iface/operstate 2>/dev/null || echo unknown)
+      echo "$iface state=$state rx_bytes=$rx tx_bytes=$tx rx_err=$rx_err tx_err=$tx_err rx_drop=$rx_drop tx_drop=$tx_drop"
+    done
+  register: _net_stats
+  changed_when: false
+
+- name: Açık bağlantı sayıları (ss)
+  ansible.builtin.shell: |
+    ss -tn state established | wc -l
+    echo "TIME_WAIT=$(ss -tn state time-wait | wc -l)"
+    echo "CLOSE_WAIT=$(ss -tn state close-wait | wc -l)"
+    echo "LISTEN=$(ss -tln | grep -c LISTEN)"
+  register: _conn_stats
+  changed_when: false
+  ignore_errors: true
+
+# ── En çok kaynak kullanan prosesler ─────────────────────────────────
+- name: Top 10 CPU prosesi
+  ansible.builtin.shell: |
+    set -o pipefail
+    ps aux --sort=-%cpu | awk 'NR<=11{printf "%-10s %-6s %-6s %-6s %s\n",$1,$2,$3,$4,$11}' | head -11
+  register: _top_cpu
+  changed_when: false
+
+- name: Top 10 bellek prosesi
+  ansible.builtin.shell: |
+    set -o pipefail
+    ps aux --sort=-%mem | awk 'NR<=11{printf "%-10s %-6s %-6s %-6s %s\n",$1,$2,$3,$4,$11}' | head -11
+  register: _top_mem
+  changed_when: false
+
+# ── Uptime ────────────────────────────────────────────────────────────
+- name: Sistem uptime
+  ansible.builtin.shell: uptime -p 2>/dev/null || uptime
+  register: _uptime
+  changed_when: false

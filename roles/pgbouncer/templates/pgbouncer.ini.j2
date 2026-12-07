@@ -1,0 +1,126 @@
+; =====================================================================
+;  PgBouncer yapılandırması
+;  Uygulama → PgBouncer → HAProxy → PostgreSQL
+;
+;  Bağlantı noktaları:
+;    {{ pgbouncer_write_port }} → Primary    (HAProxy yerel 127.0.0.1:{{ haproxy_pgb_write_port }})
+;    {{ pgbouncer_read_port }} → Replikalar (HAProxy yerel 127.0.0.1:{{ haproxy_pgb_read_port }})
+; =====================================================================
+
+[databases]
+; Yazma trafiği → HAProxy write portu → Primary
+; psql -h {{ haproxy_vip }} -p {{ pgbouncer_write_port }} -d <veritabanı>
+; HAProxy'nin YALNIZ yerel (127.0.0.1) PgBouncer ön ucu — kendi kotası;
+; doğrudan 5432/5433 istemcileri bu yuvaları tüketemez.
+* = host=127.0.0.1 port={{ pgbouncer_backend_port | default(haproxy_pgb_write_port) }}
+
+[pgbouncer]
+; ─── Ağ ─────────────────────────────────────────────────────────────
+listen_addr = *
+listen_port = {{ pgbouncer_write_port }}
+unix_socket_dir = /var/run/pgbouncer
+
+; ─── Kimlik doğrulama ────────────────────────────────────────────────
+; scram-sha-256: PgBouncer 1.14+ — userlist.txt'teki plaintext şifreden
+; hem istemci SCRAM doğrulaması hem sunucu SCRAM kimlik doğrulaması yapılır.
+{% if _pgb_auth_hba | default(false) | bool %}
+; IPA etkin (ipa_auth rolü): HBA dosyası IPA=ldap, yerel admin=scram ayrımını
+; yapar. Biçim ipa_auth'un ini_file çıktısıyla BİREBİR aynıdır (boşluksuz) —
+; iki rol birbirini geri almaz (pgbouncer/tasks/main.yml açıklaması).
+auth_type=hba
+auth_hba_file={{ ipa_auth_pgbouncer_hba_file }}
+{% else %}
+auth_type = scram-sha-256
+{% endif %}
+auth_file = /etc/pgbouncer/userlist.txt
+{% if infra_tls_enabled | bool %}
+
+; ─── TLS (infra_ssl_tls: enable) ─────────────────────────────────────
+; İstemci tarafı (uygulama → PgBouncer): sunucu-TLS + SCRAM. require = zorunlu TLS.
+; Uygulamalar CA'yı (ca.crt) güvenmeli; sslmode=verify-ca/verify-full önerilir.
+client_tls_sslmode = require
+client_tls_key_file = {{ tls_dir_pgbouncer }}/server.key
+client_tls_cert_file = {{ tls_dir_pgbouncer }}/server.crt
+client_tls_ca_file = {{ tls_dir_pgbouncer }}/ca.crt
+; Sunucu tarafı (PgBouncer → HAProxy TCP pass-through → PostgreSQL):
+; PG kendi TLS'ini uçtan uca yapar; PgBouncer CA doğrular. verify-full
+; burada kimlik BAĞLAMAZ: hedef 127.0.0.1 ve her düğüm sertifikasının
+; SAN'ında IP:127.0.0.1 vardır → verify-ca ile eşdeğer.
+server_tls_sslmode = verify-ca
+server_tls_ca_file = {{ tls_dir_pgbouncer }}/ca.crt
+{% endif %}
+
+; ─── Bağlantı havuzu ─────────────────────────────────────────────────
+; transaction: her SQL transaction'ı için bağlantı havuzdan alınır/bırakılır.
+; Yüksek ölçeklenebilirlik; SET/pg_advisory_lock gibi oturum durumu kullanan
+; uygulamalar için session pool_mode seçin.
+pool_mode = {{ pgbouncer_pool_mode }}
+max_client_conn = {{ pgbouncer_max_client_conn }}
+default_pool_size = {{ pgbouncer_default_pool_size }}
+reserve_pool_size = {{ pgbouncer_reserve_pool_size }}
+reserve_pool_timeout = 5
+; Bağlantı bütçesinin GERÇEK tavanı. default/reserve_pool_size
+; (db,user) ÇİFTİ başınadır; [databases] wildcard (*) ile her yeni db/user
+; çifti yeni havuz açar ve bütçe (auto_tune hesabı) delinirdi. Bu iki sınır
+; instance'ın PG'ye toplam sunucu bağlantısını bütçeyle sınırlar.
+; DİKKAT: max_db_connections VERİTABANI başına,
+; max_user_connections KULLANICI başına sayılır — N farklı db VE N farklı
+; kullanıcı eşzamanlı doyarsa bu iki satır toplamı bütçeyle SINIRLAYAMAZ.
+; Toplamın SERT tavanı HAProxy backend 'server … maxconn' değeridir
+; (aynı bütçe); fazlası orada kuyruğa girer, PG "too many clients" üretmez.
+max_db_connections = {{ pgbouncer_max_db_connections | default((pgbouncer_default_pool_size | int) + (pgbouncer_reserve_pool_size | int)) }}
+max_user_connections = {{ pgbouncer_max_user_connections | default((pgbouncer_default_pool_size | int) + (pgbouncer_reserve_pool_size | int)) }}
+
+; ─── Failover davranışı (kesinti ≤5 sn hedefi) ───────────────────────
+; server_login_retry: sunucu bağlantısı/login BAŞARISIZ olduğunda havuzun
+; yeni denemeden önce beklediği süre. Varsayılan 15 sn — failover'ın 1-2
+; sn'lik DOWN penceresine denk gelen istemciler gereksiz +15 sn beklerdi.
+server_login_retry = {{ pgbouncer_server_login_retry | default(1) }}
+; Yeni sunucu bağlantısı kurulum tavanı (varsayılan 15 sn): yanıtsız hedefe
+; takılma süresini sınırlar; başarısızlıkta yukarıdaki retry devreye girer.
+server_connect_timeout = {{ pgbouncer_server_connect_timeout | default(3) }}
+
+; ─── Bağlantı fırtınası dayanıklılığı (ölçek denetimi) ───────────────
+; listen_backlog varsayılanı 128 — 5000-bağlantılık ani dalgada SYN'ler
+; düşer (istemci "connection refused/timeout" görür). somaxconn (kernel)
+; ile hizalı tutulur.
+listen_backlog = {{ pgbouncer_listen_backlog | default(4096) }}
+{% if pgbouncer_so_reuseport | default(false) | bool %}
+; so_reuseport: aynı portta birden çok pgbouncer prosesi (PgBouncer tek
+; iş parçacıklıdır — tek çekirdek doygunluğunda yatay ölçek için).
+so_reuseport = 1
+{% endif %}
+
+; ─── Sunucu bağlantıları ─────────────────────────────────────────────
+server_round_robin = 0
+server_idle_timeout = 600
+client_idle_timeout = 0
+; PostgreSQL JDBC/psycopg2 uyumluluğu için:
+; search_path: eskiden ignore listesindeydi — istemcinin
+; başlangıç paketindeki search_path (JDBC currentSchema=ledger) SESSİZCE
+; atılıyor, sorgular 'public'e gidiyordu. Artık istemci başına İZLENİR ve
+; her transaction'da sunucu bağlantısına uygulanır (PgBouncer ≥ 1.20).
+ignore_startup_parameters = extra_float_digits
+track_extra_parameters = IntervalStyle, search_path
+; Transaction pooling'de protokol-seviyesi prepared statement desteği
+; (PgBouncer >= 1.21). AÇIK OLMAZSA JDBC/psycopg3 gibi sürücüler
+; "prepared statement \"S_1\" does not exist" hatasıyla düşer — yüksek
+; yük altında en sık görülen pooler kesintilerindendir. 0 = kapalı.
+max_prepared_statements = {{ pgbouncer_max_prepared_statements | default(200) }}
+
+; ─── Loglama ─────────────────────────────────────────────────────────
+log_connections = 0
+log_disconnections = 0
+log_pooler_errors = 1
+; Dakikada bir yazılan "stats: N xacts/s ..." satırı (boşta hep sıfır) —
+; journal + logfile gürültüsü. Metrikler SHOW STATS ile her zaman erişilebilir.
+log_stats = {{ '1' if (pgbouncer_log_stats | default(false) | bool) else '0' }}
+logfile = /var/log/pgbouncer/pgbouncer-{{ pgbouncer_write_port }}.log
+
+; ─── Yönetim ─────────────────────────────────────────────────────────
+; psql -h /var/run/pgbouncer -p {{ pgbouncer_write_port }} -U postgres pgbouncer
+admin_users = postgres
+stats_users = postgres
+
+; ─── PID — her instance için ayrı dosya ──────────────────────────────
+pidfile = /var/run/pgbouncer/pgbouncer-{{ pgbouncer_write_port }}.pid

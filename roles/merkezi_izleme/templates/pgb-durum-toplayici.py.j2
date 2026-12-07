@@ -1,0 +1,205 @@
+#!/usr/bin/python3
+# =====================================================================
+#  pgb-durum-toplayici - PgBouncer iç havuz istatistiklerini durum dosyasına yazar
+#  (Ansible tarafından yönetilir: roles/merkezi_izleme - elle düzenlemeyin)
+#
+#  NEDEN: PgBouncer'ın havuz durumu (bekleyen istemci, en uzun bekleme, havuz
+#  doluluğu) yalnız kendi yönetim konsolundan okunur; PCP'de karşılığı yok.
+#  Bu küçük süreç konsolu okur ve özetini /run/pgb-durum/durum dosyasına yazar;
+#  ha-metrik-yayinci dosyayı PCP metriği (mmv.ha.pgb.*) olarak yayınlar.
+#
+#  ERİŞİM: yönetim soketine (/var/run/pgbouncer, 0750) yalnız pgbouncer
+#  kullanıcısı girer; aynı kullanıcıdan gelen soket bağlantısını PgBouncer
+#  PAROLASIZ kabul eder. Bu yüzden süreç pgbouncer kullanıcısıyla koşar;
+#  parola saklanmaz, pcp kullanıcısına yetki verilmez, ağ kapısı açılmaz.
+#  Yalnız şu salt okunur komutlar gönderilir: SHOW POOLS, SHOW STATS,
+#  SHOW LISTS, SHOW DATABASES, SHOW CONFIG. Başka komut GÖNDERİLMEZ.
+#
+#  YÜK: {{ izleme_metrik_yayinci_aralik_sn }} sn'de bir, her PgBouncer örneği için bir yerel soket bağlantısı ve
+#  beş SHOW komutu. Komutlar PgBouncer'ın belleğindeki sayaçları okur; arka
+#  uçtaki PostgreSQL'e sorgu GİTMEZ. PgBouncer tek iş parçacıklıdır: komut
+#  yanıtlanırken istemci trafiği o kadar süre bekler.
+#  Lab ölçümü (VIP sahibi yük dengeleyici, pgbench 30 istemci ~21.500
+#  işlem/sn): bir tur (beş komut) havuz (veritabanı x kullanıcı) sayısıyla
+#  doğrusal büyür: 1 havuz 1,6 ms; 100 havuz 5,1 ms; 500 havuz 20 ms (yük
+#  altında ortanca 24, en çok 69 ms). 30 sn aralıkla istemci hızına etkisi
+#  ölçülemedi (koşular arası oynamanın içinde). 500'den çok havuzda ÖLÇÜLMEDİ:
+#  öyle bir ortamda önce tek düğümde ölçülür. Ayrıntı: rol varsayılanları.
+#  Bağlantı sayısıyla büyüyen SHOW CLIENTS / SHOW SERVERS / SHOW SOCKETS
+#  bilerek KULLANILMAZ.
+#  Ölçek (400 / 1000 / 1400 / 2000 VM): tümü yereldir; düğümler arası ortak
+#  yük üretmez. Süreç başlangıcı saate kilitli değildir (servis başlangıç
+#  anından itibaren sayar).
+#  Günlük: yalnız erişim durumu DEĞİŞİNCE bir satır yazar; normalde sessizdir.
+# =====================================================================
+import os
+import signal
+import socket
+import struct
+import sys
+import time
+
+ARALIK = {{ izleme_metrik_yayinci_aralik_sn }}
+SOKET_DIZINI = "/var/run/pgbouncer"
+ORNEKLER = {"yazma": {{ pgbouncer_write_port | int }}, "okuma": {{ pgbouncer_read_port | int }}}
+DURUM = "/run/pgb-durum/durum"
+KOMUTLAR = ["SHOW POOLS", "SHOW STATS", "SHOW LISTS", "SHOW DATABASES", "SHOW CONFIG"]
+OLCUMLER = ["istemci_aktif", "istemci_bekleyen", "azami_bekleme_ms", "sunucu_aktif",
+            "sunucu_bosta", "sunucu_giris", "havuz_sayisi", "istemci_kullanilan",
+            "istemci_doluluk_binde", "db_doluluk_binde"]
+
+
+def sorgula(port):
+    # PostgreSQL tel protokolü (v3), yalnız basit sorgu; alt süreç (psql) yok.
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(3)
+    tampon = b""
+
+    def ileti():
+        nonlocal tampon
+        while len(tampon) < 5 or len(tampon) < 1 + struct.unpack("!I", tampon[1:5])[0]:
+            parca = s.recv(65536)
+            if not parca:
+                raise OSError("bağlantı kapandı")
+            tampon += parca
+        n = struct.unpack("!I", tampon[1:5])[0]
+        tur, govde = tampon[0:1], tampon[5:1 + n]
+        tampon = tampon[1 + n:]
+        return tur, govde
+
+    def yanit():
+        sutun, satirlar = [], []
+        while True:
+            tur, g = ileti()
+            if tur == b"R" and struct.unpack("!I", g[:4])[0] != 0:
+                raise OSError("parola istendi (soket sahibi kullanıcıyla koşmuyor)")
+            if tur == b"E":
+                raise OSError(g.replace(b"\0", b" ").decode("utf-8", "replace").strip())
+            if tur == b"T":
+                k = 2
+                for _ in range(struct.unpack("!H", g[:2])[0]):
+                    son = g.index(b"\0", k)
+                    sutun.append(g[k:son].decode())
+                    k = son + 19
+            elif tur == b"D":
+                k, satir = 2, []
+                for _ in range(struct.unpack("!H", g[:2])[0]):
+                    u = struct.unpack("!i", g[k:k + 4])[0]
+                    k += 4
+                    if u < 0:
+                        satir.append("")
+                    else:
+                        satir.append(g[k:k + u].decode("utf-8", "replace"))
+                        k += u
+                satirlar.append(dict(zip(sutun, satir)))
+            elif tur == b"Z":
+                return satirlar
+
+    try:
+        s.connect("%s/.s.PGSQL.%d" % (SOKET_DIZINI, port))
+        g = struct.pack("!I", 196608) + b"user\0pgbouncer\0database\0pgbouncer\0\0"
+        s.sendall(struct.pack("!I", len(g) + 4) + g)
+        yanit()
+        sonuc = {}
+        for komut in KOMUTLAR:
+            g = komut.encode() + b"\0"
+            s.sendall(b"Q" + struct.pack("!I", len(g) + 4) + g)
+            sonuc[komut] = yanit()
+        s.sendall(b"X" + struct.pack("!I", 4))
+        return sonuc
+    finally:
+        s.close()
+
+
+def sayi(satir, anahtar):
+    try:
+        return int(satir.get(anahtar) or 0)
+    except ValueError:
+        return 0
+
+
+def ozetle(r):
+    # Yönetim konsolunun kendi sanal veritabanı (pgbouncer) sayılmaz.
+    havuzlar = [h for h in r["SHOW POOLS"] if h.get("database") != "pgbouncer"]
+    istat = [h for h in r["SHOW STATS"] if h.get("database") != "pgbouncer"]
+    dbler = [h for h in r["SHOW DATABASES"] if h.get("name") != "pgbouncer"]
+    liste = {h.get("list"): sayi(h, "items") for h in r["SHOW LISTS"]}
+    ayar = {h.get("key"): h.get("value") for h in r["SHOW CONFIG"]}
+    try:
+        sinir = int(ayar.get("max_client_conn") or 0)
+    except ValueError:
+        sinir = 0
+    kullanilan = liste.get("used_clients", 0)
+    db_doluluk = 0
+    for h in dbler:
+        azami = sayi(h, "max_connections")
+        if azami > 0:
+            db_doluluk = max(db_doluluk, sayi(h, "current_connections") * 1000 // azami)
+    return {
+        "erisim": 1,
+        "istemci_aktif": sum(sayi(h, "cl_active") for h in havuzlar),
+        "istemci_bekleyen": sum(sayi(h, "cl_waiting") for h in havuzlar),
+        "azami_bekleme_ms": max([sayi(h, "maxwait") * 1000 + sayi(h, "maxwait_us") // 1000
+                                 for h in havuzlar] or [0]),
+        "sunucu_aktif": sum(sayi(h, "sv_active") for h in havuzlar),
+        "sunucu_bosta": sum(sayi(h, "sv_idle") + sayi(h, "sv_used") + sayi(h, "sv_tested")
+                            for h in havuzlar),
+        "sunucu_giris": sum(sayi(h, "sv_login") for h in havuzlar),
+        "havuz_sayisi": len(havuzlar),
+        "istemci_kullanilan": kullanilan,
+        "istemci_doluluk_binde": (kullanilan * 1000 // sinir) if sinir > 0 else 0,
+        "db_doluluk_binde": db_doluluk,
+        "toplam_islem": sum(sayi(h, "total_xact_count") for h in istat),
+        "toplam_sorgu": sum(sayi(h, "total_query_count") for h in istat),
+        "toplam_bekleme_us": sum(sayi(h, "total_wait_time") for h in istat),
+        "toplam_islem_us": sum(sayi(h, "total_xact_time") for h in istat),
+    }
+
+
+def yaz(degerler):
+    gecici = DURUM + ".yeni"
+    with open(gecici, "w") as f:
+        for k in sorted(degerler):
+            f.write("%s=%d\n" % (k, degerler[k]))
+    os.chmod(gecici, 0o644)
+    os.replace(gecici, DURUM)
+
+
+def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    onceki = {}
+    while True:
+        degerler = {}
+        for ad, port in ORNEKLER.items():
+            try:
+                ozet = ozetle(sorgula(port))
+                hata = ""
+            except (OSError, KeyError, ValueError, struct.error) as e:
+                # Erişilemiyorsa yalnız erisim=0 yazılır; ölçümler
+                # YAZILMAZ (yayıncı son değeri korur). Önceden ölçümler 0 yazılıyordu:
+                # PgBouncer tam doygunken (konsol 3 sn'de yanıt veremez) bekleme ve doluluk
+                # alarmları "düzeldi" görünüyor, panoda 0 çıkıyordu. Ölçülemeyen değer
+                # sıfır değildir; "konsol yanıt vermiyor" alarmı erisim=0 ile çalar.
+                ozet = {"erisim": 0}
+                hata = str(e) or e.__class__.__name__
+            if onceki.get(ad) != ozet["erisim"]:
+                if ozet["erisim"]:
+                    if ad in onceki:
+                        print("BİLGİ: %s (%d) konsoluna yeniden erişildi" % (ad, port), flush=True)
+                else:
+                    print("SORUN: %s (%d) konsoluna erişilemiyor: %s" % (ad, port, hata),
+                          file=sys.stderr, flush=True)
+                onceki[ad] = ozet["erisim"]
+            for k, v in ozet.items():
+                degerler["%s_%s" % (ad, k)] = v
+        degerler["guncelleme_zamani"] = int(time.time())
+        try:
+            yaz(degerler)
+        except OSError as e:
+            print("SORUN: durum dosyası yazılamadı: %s" % e, file=sys.stderr, flush=True)
+            return 1
+        time.sleep(ARALIK)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

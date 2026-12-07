@@ -1,0 +1,7 @@
+; PgBouncer kullanıcı listesi
+; Format: "kullanıcı_adı" "şifre"
+; Şifre plaintext olarak saklanır; PgBouncer SCRAM doğrulamasını kendisi yapar.
+; Bu dosya mod 0600 ile korunmalıdır (Ansible tarafından ayarlanır).
+; Replikasyon kullanıcısı yok: PgBouncer üzerinden replikasyon yapılmaz.
+; Süper kullanıcının burada durmaması ayrı bir tasarım hedefidir.
+"postgres" "{{ super_password }}"

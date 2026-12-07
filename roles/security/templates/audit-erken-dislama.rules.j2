@@ -1,0 +1,17 @@
+## /etc/audit/rules.d/05-ha-selinux-depo-dislama.rules
+## Patroni HA kümesi - SELinux politika deposu dışlaması, KURULUM ANI erken dosyası
+## Ansible tarafından yönetilir - elle değiştirmeyin.
+##
+## 00b-kurulum-guncelleme adımı yazar: kurulumdaki semodule / setsebool -P / semanage çağrıları
+## (01, 02, 08 adımları ve 00b'nin kendi paket güncellemesi) güvenlik adımından (03) ÖNCE koşar.
+## Silme (delete) ve izin (perm_mod) denetim kuralları olan sunucuda (PCI imajı) her politika
+## yeniden kurulumu ~5000 denetim olayı üretir; bu kurallar YALNIZ /var/lib/selinux altındaki
+## silme ve izin çağrılarını kayıt dışı bırakır. Politika değişikliği kaydı (MAC_POLICY_LOAD) kalır.
+## İlk eşleşen kazanır: dosya adı rakamla başladığı için imajın delete/perm_mod dosyalarından ÖNCE okunur.
+##
+## GEÇİCİDİR: 03-security aynı kuralları 80-ha-security.rules içinde yazarken bu dosyayı KALDIRIR.
+## İki dosya birlikte kalırsa kural yüklemesi "Rule exists" hatasıyla o satırda durur
+## (sınandı: audit 3.1.5).
+{% for _k in sec_audit_selinux_depo_dislama_kurallari %}
+{{ _k }}
+{% endfor %}

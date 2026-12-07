@@ -1,0 +1,59 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# self_fencing rolü giriş sözleşmesi (enterprise arg validation deseni —
+# os_tune/meta/argument_specs.yml ile aynı yaklaşım)
+argument_specs:
+  main:
+    short_description: Yarı ölü node self-fencing — donanım watchdog + panic sysctl
+    description:
+      - Patroni'nin leader-only softdog'undan bağımsız iki güvenlik ağı kurar;
+        systemd PID1 donanım watchdog'u (udev identity eşlemeli kararlı cihaz
+        adıyla) ve global OOM / hung-task / softlockup → panic → otomatik
+        reboot sysctl'leri. Uygulama sonrası canlı doğrulama yapar.
+    options:
+      self_fencing_enabled:
+        type: bool
+        default: true
+        description: Rolün tamamını aç/kapat (kapalıyken mevcut durum korunur)
+      self_fencing_hw_watchdog_enabled:
+        type: bool
+        default: true
+        description: >-
+          PID1 donanım watchdog katmanı. false → yalnızca panic sysctl katmanı
+          kurulur; mevcut drop-in + udev kuralı kaldırılır (çift yönlü
+          yakınsama). Donanım watchdog'suz platformlar için (vSphere <7,
+          yalnız-BMC/IPMI sunucular) — ADMIN-HANDBOOK §7.9c
+      self_fencing_hw_identity:
+        type: str
+        default: iTCO_wdt
+        description: >-
+          Donanım watchdog sürücü kimliği (/sys/class/watchdog/*/identity);
+          KVM Q35=iTCO_wdt, vSphere 7+ vWDT=wdat_wdt, HPE iLO=hpwdt —
+          kurulum günü canlıda doğrulanır
+      self_fencing_hw_device_path:
+        type: str
+        default: ""
+        description: >-
+          Dolu ise udev identity eşlemesi atlanır, verilen cihaz yolu doğrudan
+          kullanılır (watchdog-core dışı eski sürücüler, ör. ipmi_watchdog);
+          bu kipte sysfs state doğrulaması yapılmaz. Patroni node'larında
+          /dev/watchdog softdog'a aittir — yalnızca LB node'larında kullanın
+      self_fencing_hw_symlink:
+        type: str
+        default: watchdog-hw
+        description: udev'in üreteceği kararlı cihaz adı (/dev/<symlink>)
+      self_fencing_runtime_watchdog:
+        type: str
+        default: 60s
+        description: systemd RuntimeWatchdogSec — PID1 besleme aralığı
+      self_fencing_reboot_watchdog:
+        type: str
+        default: 10min
+        description: systemd RebootWatchdogSec — asılı reboot için donanım reset süresi
+      self_fencing_sysctl:
+        type: dict
+        description: >-
+          Panic sysctl anahtar/değer haritası (vm.panic_on_oom, kernel.panic,
+          kernel.hung_task_panic, kernel.hung_task_timeout_secs,
+          kernel.softlockup_panic)

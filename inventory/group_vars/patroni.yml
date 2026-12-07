@@ -1,0 +1,17 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  group_vars/patroni.yml — Patroni grubu SSH/bağlantı ayarları
+#
+#  Host'a özel ansible_user / ansible_password / node_* değerleri
+#  inventory/patroni.yml (veya infra.yml) içinde tanımlıdır ve bu
+#  grup değişkenlerini ezer (host vars > group vars).
+#
+#  Anahtar tabanlı erişime geçerken inventory'deki ansible_password'ü
+#  kaldırıp ansible_ssh_private_key_file'ı doldurun.
+# =====================================================================
+ansible_python_interpreter: /usr/bin/python3
+ansible_ssh_common_args: >-
+  -o StrictHostKeyChecking=no
+  -o UserKnownHostsFile=/dev/null

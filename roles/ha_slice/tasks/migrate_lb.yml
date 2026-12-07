@@ -1,0 +1,141 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  migrate_lb.yml — AŞAMA 2b (LB): haproxy/keepalived/pgbouncer → lb.slice
+#
+#  Çağıran play: hosts: haproxy, serial: 1. İki geçiş (ha_slice_migrate_phase):
+#    backup : VIP'i TAŞIMAYAN düğüm(ler) — istemci etkisi yok
+#    master : VIP'i taşıyan düğüm — önce keepalived durdurulur (VIP ~2 sn'de
+#             diğer düğüme geçer; nopreempt → geri dönmez), sonra birimler
+#             yeniden başlatılır, keepalived en son başlar (BACKUP kalır).
+#  Play sınırı: master geçişi, backup geçişi bitmeden başlamaz → VIP her
+#  zaman TAŞINMIŞ ve sağlıklı bir LB'ye geçer.
+#
+#  Slice= için yeniden başlatma şarttır (reload yetmez): haproxy'nin
+#  düzgün kapanışı açık bağlantıları bekler; VIP önce gittiğinden VIP'li
+#  düğümde yeni bağlantı gelmez, eski bağlantılar kapanınca birim döner.
+# =====================================================================
+
+- name: Gerçek cgroup durumu
+  ansible.builtin.include_tasks: cgstate.yml
+
+- name: "Taşıma gerekmez — birimler zaten {{ ha_slice_name }} altında (veya çalışmıyor)"
+  ansible.builtin.debug:
+    msg: "{{ _ha_cg }}"
+  when: _ha_misplaced | length == 0
+
+- name: "Taşıma kapalı (ha_slice_migrate=false) — BEKLEYEN: {{ _ha_misplaced | join(', ') }}"
+  ansible.builtin.debug:
+    msg: >-
+      Slice= yazıldı ama birimler taşınmadı: {{ _ha_misplaced | join(', ') }}.
+      system.slice tavanı bu düğümde UYGULANMAYACAK (cap.yml assert'i).
+  when:
+    - _ha_misplaced | length > 0
+    - not (ha_slice_migrate | bool)
+
+- name: VIP-bilinçli taşıma
+  when:
+    - _ha_misplaced | length > 0
+    - ha_slice_migrate | bool
+  block:
+
+    - name: VIP bu düğümde mi?
+      ansible.builtin.shell: |
+        set -o pipefail
+        ip -4 -o addr show | grep -q ' {{ haproxy_vip }}/' && echo VIP_HERE || echo VIP_ELSEWHERE
+      register: _vip
+      changed_when: false
+      check_mode: false   # salt okunur yoklama (--check'te de koşar)
+
+    - name: "Geçiş bu düğümü kapsamıyor"
+      ansible.builtin.debug:
+        msg: "atlandı ({{ ha_slice_migrate_phase }} geçişi, {{ _vip.stdout }})"
+      when: >-
+        (ha_slice_migrate_phase == 'backup' and _vip.stdout == 'VIP_HERE')
+        or (ha_slice_migrate_phase == 'master' and _vip.stdout != 'VIP_HERE')
+
+    - name: Bu düğümü taşı
+      when: >-
+        (ha_slice_migrate_phase == 'backup' and _vip.stdout != 'VIP_HERE')
+        or (ha_slice_migrate_phase == 'master' and _vip.stdout == 'VIP_HERE')
+      block:
+
+        # ── VIP'li düğüm: keepalived'i durdur, VIP diğerine geçsin ──
+        - name: "VIP'li düğüm — keepalived durdur (VIP devri)"
+          ansible.builtin.systemd:
+            name: keepalived
+            state: stopped
+          when:
+            - _vip.stdout == 'VIP_HERE'
+            - "'keepalived' in _ha_misplaced"
+
+        - name: VIP başka düğümde yaşıyor olmalı
+          ansible.builtin.shell: |
+            set -o pipefail
+            ip -4 -o addr show | grep -q ' {{ haproxy_vip }}/' && { echo "VIP HALA BURADA"; exit 1; }
+            ping -c1 -W2 {{ haproxy_vip }} >/dev/null 2>&1 && echo "VIP_ALIVE_ELSEWHERE"
+          register: _vip_moved
+          changed_when: false
+          failed_when: false
+          until: "'VIP_ALIVE_ELSEWHERE' in _vip_moved.stdout"
+          retries: 15
+          delay: 2
+          when:
+            - _vip.stdout == 'VIP_HERE'
+            - "'keepalived' in _ha_misplaced"
+
+        # ── Diğer birimler: restart + aktiflik ──────────────────────
+        # haproxy durunca PartOf'lu pg-replica-lag-guard da durur; haproxy
+        # start ile PartOf onu geri başlatmaz — lag-guard ayrıca ele alınır.
+        - name: "{{ item }} — yeniden başlat (Slice= etkinleşir)"
+          ansible.builtin.systemd:
+            name: "{{ item }}"
+            state: restarted
+          loop: "{{ _ha_misplaced | reject('equalto', 'keepalived') | list }}"
+
+        - name: "pg-replica-lag-guard (PartOf=haproxy) geri başlat"
+          ansible.builtin.command: systemctl try-restart pg-replica-lag-guard.service
+          when: "'haproxy' in _ha_misplaced"
+          changed_when: true
+          failed_when: false
+
+        - name: Birimler aktif olmalı
+          ansible.builtin.command:
+            cmd: systemctl is-active {{ item }}
+          loop: "{{ _ha_misplaced | reject('equalto', 'keepalived') | list }}"
+          register: _lb_active
+          changed_when: false
+          failed_when: false
+          until: _lb_active.stdout == 'active'
+          retries: 15
+          delay: 2
+
+        # ── keepalived en son (BACKUP olarak döner; nopreempt) ───────
+        - name: "keepalived — yeniden başlat / başlat"
+          ansible.builtin.systemd:
+            name: keepalived
+            state: restarted
+          when: "'keepalived' in _ha_misplaced"
+
+        - name: Taşıma sonrası gerçek cgroup
+          ansible.builtin.include_tasks: cgstate.yml
+
+        - name: "Birimler artık {{ ha_slice_name }} altında olmalı"
+          ansible.builtin.assert:
+            that: _ha_misplaced | length == 0
+            fail_msg: "Taşıma gerçekleşmedi: {{ _ha_cg }}"
+
+        - name: VIP kümede yaşıyor olmalı (taşıma sonrası)
+          ansible.builtin.command:
+            cmd: ping -c1 -W2 {{ haproxy_vip }}
+          register: _vip_final
+          changed_when: false
+          failed_when: false
+          until: _vip_final.rc == 0
+          retries: 10
+          delay: 2
+
+        - name: Taşıma özeti
+          ansible.builtin.debug:
+            msg: "{{ inventory_hostname }} ({{ _vip.stdout }}) → {{ _ha_cg }}"

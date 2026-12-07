@@ -1,0 +1,78 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  self_fencing — yarı ölü node'un kendini yeniden başlatması — v1.0
+#
+#  NEDEN: Patroni watchdog'u (softdog, /dev/watchdog) yalnızca LEADER'da
+#  arm edilir ve demote/leader-key-release anında disarm edilir — amacı
+#  split-brain önlemektir, node kurtarma DEĞİLDİR. Yaşanmış örnek:
+#  lider düğüm global OOM fırtınasına girdi, Patroni süreci sağ
+#  kalıp demote etti → watchdog disarm → node manuel reboot'a kadar
+#  ~10,5 saat yarı ölü kaldı (journald/firewalld oom-killer kurbanı).
+#
+#  Bu rol iki bağımsız güvenlik ağı kurar (Patroni softdog'una DOKUNMAZ):
+#    1. systemd donanım watchdog'u: PID1, iTCO donanım watchdog'unu
+#       besler; sistem PID1'in bile çalışamayacağı kadar kilitlenirse
+#       donanım makineyi resetler (belirti-tabanlı genel sigorta).
+#    2. panic sysctl'leri: global OOM / hung-task / softlockup anında
+#       kernel panic → kernel.panic sn sonra otomatik reboot
+#       (neden-tabanlı deterministik tetik; OOM vakasını saniyesinde
+#       yakalar — PID1 OOM'da sağ kalabildiğinden 1. ağ bunu kaçırabilir).
+#
+#  Cihaz çakışması yok: Patroni /dev/watchdog (= watchdog0 = softdog),
+#  systemd /dev/watchdog-hw (udev identity eşlemesiyle iTCO). Cihaz
+#  NUMARASI boot sırasına bağlı olabileceğinden sembolik link udev
+#  ATTR{identity} ile sabitlenir.
+# =====================================================================
+
+self_fencing_enabled: true
+
+# Donanım watchdog katmanı (PID1) anahtarı — PLATFORM MATRİSİ:
+# docs/tr/ADMIN-HANDBOOK.md §7.9c. false → yalnızca panic sysctl
+# katmanı kurulur; daha önce yazılmış systemd drop-in + udev kuralı
+# KALDIRILIR ve PID1 watchdog'u kapatılır (çift yönlü yakınsama).
+# false gereken platformlar: VMware vSphere <7 (vWDT cihazı yok),
+# yalnızca BMC/IPMI watchdog'u olan fiziksel sunucular (ipmi_watchdog
+# sysfs identity sunmaz), donanım watchdog'suz her ortam — panic
+# sysctl katmanı (asıl OOM vakasını çözen katman) yine kurulur.
+self_fencing_hw_watchdog_enabled: true
+
+# Donanım watchdog sürücü kimliği (/sys/class/watchdog/*/identity).
+# ORTAMA GÖRE DEĞİŞİR — kurulum günü 'grep . /sys/class/watchdog/*/identity'
+# ile CANLIDA doğrulayıp envanterden ayarlayın (örnek envanterdeki
+# VM'lerde donanım watchdog YOK → envanter
+# self_fencing_hw_watchdog_enabled: false verir):
+#   VMware vSphere 7+ vWDT → wdat_wdt;  HPE iLO → hpwdt identity'si;
+#   fiziksel Intel TCO → iTCO_wdt. Kimlik yoksa rol AÇIK HATA verir.
+self_fencing_hw_identity: iTCO_wdt
+
+# Alternatif: udev identity eşlemesini ATLAYIP cihaz yolunu doğrudan ver
+# (watchdog-core çatısını kullanmayan eski tip sürücüler için — ör.
+# ipmi_watchdog yalnızca /dev/watchdog sunar, sysfs'te görünmez).
+# Boş = identity eşlemesi kullanılır (önerilen). DİKKAT: Patroni
+# node'larında /dev/watchdog softdog'a (Patroni fencing) aittir —
+# doğrudan yol yalnızca Patroni'siz node'larda (LB) anlamlıdır.
+# Bu kipte sysfs 'state' doğrulaması yapılamaz (yalnızca PID1 kontrolü).
+self_fencing_hw_device_path: ""
+
+# Kararlı cihaz adı: /dev/<symlink> (udev kuralı üretir)
+self_fencing_hw_symlink: watchdog-hw
+
+# PID1'in donanım watchdog'unu besleme aralığı. PID1 bu süre boyunca
+# cihaza yazamazsa donanım resetler (systemd yarısında bir besler).
+self_fencing_runtime_watchdog: 60s
+
+# Reboot işleminin KENDİSİ asılı kalırsa donanım resetine kadar süre.
+self_fencing_reboot_watchdog: 10min
+
+# Panic sysctl'leri — yarı ölü durumlar panic'e, panic reboot'a çevrilir.
+# hung_task_timeout_secs: kernel varsayılanı 120 sn; bu test ortamında
+# belgelenmiş depolama duraklamaları (VM yazma önbelleği tükenmesi,
+# fsync sıçramaları) yanlış pozitif üretmesin diye 300 sn'ye yükseltildi.
+self_fencing_sysctl:
+  vm.panic_on_oom: 1              # global OOM → panic (oom-killer yerine)
+  kernel.panic: 10                # panic'ten 10 sn sonra otomatik reboot
+  kernel.hung_task_panic: 1       # D-state görev timeout'u aşarsa panic
+  kernel.hung_task_timeout_secs: 300
+  kernel.softlockup_panic: 1      # CPU soft lockup → panic

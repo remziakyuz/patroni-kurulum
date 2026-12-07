@@ -1,0 +1,503 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  security role — varsayılan değişkenler
+#  Tüm değerler inventory vars veya play vars ile ezilir.
+# =====================================================================
+
+# ── Reboot / Servis Uygulama Politikası (idempotent koşu) ───────────────
+# KURAL: Kurulmuş bir sistemde playbook tekrar koşulduğunda değişiklik
+# yoksa HİÇBİR servis yeniden başlatılmaz, sistem REBOOT EDİLMEZ.
+#
+# sec_reboot_policy:
+#   auto   → (varsayılan) yalnızca şu durumlarda reboot:
+#            1) İlk sertleştirme (marker dosyası yok / sürüm farklı) —
+#               boot-sonrası sağlamlık bir kez doğrulanır.
+#            2) Canlı durum istenen duruma ONLINE getirilemedi
+#               (_sec_reboot_reasons dolu; ör. /tmp tmpfs'e çevrilemedi).
+#   always → eski davranış: her koşuda seri reboot (test/onarım için).
+#   never  → asla reboot etme; gereken varsa raporda uyarı ver.
+sec_reboot_policy: auto
+
+# İlk-sertleştirme marker'ı: bu dosya mevcut ve içeriği
+# sec_hardening_version ile eşleşiyorsa "ilk koşu" sayılmaz.
+# Sürümü artırmak, bir sonraki koşuda tek seferlik reboot doğrulaması yaptırır.
+sec_hardening_version: "2"
+sec_hardening_marker: /etc/ansible-security-hardening.version
+# Audit kuralları kilitliyken (enabled 2) değişirse yazılır; /run
+# altında olduğu için açılışta silinir (yeniden başlatma = kurallar yüklendi).
+sec_audit_reboot_marker: /run/patroni-kurulum-audit-reboot-gerekli
+# SELinux politika deposundaki (/var/lib/selinux) silme ve izin çağrılarını denetim
+# kaydı dışında bırakır (audit.rules.j2 başındaki never kuralları).
+# Silme/izin kuralı olmayan sunucuda etkisizdir.
+# YÜK: yok (çekirdek kural listesinde iki ek satır); denetim olayını ve günlük hacmini AZALTIR.
+# Kilitli denetimde (enabled 2) yeniden başlatmayla yüklenir (sec_audit_reboot_marker).
+sec_audit_selinux_depo_dislama: true
+# Dışlama kural satırları - TEK KAYNAK: 80-ha-security.rules ve 00b'nin erken dosyası bu listeyi yazar.
+# Satırlar DEĞİŞİRSE kilitli denetimli kurulu kümelerde 03-security sıralı yeniden başlatma ister.
+sec_audit_selinux_depo_dislama_kurallari:
+  - "-a never,exit -F arch=b64 -S rename,renameat,rmdir,unlink,unlinkat,chmod,fchmod,fchmodat,chown,fchown,lchown,fchownat,setxattr,lsetxattr,fsetxattr,removexattr,lremovexattr,fremovexattr -F dir=/var/lib/selinux"
+  - "-a never,exit -F arch=b32 -S rename,renameat,rmdir,unlink,unlinkat,chmod,fchmod,fchmodat,chown,fchown,lchown,fchownat,setxattr,lsetxattr,fsetxattr,removexattr,lremovexattr,fremovexattr -F dir=/var/lib/selinux"
+# Sıfır kurulumda aynı kurallar 00b adımında bu dosyayla ERKEN yazılır ve yüklenir
+# (tasks/audit_erken_dislama.yml); 03-security 80-ha-security.rules'u yazarken bu dosyayı kaldırır.
+# Yalnız silme/izin denetim kuralı olan sunucuda yazılır. YÜK: yok (iki kural satırı, ~1,4 KB dosya).
+sec_audit_erken_dislama_dosyasi: /etc/audit/rules.d/05-ha-selinux-depo-dislama.rules
+
+# Drop-in (security.conf) değişen servislere reboot YERİNE kontrollü
+# rolling restart uygula (AŞAMA 3, serial: 1 — düğümler sırayla).
+sec_svc_restart_enabled: true
+
+# Patroni drop-in'i değişti ve bu düğüm LEADER ise: restart öncesi
+# kontrollü switchover yap (plansız failover yerine planlı geçiş).
+# false → leader düğümde patroni restart ATLANIR ve raporda
+# "bekleyen restart" olarak işaretlenir (bakım penceresine bırakılır).
+sec_leader_switchover: true
+
+# ── PAM Kaynak Limitleri ─────────────────────────────────────────────
+# Fork bomb koruması: kullanıcı başına maksimum proses (nproc).
+# systemd user.slice TasksMax ile birlikte çalışır (iki katmanlı koruma).
+#
+# Normal kullanıcı profili: yalnızca kontrol/bakım/rapor işlemleri yapar.
+#   Tipik kullanım: bash + psql + ssh + patronictl + grep/awk = ~15-30 proses
+#   128 soft / 256 hard (aşağıdaki değerler): normal operasyon için
+#   yeterli, fork bomb erken durur.
+# postgres/etcd/haproxy: hizmet prosesleri için daha yüksek.
+# root: unlimited (yönetim araçları için gerekli).
+
+pam_nproc_default_soft: 128
+pam_nproc_default_hard: 256
+
+pam_nproc_root_soft: "unlimited"
+pam_nproc_root_hard: "unlimited"
+
+pam_nproc_postgres_soft: 8192     # patroni + postgresql prosesleri
+pam_nproc_postgres_hard: 16384
+pam_nproc_etcd_soft: 1024
+pam_nproc_etcd_hard: 2048
+pam_nproc_haproxy_soft: 2048
+pam_nproc_haproxy_hard: 4096
+pam_nproc_pgbouncer_soft: 1024
+pam_nproc_pgbouncer_hard: 2048
+pam_nproc_keepalived_soft: 512
+pam_nproc_keepalived_hard: 1024
+
+# Açık dosya tanımlayıcısı limitleri
+# Normal kullanıcı: editor+psql+log araçları ~50 FD açar; 1024/4096 yeterli.
+# Eski değerler (65536/131072) servis hesapları için anlamlıydı, kullanıcılar için değil.
+pam_nofile_default_soft: 1024
+pam_nofile_default_hard: 4096
+
+# root: Ansible/ssh oturumları PAM'den geçer — 4096 hard, yoğun yönetim
+# işlemlerinde (paralel ansible fork'ları, büyük rsync/tar, toplu dosya
+# işleme) "Too many open files" üretebilir. root güvenilir hesaptır;
+# enterprise norm 65536.
+pam_nofile_root_soft: 65536
+pam_nofile_root_hard: 65536
+
+# keepalived: PAM limitleri SYSTEMD SERVİSİNE UYGULANMAZ (servis sınırı
+# birimin LimitNOFILE değeridir); bu satır yalnız keepalived kullanıcısıyla
+# açılan PAM oturumlarını (su/runuser) etkiler.
+pam_nofile_keepalived_soft: 65536
+pam_nofile_keepalived_hard: 65536
+pam_nofile_postgres_soft: 65536
+pam_nofile_postgres_hard: 131072
+pam_nofile_haproxy_soft: 200000    # haproxy yüksek bağlantı sayısı için
+pam_nofile_haproxy_hard: 400000
+pam_nofile_pgbouncer_soft: 100000
+pam_nofile_pgbouncer_hard: 200000
+
+# Core dump: 0 = tamamen engelle (core dosyaları disk doldurur + güvenlik riski)
+pam_core_hard: 0
+pam_core_soft: 0
+
+# Maksimum oluşturulabilir dosya boyutu (KB).
+# KAPSAM (kritik): fsize YALNIZCA normal (insan)
+# kullanıcılara uygulanır. Eski '*' wildcard'ı PAM oturumu açan HERKESİ
+# (su/sudo -u postgres, cron, ssh/scp) kapsıyordu → pg_basebackup/pg_dump,
+# etcd snapshot cron'u, WAL arşivleme ve büyük dosya transferleri 1.5GB'de
+# SIGXFSZ ("File size limit exceeded") ile kesiliyordu.
+#
+# Yeni model:
+#   - Domain 'pam_fsize_min_uid:' (pam_limits açık-uçlu UID aralığı) →
+#     yalnızca UID >= 1000: root VE tüm sistem/servis hesapları (UID<1000:
+#     postgres, etcd, haproxy, pgbouncer, keepalived, pcp, chrony...)
+#     OTOMATİK kapsam dışı. LDAP/SSSD yüksek UID insan kullanıcıları
+#     kapsam İÇİ (UID enumerasyonu yok — README.md kuralı).
+#   - Savunma derinliği: root + servis hesaplarına AÇIK 'fsize unlimited'
+#     satırları da yazılır (isimli girdi aralık/wildcard'ı ezer; domain
+#     ileride yanlışlıkla '*' yapılırsa bile servisler korunur).
+#   - UID >= 1000 açılan bir SERVİS hesabı (ör. pgbackrest, barman) fsize
+#     muafiyeti için pam_fsize_exempt_users listesine eklenir.
+pam_fsize_soft_kb: 1048576  # 1 GB   (normal kullanıcı: rapor/CSV için bol)
+pam_fsize_hard_kb: 1572864  # 1.5 GB (normal kullanıcı: kesin tavan)
+pam_fsize_min_uid: 1000     # fsize bu UID ve üzerine uygulanır
+pam_fsize_exempt_users: []  # UID>=1000 olup muaf tutulacak servis hesapları
+                            # ör: ["pgbackrest", "barman"]
+
+# ── Sysctl / Kernel Parametreleri ────────────────────────────────────
+
+# Bellek overcommit — sıkı mod (strict overcommit)
+# 0 = heuristic (kernel tahmin eder — OOM Killer aktif)
+# 1 = sınırsız (tehlikeli)
+# 2 = sıkı mod: CommitLimit = swap + RAM × (ratio/100)
+#               CommitLimit aşılırsa malloc()/mmap() ENOMEM döner;
+#               uygulama başlarken commit alanı yoksa başlamaz.
+#               OOM Killer nadiren devreye girer (pre-allocation başarısız olur).
+# PostgreSQL 9.3+ ana segmenti anonim paylaşımlı mmap ile açar (shm_open yalnız
+#     dinamik paylaşımlı bellek içindir); eski shmget() sorunu yok.
+# PostgreSQL'in kendi dokümantasyonu da 2'yi önerir.
+sysctl_overcommit_memory: 2
+
+# vm.swappiness — KESİN KURAL: projedeki TÜM sunucularda 1
+# (patroni + haproxy + backup). Tek kaynak pg_os_swappiness (vars.yml);
+# 80-ha-security.conf, 90-postgresql.conf ve tuned proje profilleri aynı
+# değeri yazar. Etkin değer swappiness_guard.yml ile doğrulanır; ≠ hedef
+# ise koşum durur. (Eski "DB dışı sunucular için taban 10" tasarımı
+# kaldırıldı: haproxy/backup sunucuları da aynı değeri kullanır.)
+sysctl_swappiness: "{{ pg_os_swappiness | default(1) }}"
+
+# Çakışma koruması: proje DIŞI dosyalardaki (özellikle /etc/sysctl.conf —
+# sysctl EN SON onu okur ve sysctl.d'yi ezer) vm.swappiness satırları
+# yedeklenip yoruma alınır. false → yalnız raporlanır (etkin değer yine
+# doğrulanır ve sapmada koşum durur).
+swappiness_fix_conflicting: true
+# Projenin KENDİ yönettiği sysctl dosyaları — koruma bunlara dokunmaz,
+# yalnız değerlerinin hedefe eşit olduğunu doğrular.
+swappiness_project_files:
+  - /etc/sysctl.d/80-ha-security.conf
+  - /etc/sysctl.d/90-postgresql.conf
+  - /etc/sysctl.d/91-postgresql-hugepages.conf
+  - /etc/sysctl.d/92-self-fencing.conf
+
+# Kernel'in GERÇEK formülü (HugeTLB havuzu hesaba katılır):
+# CommitLimit = (RAM − HugeTLB_havuzu) × ratio/100 + swap.
+# HugeTLB havuzu CommitLimit'ten TAMAMEN düşülür; PG düğümlerinde
+# shared_buffers×1.15 kadar havuz ayrıldığından ratio=80 kullanılabilir
+# commit alanını beklenenden çok daraltıyordu (lab 4GB profili: ~2.3GB →
+# backend fork/malloc ENOMEM riski). 90: HugeTLB-dışı belleğin %90'ı.
+# DİKKAT: VM'lerde 4 GB swap VAR (swapon ile görülür);
+# CommitLimit swap'ı EKLER → overcommit=2 altında taahhüt RAM'i swap kadar
+# aşabilir; "swap=0, gerçek overcommit yok" varsayımı yanlıştır.
+# 90-postgresql.conf (pg_tune) bu değeri TANIMLAMAZ — tek kaynak burası.
+sysctl_overcommit_ratio: 90
+
+# ASLR: Address Space Layout Randomization
+# 0=kapalı, 1=kısmi, 2=tam (stack+heap+mmap+vdso)
+sysctl_randomize_va_space: 2
+
+# Kernel pointer gizleme (kptr_restrict)
+# 0=açık, 1=root görebilir, 2=kimse göremez
+# 1 ile başla — bazı tanılama araçları 2'de çalışmaz
+sysctl_kptr_restrict: 1
+
+# dmesg erişimi (root olmayanlara kapat)
+sysctl_dmesg_restrict: 1
+
+# perf_event: AYRICALIKSIZ kullanıcı kısıtı — root/CAP_PERFMON HİÇBİR
+# seviyede kısıtlanmaz ("3 = root bile kısıtlı"
+# iddiası yanlıştır). 2 = ayrıcalıksız kernel profilleme yasak;
+# 3 (RHEL yaması) = ayrıcalıksıza perf tamamen kapalı — PCP root koştuğu
+# için 3 de güvenle seçilebilir.
+sysctl_perf_event_paranoid: 2
+
+# SysRq bitmask'tir (0=hepsi kapalı, 1=hepsi açık, diğerleri bit birleşimi).
+# Üretim tercihi 0: fiziksel/konsol erişimli saldırgan sync+reboot yapamaz.
+sysctl_sysrq: 0
+
+# ptrace kısıtlaması (Yama modülü)
+# 0=kısıtsız, 1=yalnızca child, 2=root, 3=hiç
+# 1 tercih: strace/gdb sadece child prosesine
+sysctl_yama_ptrace_scope: 1
+
+# SUID core dump engelle
+sysctl_suid_dumpable: 0
+
+# Hardlink / symlink saldırılarına karşı koruma
+sysctl_protected_hardlinks: 1
+sysctl_protected_symlinks: 1
+
+# Ağ: SYN flood koruması (TCP syncookie)
+sysctl_tcp_syncookies: 1
+
+# IP spoofing: Reverse Path Filtering
+# 1=strict, 2=loose (çoklu NIC varsa loose gerekebilir)
+# Patroni nodelarında iki NIC (pub+cluster) var → 2 kullan
+sysctl_rp_filter: 2
+
+# ICMP redirect kabul etme (MITM riski)
+sysctl_accept_redirects: 0
+sysctl_send_redirects: 0
+sysctl_accept_source_route: 0
+
+# Sahte kaynak IP logla
+sysctl_log_martians: 1
+
+# ICMP broadcast ping yanıtını kapat (amplification)
+sysctl_icmp_echo_ignore_broadcasts: 1
+
+# TIME_WAIT assassination koruması (RFC 1337)
+sysctl_tcp_rfc1337: 1
+
+# SYN queue boyutu (yüksek bağlantı sayısı için)
+sysctl_tcp_max_syn_backlog: 8192   # 5000-bağlantı dalgası hedefi
+# accept() kuyruğu tavanı — dinleyici backlog talepleri buna kırpılır;
+# pgbouncer_listen_backlog (4096) ve HAProxy bind backlog'u bunun altında kalır
+sysctl_somaxconn: 8192
+sysctl_tcp_syn_retries: 3
+sysctl_tcp_synack_retries: 3
+
+# TCP fin timeout — hızlı kapanma (DDoS etkisini azalt)
+sysctl_tcp_fin_timeout: 15
+
+# TCP keepalive (ölü bağlantıları temizle)
+sysctl_tcp_keepalive_time: 300
+sysctl_tcp_keepalive_probes: 5
+sysctl_tcp_keepalive_intvl: 15
+
+# Ayrılmış yerel portlar. PCP portları (pmcd 44321, pmproxy 44322/44323)
+# geçici port aralığındadır (32768-60999). Çekirdek bu portlardan birini giden bir bağlantıya
+# kaynak port olarak verirse servis o portu dinleyemez (lab örneği: etcd eş bağlantısı
+# 44322'yi aldı, pmproxy "active" göründü ama IPv4 44322 kapalı kaldı). Bu ayar yalnız
+# gelecekteki otomatik port seçimini etkiler; açık bağlantılara ve dinleyicilere dokunmaz.
+# YÜK: yok (çekirdek içi bit haritası). Boş bırakılırsa satır yazılmaz.
+sysctl_ip_local_reserved_ports: "44321-44323"
+
+# ── Per-User Systemd Slice Limitleri ────────────────────────────────
+#
+# TEK DOĞRULUK KAYNAĞI: resource_limits rolü (defaults + user_slices.yml).
+# user_limits.yml oradaki paylaşılan implementasyonu include_role ile
+# çalıştırır. Değerleri özelleştirmek için resource_limits değişkenlerini
+# kullanın (vars.yml veya envanterde):
+#   user_slice_user_cpu_quota / _memory_max / _memory_high / _tasks_max
+#   user_slice_cpu_quota / _memory_max / _tasks_max  (toplam güvenlik ağı)
+# Eski sec_user_* / sec_root_slice_* değişkenleri kaldırıldı — iki rolün
+# aynı drop-in'leri ayrı değişken setleriyle yönetmesi çakışma yaratıyordu.
+
+# ── Systemd Servis Sertleştirme ─────────────────────────────────────
+# Her servis için bağımsız kaynak limitleri.
+# OOM koruması (OOMScoreAdjust=-1000) resource_limits rolünde yapılır.
+# Bu dosyalar yalnızca güvenlik kısıtlamaları ekler.
+
+sec_patroni_nproc: 16384
+sec_patroni_nofile: 131072
+
+sec_etcd_nproc: 4096
+sec_etcd_nofile: 65536
+
+sec_haproxy_nproc: 4096
+sec_haproxy_nofile: 400000
+
+sec_keepalived_nproc: 512
+sec_keepalived_nofile: 65536
+
+sec_pgbouncer_nproc: 2048
+sec_pgbouncer_nofile: 200000
+
+# ── /tmp Sertleştirme ────────────────────────────────────────────────
+# /tmp'yi tmpfs olarak bağla ve noexec/nosuid/nodev ekle.
+# Boyut: sistem RAM'ine göre ayarla (varsayılan 512M).
+# DİKKAT: Bazı uygulamalar /tmp'de çalıştırılabilir dosya bırakır.
+# Patroni/PG /tmp kullanmadığından güvenli.
+sec_tmp_size: "1024M"
+sec_tmp_mount_options: "defaults,noexec,nosuid,nodev,size={{ sec_tmp_size }}"
+
+# ── SSH Sertleştirme ─────────────────────────────────────────────────
+sec_ssh_max_auth_tries: 3
+sec_ssh_login_grace_time: 30
+sec_ssh_permit_root_login: "without-password"   # Key auth için gerekli (Ansible)
+sec_ssh_password_auth: "no"
+sec_ssh_x11_forwarding: "no"
+sec_ssh_kbd_interactive_auth: "no"               # PAM üzerinden parola yolu
+sec_ssh_gssapi_auth: "no"                        # IPA Kerberos SSO ile SSH gerekirse "yes"
+# Algoritma listeleri: ssh.yml bunları `sshd -T` çıktısıyla birebir
+# karşılaştırır — sshd'nin bastığı sırayla ve virgülle yazılmalıdır.
+sec_ssh_kex_algorithms: "curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group14-sha256,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512"
+sec_ssh_ciphers: "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr"
+sec_ssh_macs: "hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com"
+# ECDSA bilinçli dışarıda: known_hosts'unda yalnız ECDSA anahtarı olan
+# istemci ilk bağlantıda ED25519 anahtarını onaylamak zorunda kalır.
+sec_ssh_hostkey_algorithms: "ssh-ed25519,ssh-ed25519-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-256"
+sec_ssh_syslog_facility: "AUTHPRIV"              # RHEL: /var/log/secure
+sec_ssh_allow_tcp_forwarding: "no"
+sec_ssh_max_sessions: 10
+sec_ssh_client_alive_interval: 300              # 5 dk inaktif → bağlantı kes
+sec_ssh_client_alive_count_max: 2
+
+# ── Firewalld SSH Hız Sınırlama ─────────────────────────────────────
+# Brute-force SSH saldırılarına karşı: 60 saniyede maksimum bağlantı
+sec_ssh_rate_limit_enabled: true
+# 20/dk (eski değer 6/dk). 6/dk, playbook koşusuna
+# paralel tek bir ad-hoc erişimde bile installer'ı UNREACHABLE düşürüyordu
+# (sıfırdan kurulum testinde görüldü). 20/dk brute-force korumasını korur
+# (fail2ban/anahtar-tabanlı girişle katmanlı), operasyonel erişimi boğmaz.
+sec_ssh_rate_limit_per_minute: 20              # dakikada 20 bağlantı
+# Limitten ÖNCE kabul edilen yönetim kaynakları (controller/NAT çıkışı,
+# AWX, sıçrama sunucusu). Boşsa sınır herkese uygulanır — küresel bütçe
+# tükenirse yöneticiler de yeni bağlantı açamaz. Listeden ÇIKARILAN bir
+# adresin kuralı otomatik silinmez (firewall-cmd --remove-rich-rule).
+sec_ssh_rate_limit_exempt_sources: []
+
+# ── Audit (auditd) ──────────────────────────────────────────────────
+# Başka otomasyon izi temizliği: aynı sunuculara daha önce uygulanmış "*-onlem"
+# adlı sertleştirme/ayar playbook'larının bıraktığı dosyalar ARŞİVLENİP KALDIRILIR
+# (yabanci_iz_temizle.yml; dosya listesi orada).
+# VARSAYILAN KAPALI: belirli bir ortamın kalıntılarına özgüdür ve hedef sunucuda
+# dosya kaldırır. Yalnız o kalıntıların sizde de bulunduğunu doğruladıysanız açın.
+sec_yabanci_iz_temizle: false
+
+sec_audit_enabled: true
+sec_audit_max_log_file: 100          # MB cinsinden her log dosyası boyutu
+sec_audit_num_logs: 10               # Döngüsel log dosyası sayısı
+sec_audit_max_log_file_action: "rotate"
+sec_audit_space_left: 500            # MB — düşünce uyar
+sec_audit_space_left_action: "syslog"
+sec_audit_admin_space_left: 100      # MB — düşünce uyar (kritik)
+sec_audit_admin_space_left_action: "halt"   # Audit kaybı yerine sistemi durdur
+sec_audit_disk_full_action: "suspend"
+sec_audit_disk_error_action: "suspend"
+
+# ── AIDE dosya bütünlüğü (opsiyonel, vars.yml'den ezilir) ─────────────
+# KALICI KURAL: AIDE kurulur, periyodik kontrol
+# ayarlanır, durum kurulum (güvenlik) raporunda bildirilir.
+sec_aide_enabled: true
+# Ansible'ın başlattığı AIDE
+# taraması (aide --init / --update: kapsamdaki TÜM dosyaları okur ve özetler) AYNI ANDA
+# YALNIZ BİR sunucuda koşar (throttle 1, görevlere sabit yazılı). Birden fazla sunucuda
+# eşzamanlı tam okuma ortak depolamada ciddi okuma/yazma sorunu üretir. Eski ayar
+# değişkeni `sec_aide_esanli` kaldırıldı; envanterde 1'den farklı verilirse koşu durur.
+
+# Onaylı değişiklik işaretiyle (playbooks/ortak/aide-onay-isareti.yml) gece taramasının
+# tabana kendiliğinden alabileceği yollar. Bu yolların DIŞINDA bir fark varsa
+# taban güncellenmez, alarm sürer. Aynı liste playbooks/tasks/aide-taban-guncelle.yml
+# içinde varsayılan olarak da yazılıdır (o görev rol dışından çağrılır).
+# Değerler dizin adıdır; eşleşme dizinin kendisi ya da altıdır ("/var/lib/rpm" -> "/var/lib/rpmX" DEĞİL).
+aide_taban_beklenen_yollar: ['/etc', '/usr', '/var/lib/rpm', '/boot', '/opt']
+
+# Sürekli değişen veri dizinleri taranmaz: her gün yanlış alarm +
+# gece DB diskinde ağır okuma olurdu. Dosya bütünlüğü İKİLİ/YAPILANDIRMA
+# içindir; veri bütünlüğü PostgreSQL sağlama toplamları ve pgBackRest ile.
+sec_aide_haric_tut:
+  - /var/lib/pgsql
+  - /var/lib/pgwal
+  - /var/lib/pgbackrest
+  - /var/lib/etcd
+  - /backup
+  - /var/log/pcp
+  - /var/lib/pcp
+  - /var/log/journal
+  - /var/log/audit
+  # LVM her açılışta ve her aygıt değişiminde
+  # system.devices dosyasını yeniden yazar (SELinux etiketi değişir) ve
+  # backup/ altına yeni kopya bırakır. Dışlanmazsa birim her gece
+  # bu yüzden başarısız olur; kalıcı kırmızı alarm gerçek değişikliği gizler.
+  - /etc/lvm/devices
+  # Ansible'ın async görev durum dosyaları (her async görevde yeni dosya)
+  - /root/.ansible_async
+  - /var/spool
+  - /var/cache
+  # Bizim üretilmiş manifest/işaret dosyalarımız (13 her koşuda yeniden yazar)
+  - /etc/patroni-kurulum
+  # Abonelik yöneticisinin (subscription-manager) yönettiği dosyalar: Satellite'ta
+  # içerik görünümü ya da depo her değiştiğinde redhat.repo ve yetki sertifikası
+  # (entitlement) yeniden yazılır. Lab vakası: ortak yedek sunucusunda bu iki dosya
+  # yüzünden birim günlerce her gece başarısız oldu; kalıcı kırmızı alarm gerçek
+  # değişikliği gizler.
+  # ETKİ (bilinçli karar): /etc/yum.repos.d altına elle eklenen ya da değiştirilen
+  # depo tanımı AIDE ile YAKALANMAZ. Paket bütünlüğü /var/lib/rpm ve /usr üzerinden
+  # izlenmeye devam eder.
+  - /etc/yum.repos.d
+  - /etc/pki/entitlement
+  # İşletim gürültüsü. Değerler AIDE düzenli ifadesidir.
+  # - root komut geçmişi: bash_history.sh her ay yeni HISTFILE açar, her root oturumu
+  #   yazar; '/root/\..*' kuralı her yeni dosyayı fark sayıyordu. Komut izi auditd'de.
+  # - less geçmişi.
+  # - dnf günlükleri: dnf kendisi döndürür, yeni dosyanın SELinux kullanıcısı onu kimin
+  #   açtığına göre değişir (unconfined_u / system_u) ve her döndürmede fark çıkar.
+  #   Paket bütünlüğü /var/lib/rpm ve /usr üzerinden izlenmeye devam eder.
+  # Eşleşme lab'da 'aide -p' ile denendi: .lesshst2, .gnupg,
+  # .bashrc, /var/log/messages izlenmeye devam ediyor.
+  - '/root/\.bash_history'
+  - '/root/\.lesshst$'
+  - '/var/log/dnf\.(librepo\.|rpm\.)?log(\.[0-9]+)?$'
+
+# ── fail2ban (opsiyonel, vars.yml'den ezilir) ────────────────────────
+sec_fail2ban_enabled: false
+sec_fail2ban_bantime: "1h"
+sec_fail2ban_maxretry: 5
+sec_fail2ban_findtime: "10m"
+sec_fail2ban_ignoreip: "127.0.0.1/8"
+
+# ── Servis yüzeyi daraltma ────────────────────────────────
+# Mimarinin gerektirmediği, canlı envanter analiziyle gereksizliği
+# doğrulanmış birimler (ayrıntılı sınıflandırma: tasks/service_surface.yml).
+# Kurulu olmayan birimler sessizce atlanır.
+sec_service_surface_enabled: true
+sec_service_surface_mask: true   # paket preset yeniden-enable koruması (unmask ile geri alınır)
+sec_service_surface_disable:
+  - bluetooth.service            # VM'de donanım yok
+  - cloud-init.service           # imaj ilk-açılış provizyonu — kurulu
+  - cloud-init-local.service     #   sistemde gereksiz; ayrıca
+  - cloud-config.service         #   /etc/cloud/cloud-init.disabled ile
+  - cloud-final.service          #   kalıcı kapatılır
+  - rpcbind.service              # NFS/NIS kullanılmıyor
+  - rpcbind.socket
+  - nis-domainname.service       # NIS kullanılmıyor
+  - lm_sensors.service           # VM'de fiziksel sensör yok
+  # NOT: Red Hat Insights birimleri ARTIK MASKELENMEZ — paketleri kökten
+  # kaldırılır (aşağıdaki sec_packages_absent). Proje kararı:
+  # "kullanmadığımız servisi ve paketleri uninstall edelim".
+  - avahi-daemon.service         # mDNS — sunucuda gereksiz (savunma:
+  - avahi-daemon.socket          #   kurulu değilse atlanır)
+  - cups.service                 # yazdırma — sunucuda gereksiz
+  - cups.socket
+  - cups.path
+  - nfs-server.service           # NFS sunucusu kullanılmıyor
+  - smb.service                  # Samba kullanılmıyor
+  - nmb.service
+
+# ── Kökten kaldırılacak gereksiz paketler ──────────────────
+# Servis maskelemek yerine paketi kökten kaldırmak daha temizdir: birim,
+# timer, path ve zamanlanmış tarama tamamen ortadan kalkar.
+# RHEL/Alma/Rocky base imajında gelen Red Hat Insights, telemetri/uzak tarama
+# aracıdır; bu kapalı ortamda kullanılmaz ve reboot'ta hata log'u üretiyordu.
+# dnf autoremove ile artık bağımlılıklar da temizlenir.
+sec_packages_absent:
+  - insights-client
+  - insights-core
+  - insights-core-selinux
+
+# public zonundan TÜM düğümlerde kaldırılacak, kurulumda kullanılmayan
+# servisler.
+sec_fw_public_remove_services:
+  - cockpit
+
+# ── Süreç çekirdek dökümü: TANI anahtarı ──────────────────
+# VARSAYILAN KAPALI = döküm tamamen engelli (kernel.core_pattern=|/bin/false, systemd
+# Storage=none). Sıkılaştırma temelidir; canlıda AÇILMAZ, sürüm dalına AÇIK girmez.
+# true: çöken servis süreçlerinin dökümü systemd-coredump ile /var/lib/systemd/coredump
+# altına sıkıştırılarak yazılır. Yalnız üretici (destek kaydı) için kanıt toplarken, LAB
+# envanterinde ve geçici olarak açılır (örnek: pmproxy libuv SEGV).
+# GİZLİLİK: döküm süreç belleğini (olası sır) içerir; dosyayı root ve çöken sürecin kendi
+# kullanıcısı (ACL) okuyabilir. Açıkken her çökmede journal'a sürecin komut satırı ve ortam
+# değişkenleri de yazılır. Anahtar kapatılınca rol eski dökümleri ve bu kayıtları SİLMEZ:
+# /var/lib/systemd/coredump elle temizlenir.
+# KAPSAM: LimitCORE=0 olan servisler (systemd_hardening: PostgreSQL/Patroni, etcd, haproxy,
+# keepalived, pgbouncer) döküm VERMEZ; koruma odur. Diğer servislerde 1 GB'ı aşan döküm
+# 1 GB'a KIRPILIP saklanabilir (açılamaz ama bellek içeriği taşır).
+# DİSK: MaxUse / KeepFree yazmayı önleyen sınır DEĞİL, sonradan temizlik eşiğidir; kullanım
+# geçici olarak aşılabilir. Boş alan KeepFree altına inerse ESKİ dökümler (kanıt) silinir:
+# kanıt alınır alınmaz sunucudan kopyalanır.
+# YÜK: çökme anında bir kez; süreç belleği kadar okuma + sıkıştırma (pmproxy: 15 MB bellek,
+# lab'da 669 KB döküm). Süreç döküm bitene kadar çıkamaz.
+# SÜRÜM: desen RHEL 9 ve 10'un kendi /usr/lib/sysctl.d/50-coredump.conf deseniyle aynıdır
+# (RHEL 9.8'de karşılaştırıldı). RHEL 8'de açmadan önce hedefteki dosyayla karşılaştırın.
+# fs.suid_dumpable=0 DEĞİŞMEZ: kimlik değiştiren süreç döküm vermez (pmproxy User=pcp ile
+# başladığı için verir). PAM core sınırları (oturum kullanıcıları) da değişmez.
+# ETİKET: açma ve kapama "--tags filesystem" ya da "--tags sysctl" ile koşulabilir.
+sec_coredump_tani: false
+sec_coredump_tani_azami_toplam: 1G
+sec_coredump_tani_bos_birak: 2G
+sec_coredump_desen: >-
+  {{ '|/usr/lib/systemd/systemd-coredump %P %u %g %s %t %c %h %d %F'
+     if (sec_coredump_tani | bool) else '|/bin/false' }}

@@ -1,0 +1,170 @@
+#!/bin/bash
+# ansible tarafından yönetilir (pcp_setup rolü) - elle düzenlemeyin
+# =====================================================================
+#  pmproxy bekçisi
+#
+#  NEDEN: pcp 6.3.7 pmproxy'de bilinen bir hata var (üst sürüm commit
+#  093997435, 20.04.2026'da geri alındı): libuv zamanlayıcı yığını bozulunca
+#  pmproxy web bağlamlarını bırakmaz. pmcd bir istemciye en çok 64 bağlam
+#  tanır (pmcd -C); sınır dolunca pmproxy her isteğe HTTP 400 döner ve
+#  yeniden başlatılana kadar düzelmez (lab ölçümü: 8,5 saat).
+#
+#  NE YAPAR: yerel pmcd'ye kurulu TCP bağlantı sayısı (pmproxy bağlamları) art arda
+#  {{ pcp_pmproxy_bekcisi_ardisik }} turda {{ pcp_pmproxy_bekcisi_esik }} ve üstündeyse pmproxy'ye SIGTERM gönderir;
+#  yeniden başlatmayı systemd yapar (pmproxy.service Restart=always).
+#  Süreç 60 sn sonra hala duruyorsa SIGKILL gönderir. Ölçüm yapamıyorsa (PID
+#  dosyası yok, /proc okunamıyor, ss çalışmıyor) bunu BİR kez günlüğe yazar.
+#  pcp kullanıcısıyla çalışır; root, sudo, polkit kullanmaz.
+#
+#  YÜK: normal turda yalnız /proc/<pid>/fd dizin listesi (bash içinden,
+#  süreç başlatmadan; yaklaşık 20 girdi) ve bir sleep. Ön eşik aşılırsa bir
+#  "ss -Htn" çağrısı (lab ölçümü: 3 ms). "ss -p" KULLANILMAZ: tüm süreçlerin
+#  /proc/<pid>/fd dizinlerini tarar, çok süreçli veritabanı sunucusunda
+#  pahalıdır. /proc/<pid>/smaps OKUNMAZ.
+#  ETKİ: yeniden başlatmada pmproxy 1-2 sn yanıt vermez; pmcd, pmlogger,
+#  haproxy, keepalived, patroni etkilenmez.
+#  ÖLÇEK: her sunucu kendi durumuna göre karar verir; zamanlanmış iş yok,
+#  merkezi bileşen yok, toplu yeniden başlatma üretmez (400-2000 sunucu).
+#  GÜNLÜK: yalnız durum değişiminde tek satır; normal turda susar. Eşik
+#  aşıldığında pmproxy'ye bağlı istemci adresleri de yazılır (kaynağı bulmak için).
+# =====================================================================
+set -u
+
+ARALIK={{ pcp_pmproxy_bekcisi_aralik_sn | int }}
+ON_ESIK={{ pcp_pmproxy_bekcisi_on_esik_fd | int }}
+ESIK={{ pcp_pmproxy_bekcisi_esik | int }}
+ARDISIK={{ pcp_pmproxy_bekcisi_ardisik | int }}
+BEKLEME={{ pcp_pmproxy_bekcisi_bekleme_sn | int }}
+GUNLUK_SINIR={{ pcp_pmproxy_bekcisi_gunluk_sinir | int }}
+PIDF={{ pcp_pmproxy_bekcisi_pid_dosyasi }}
+PMCD_PORT={{ pcp_pmproxy_bekcisi_pmcd_port | int }}
+PMPROXY_PORT={{ pcp_pmproxy_bekcisi_pmproxy_port | int }}
+
+{# Buradan sonrası bash: "${#dizi[@]}" Jinja yorum başlangıcı sayılmasın diye raw. #}
+{% raw %}durum=normal        # normal | yuksek | sinir | kor
+ust=0               # art arda eşik üstü tur sayısı
+son=-1              # son yeniden başlatma anı (SECONDS), -1 = hiç
+son_uyari=-1        # son "eşik üstünde" satırının anı (salınımda günlük gürültüsü olmasın)
+anlar=()            # son 24 saatteki yeniden başlatma anları
+bildirildi=0        # son durum değişimi günlüğe yazıldı mı ("normale döndü" yalnız o zaman yazılır)
+sinyal_pid=""       # SIGTERM gönderilen PID (bir sonraki turda çıktı mı diye bakılır)
+
+# pmproxy'ye bağlı istemci adresleri ve bağlantı sayıları; yalnız eşik
+# aşıldığında çağrılır (uzun ömürlü bağlam açan bir kullanım varsa kim olduğu
+# günlükten görülsün). Tek "ss" + tek "awk"; normal turda ÇAĞRILMAZ.
+istemciler() {
+    ss -Htn state established "( sport = :$PMPROXY_PORT )" 2>/dev/null |
+        awk '{ a = $4; sub(/:[0-9]+$/, "", a); s[a]++ }
+             END { for (a in s) printf "%s=%d ", a, s[a] }'
+}
+
+normale_don() {
+    if [ "$durum" != normal ] && [ "$bildirildi" = 1 ]; then
+        echo "pmproxy bekcisi: durum normale dondu (fd=$1)"
+        bildirildi=0
+    fi
+    durum=normal
+    ust=0
+}
+
+# Ölçüm yapılamıyor: bekçi "kurulu ama kör" kalmasın diye BİR kez yazılır.
+# pmproxy bilerek durdurulduysa da bu satır bir kez çıkar.
+kor() {
+    if [ "$durum" != kor ]; then
+        echo "<4>pmproxy bekcisi OLCUM YAPAMIYOR: $1; bu surece koruma yok"
+        durum=kor
+        bildirildi=1
+    fi
+    ust=0
+}
+
+while :; do
+    sleep "$ARALIK"
+
+    pid=""
+    [ -r "$PIDF" ] && read -r pid < "$PIDF"
+    [[ "$pid" =~ ^[0-9]+$ ]] || { kor "PID dosyasi yok ya da okunamiyor ($PIDF)"; continue; }
+    ad=""
+    [ -r "/proc/$pid/comm" ] && read -r ad < "/proc/$pid/comm"
+    [ "$ad" = pmproxy ] || { kor "PID $pid pmproxy degil (comm='$ad')"; continue; }
+
+    # Önceki turda SIGTERM gönderilen süreç hala duruyorsa (bozuk süreç düzgün
+    # kapanamıyor olabilir) SIGKILL; systemd yine yeniden başlatır.
+    if [ -n "$sinyal_pid" ]; then
+        if [ "$pid" = "$sinyal_pid" ]; then
+            echo "<3>pmproxy SIGTERM'den $ARALIK sn sonra hala calisiyor (pid=$pid); SIGKILL gonderiliyor"
+            kill -KILL "$pid" 2>/dev/null
+            sinyal_pid=""
+            continue
+        fi
+        sinyal_pid=""
+    fi
+
+    # 1. ucuz ön denetim: açık dosya tanımlayıcı sayısı
+    fds=(/proc/"$pid"/fd/*)
+    [ -e "${fds[0]}" ] || { kor "/proc/$pid/fd okunamiyor"; continue; }
+    n=${#fds[@]}
+    if (( n < ON_ESIK )); then
+        normale_don "$n"
+        continue
+    fi
+
+    # 2. doğrulama: yerel pmcd'ye kurulu TCP bağlantıları (çekirdekte süzülür).
+    # pmproxy'ye özgü DEĞİLDİR (ss -p bilerek yok): pmcd'ye TCP ile bağlanan başka
+    # yerel araçlar da sayılır; ön denetim (pmproxy fd sayısı) bunu sınırlar.
+    if ! cikti=$(ss -Htn state established \
+        "( dst 127.0.0.1 or dst [::1] ) and dport = :$PMCD_PORT" 2>&1); then
+        kor "ss calismadi: ${cikti:0:120}"
+        continue
+    fi
+    b=0
+    [ -n "$cikti" ] && { mapfile -t satirlar <<< "$cikti"; b=${#satirlar[@]}; }
+    if (( b < ESIK )); then
+        normale_don "$n"
+        continue
+    fi
+
+    ust=$((ust + 1))
+    simdi=$SECONDS
+    if [ "$durum" != yuksek ] && [ "$durum" != sinir ]; then
+        if (( son_uyari < 0 || simdi - son_uyari >= BEKLEME )); then
+            echo "<4>pmproxy baglam sayisi esigin ustunde (pmcd baglantisi=$b esik=$ESIK fd=$n); $ARDISIK tur surerse yeniden baslatilacak; pmproxy istemcileri: $(istemciler)"
+            son_uyari=$simdi
+            bildirildi=1
+        fi
+        durum=yuksek
+    fi
+    (( ust >= ARDISIK )) || continue
+
+    (( son >= 0 && simdi - son < BEKLEME )) && continue
+
+    yeni=()
+    for a in "${anlar[@]+"${anlar[@]}"}"; do
+        (( simdi - a < 86400 )) && yeni+=("$a")
+    done
+    anlar=("${yeni[@]+"${yeni[@]}"}")
+    if (( ${#anlar[@]} >= GUNLUK_SINIR )); then
+        if [ "$durum" != sinir ]; then
+            echo "<3>pmproxy baglam sayisi yuksek (pmcd baglantisi=$b) ama 24 saatte $GUNLUK_SINIR yeniden baslatma siniri doldu; dokunulmuyor, elle inceleyin; pmproxy istemcileri: $(istemciler)"
+            durum=sinir
+            bildirildi=1
+        fi
+        continue
+    fi
+
+    if kill -TERM "$pid" 2>/dev/null; then
+        echo "<4>pmproxy yeniden baslatiliyor: baglam sizintisi (pmcd baglantisi=$b esik=$ESIK fd=$n pid=$pid)"
+        anlar+=("$simdi")
+        son=$simdi
+        sinyal_pid=$pid
+        ust=0
+        durum=normal
+    else
+        if [ "$durum" != sinir ]; then
+            echo "<3>pmproxy'ye SIGTERM gonderilemedi (pid=$pid); elle inceleyin"
+            durum=sinir
+            bildirildi=1
+        fi
+    fi
+done
+{% endraw %}

@@ -1,0 +1,88 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  pgbackrest — pgBackRest repo host + istemci kurulumu  — v1.0
+#
+#  Mimari (docs/tr/yedekleme-pgbackrest-plani.md):
+#    - Adanmış repo host (inventory 'backup' grubu) — pull model
+#    - İletişim: pgBackRest TLS server (8432) + iç CA mTLS
+#      (infra_ssl_tls anahtarından BAĞIMSIZ — yedek trafiği daima şifreli)
+#    - backup-standby=y: full/diff yedek REPLİKADAN alınır
+#    - WAL itişi: varsayılan doğrudan itiş (zst-1); archive-async + spool
+#      isteğe bağlıdır (pgbackrest_archive_async)
+#
+#  Ana değişkenler group_vars/all/vars.yml BÖLÜM G'de (backup_enabled,
+#  pgbackrest_stanza, repo host, retention, cron). Buradakiler rol-içi
+#  ince ayarlardır.
+# =====================================================================
+
+# Repo host'ta pgBackRest'in koştuğu kullanıcı ([K9] user guide deseni)
+pgbackrest_repo_user: pgbackrest
+
+# PG düğümlerinde arşiv/yedek süreçleri postgres olarak koşar (PGDATA erişimi)
+pgbackrest_client_user: postgres
+
+# TLS sertifika dizini (PG düğümleri)
+pgbackrest_tls_dir: /etc/pgbackrest/tls
+
+# -- Ortak yedek sunucusu: küme (stanza) başına dosyalar ----
+# Tek yedek sunucusu birden çok kümeye hizmet verir; her küme YALNIZ kendi
+# <stanza> adlı dosya ve birimlerine yazar (laboratuvarda sınandı):
+#  - conf.d/<stanza>.conf : stanza bölümü (depo ayarları + düğüm listesi).
+#    pgBackRest TLS sunucusunun alt süreci depo ayarlarını YALNIZ varsayılan
+#    yollardan okur (--config devralınmaz; sınandı) -> conf.d zorunlu.
+#  - sunucu/<stanza>.conf : o kümenin TLS sunucusu (kapı, CA, sertifika, yetki)
+#  - tls-<stanza>/        : o kümenin CA'sı ve yedek sunucusuna verdiği sertifika
+pgbackrest_repo_tls_dir: "/etc/pgbackrest/tls-{{ pgbackrest_stanza }}"
+pgbackrest_repo_conf_d: /etc/pgbackrest/conf.d
+pgbackrest_repo_sunucu_dir: /etc/pgbackrest/sunucu
+# Yeni düzenin ortak ana dosyasını tanıtan satır (eski düzenden ayırmak için)
+pgbackrest_ortak_isaret: "# PGBR-DUZEN: coklu-stanza v1"
+
+# Sıkıştırma: zstd — hız/oran dengesi
+pgbackrest_compress_type: zst
+pgbackrest_compress_level: 3
+# Arşiv (WAL itiş) yolu — kesinti hedefi nedeniyle yedeklerden ayrı ayar:
+# demote'taki final WAL itişi kapanışı bekletir; zst-1 + doğrudan itiş
+# 1131 ms → ~235 ms (ölçüm; ayrıntı client.conf şablonunda).
+pgbackrest_archive_compress_level: 1
+pgbackrest_archive_async: false
+
+# Blok-artımlı + bundle (küçük artımlılar, hızlı delta restore)
+pgbackrest_repo_bundle: "y"
+pgbackrest_repo_block: "y"
+
+# separate_wal=true iken PGDATA/pg_wal SYMLINK'tir; link-all=y olmadan
+# restore pg_wal'ı veri dizininin İÇİNE açar (ayrı-WAL düzeni sessizce bozulur)
+pgbackrest_link_all: "y"
+
+# stanza-create/check/ilk yedek adımlarını çalıştır (08-backup playbook'u)
+pgbackrest_run_stanza_setup: true
+
+# Stanza kimlik denetimi: arşiv açılmadan önce yedek sunucusundaki aynı adlı
+# stanzanın system-id değeri kümeninkiyle karşılaştırılır; uyuşmazlıkta koşu
+# açık mesajla durur (hiçbir şey silinmez). Yalnız okur. false = denetimi atla.
+pgbackrest_stanza_kimlik_denetimi: true
+
+# Repo diski (repo host) — mount yoksa bu diskten vg_backup/lv_repo + XFS
+# kurulup pgbackrest_repo_path'e bağlanır (mount-guard: mevcut mount'a asla
+# dokunulmaz). Boş = otomatik hazırlık yok, önceden mount edilmiş olmalı.
+pgbackrest_repo_disk: ""
+
+# -- WAL arşiv bekçisi ------------------------------------
+# Sürekli çalışan küçük süreç: takılı arşivleyiciyi fark eder; "eski zaman
+# çizgisi parçası depoda zaten var" sınıfını kendiliğinden onarır, diğer
+# her takılmayı yalnız uyarır. Ayrıntı ve yük notu: şablon başlığı.
+pgbackrest_arsiv_bekcisi_enabled: true
+pgbackrest_arsiv_bekcisi_onar: true          # false: yalnız uyarır, yazmaz
+pgbackrest_arsiv_bekcisi_aralik_sn: 60       # tur aralığı (yerel tek SQL)
+pgbackrest_arsiv_bekcisi_esik_tur: 3         # aynı parçada ardışık tur (>= 3 dk)
+pgbackrest_arsiv_bekcisi_saatlik_azami: 5    # saatte en çok onarım
+
+# -- Yedek durum yazıcısı: depo sunucusunda sürekli
+# süreç; `pgbackrest info` özetini /run/pg-yedek-durum/<stanza>/durum
+# dosyasına yazar (Grafana alarmlarının kaynağı). Küme başına bir örnek:
+# pg-yedek-durum@<stanza>.service. Yük notu: şablon başlığı.
+pgbackrest_yedek_durum_enabled: true
+pgbackrest_yedek_durum_aralik_sn: 300

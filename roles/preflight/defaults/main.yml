@@ -1,0 +1,60 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# preflight — varsayılan ayarlar
+# Kapatmak için: -e preflight_enabled=false
+preflight_enabled: true
+
+# Minimum node sayısı (etcd quorum için tek ve >= 3 önerilir)
+preflight_min_nodes: 3
+
+# Node sayısının tek olmasını ZORUNLU kıl (çift = quorum riski).
+# false yaparsanız yalnızca uyarı verir.
+preflight_require_odd_nodes: true
+
+# Varsayılan/örnek parolalar bulunduğunda davranış:
+#   "warn" → uyarı ver, devam et (lab/PoC)
+#   "fail" → dur
+# kurulum_ortami: uretim iken varsayılan "fail":
+# üretime şablon parolalarla kurulum YAPILMAZ. Parolaların belirlenmesi ve
+# döndürülmesi DB ekibinin sorumluluğundadır; kurulum kapısı yalnız engeller.
+preflight_default_password_action: >-
+  {{ 'fail' if (kurulum_ortami | default('lab')) == 'uretim' else 'warn' }}
+
+# Denetlenecek bilinen varsayılan (şablon) parolaların SHA-256 özetleri.
+# Liste, inventory/group_vars/all/vault.yml.example içindeki yer tutucu
+# değerlerin özetleridir (şablon değişirse bu liste de güncellenmelidir).
+# DÜZ METİN TUTULMAZ. Yeni özet eklemek için:
+#   printf '%s' '<parola>' | sha256sum
+preflight_known_default_password_hashes:
+  - "86e2b51137dbf5d7de1fbe32289fcfcd8a682d0fddaf820a65a8d45e5b8869be"
+  - "55aabbe68916ed6ab855e0bdb09cf8d2e9d956d3b0496935ca26ece1c5c2e389"
+  - "949497dc70eb6e4fcdbde46da341f7289cd68849ca799c2c164c8dd521dbd0e2"
+  - "2947c5157dc82c25ddf9a6e0de67803c1734664fb29009686ba3f62472167937"
+  - "c1b456f19f0569024779b03e378a5344de9a331f65f1b9c625e0856fa708c319"
+  - "33ccb15db9dbc542d986be81153801eb6c9a6829d1c146fa00884528c2dc2931"
+  - "360ce1c0b195124ecb76dc39212bfc757d3eb4ef6805e574cb542ca550741825"
+  - "7e1093e4464b5837fe151a8fb3b22bc9b96bbead79ab1a3a4377fcd9be9e8d7b"
+
+# Zorunlu değişkenler (tanımlı ve boş olmamalı)
+preflight_required_vars:
+  - patroni_scope
+  - postgres_version
+  - nodes
+  - haproxy_vip
+  - keepalived_vrid
+  - repl_user
+
+# ── etcd disk gecikmesi kapısı — tasks/etcd_disk.yml ─────────
+preflight_etcd_disk_enabled: true
+preflight_etcd_fsync_ornek: 1000          # 2300 baytlık fdatasync yazma sayısı (~2,3 MB)
+preflight_etcd_fsync_warn_ms: 10          # etcd önerisi: WAL fsync p99 < 10 ms
+# DUR eşiği: fsync etcd heartbeat aralığından uzunsa heartbeat'ler gecikir
+# ve election-timeout'a yaklaşılır (tek gecikme seçim başlatmaz).
+preflight_etcd_disk_canli: false          # true → etcd çalışırken de ölç (canlı fsync'leri etkiler)
+preflight_etcd_fsync_fail_ms: "{{ etcd_heartbeat_interval | default(250) }}"
+
+# ── DB düğümleri donanım özdeşliği — tasks/donanim_ozdes.yml ─────────
+preflight_hw_enabled: true
+preflight_hw_ram_fark_warn_pct: 10    # RAM farkı bu yüzdeyi aşarsa UYARI (vCPU farkı da UYARI)
+preflight_hw_ram_fark_fail_pct: 25    # RAM farkı bu yüzdeyi aşarsa DUR

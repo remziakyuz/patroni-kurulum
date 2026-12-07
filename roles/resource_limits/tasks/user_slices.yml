@@ -1,0 +1,183 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  user_slices.yml — Katmanlı kullanıcı kaynak izolasyonu (cgroup v2)
+#
+#  TEK DOĞRULUK KAYNAĞI: Bu dosya hem resource_limits (01/02 --tags
+#  limits) hem de security rolü (03, include_role tasks_from ile)
+#  tarafından çalıştırılır. Slice drop-in'lerini BAŞKA HİÇBİR ROL yazmaz.
+#
+#  Hiyerarşi (defaults/main.yml'deki KURAL 1-3'e bakın):
+#    user.slice                 10-limits.conf         (toplam güvenlik ağı)
+#    user-.slice.d (ŞABLON)     50-user-limits.conf    (HER UID'ye otomatik)
+#    user-0.slice               90-root-exempt.conf    (root muaf, 50-'yi ezer)
+#
+#  user-.slice.d şablonu systemd 239+ özelliğidir (RHEL 8/9/10 destekler):
+#  çalışma anında oluşan her user-<UID>.slice bu drop-in'i otomatik alır.
+#  UID aralığı varsayımı YOKTUR — LDAP/SSSD yüksek UID'ler (ör. 1639200003)
+#  ve gelecekte açılacak kullanıcılar de kapsanır.
+# =====================================================================
+
+# --- Bellek otomatik limitleri (RAM'e göre) ---------------------------
+# gather_facts kapalı play'lerde de çalışsın diye hafif setup.
+
+- name: Sistem belleği topla (otomatik limit hesabı için)
+  ansible.builtin.setup:
+    gather_subset:
+      - "!all"
+      - "!min"
+      - hardware
+  when: >-
+    not user_slice_memory_max
+    or not user_slice_user_memory_max
+    or not user_slice_user_memory_high
+
+- name: Efektif bellek limitlerini hesapla (toplam + kullanıcı-başına)
+  ansible.builtin.set_fact:
+    _eff_total_mem_max: >-
+      {{ user_slice_memory_max if user_slice_memory_max
+         else ('1536M' if ansible_memtotal_mb | default(4097) | int <= 4096 else '3G') }}
+    _eff_user_mem_max: >-
+      {{ user_slice_user_memory_max if user_slice_user_memory_max
+         else ('768M' if ansible_memtotal_mb | default(4097) | int <= 4096 else '1G') }}
+    _eff_user_mem_high: >-
+      {{ user_slice_user_memory_high if user_slice_user_memory_high
+         else ('512M' if ansible_memtotal_mb | default(4097) | int <= 4096 else '768M') }}
+
+# --- KATMAN 1: user.slice toplamları ----------------------------------
+
+- name: user.slice override dizini
+  ansible.builtin.file:
+    path: /etc/systemd/system/user.slice.d
+    state: directory
+    mode: "0755"
+
+- name: "KATMAN 1 — user.slice toplam güvenlik ağı (10-limits.conf)"
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/user.slice.d/10-limits.conf
+    mode: "0644"
+    content: |
+      # Ansible/resource_limits (user_slices.yml) — elle değiştirmeyin.
+      # TOPLAM güvenlik ağı: tüm kullanıcılar birleşik. Kullanıcı-başına
+      # asıl izolasyon user-.slice.d/50-user-limits.conf şablonundadır.
+      # MemoryHigh BİLİNÇLİ OLARAK YOK: parent MemoryHigh hiyerarşik
+      # throttle uygular ve root dahil herkesi yavaşlatır (KURAL 2).
+      [Slice]
+      CPUQuota={{ user_slice_cpu_quota }}
+      CPUWeight={{ user_slice_cpu_weight }}
+      MemoryMax={{ _eff_total_mem_max }}
+      MemorySwapMax={{ user_slice_memory_swap_max }}
+      TasksMax={{ user_slice_tasks_max }}
+  notify: systemd daemon-reload
+
+# --- KATMAN 2: kullanıcı-başına şablon (her UID) ----------------------
+
+- name: user-.slice.d şablon dizini (tüm user-<UID>.slice birimleri için)
+  ansible.builtin.file:
+    path: /etc/systemd/system/user-.slice.d
+    state: directory
+    mode: "0755"
+
+- name: "KATMAN 2 — kullanıcı-başına limitler (50-user-limits.conf, her UID)"
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/user-.slice.d/50-user-limits.conf
+    mode: "0644"
+    content: |
+      # Ansible/resource_limits (user_slices.yml) — elle değiştirmeyin.
+      # ŞABLON drop-in: her user-<UID>.slice bu limitleri otomatik alır
+      # (UID aralığı varsayımı yok; LDAP/SSSD ve gelecek kullanıcılar dahil).
+      # root (user-0.slice) 90-root-exempt.conf ile muaf tutulur.
+      # Doğrulama: systemctl status user-<UID>.slice
+      [Slice]
+      CPUQuota={{ user_slice_user_cpu_quota }}
+      MemoryHigh={{ _eff_user_mem_high }}
+      MemoryMax={{ _eff_user_mem_max }}
+      MemorySwapMax={{ user_slice_user_swap_max }}
+      TasksMax={{ user_slice_user_tasks_max }}
+  notify: systemd daemon-reload
+
+# --- KATMAN 3: root muafiyeti -----------------------------------------
+
+- name: user-0.slice override dizini
+  ansible.builtin.file:
+    path: /etc/systemd/system/user-0.slice.d
+    state: directory
+    mode: "0755"
+
+- name: "KATMAN 3 — root muafiyeti (90-root-exempt.conf)"
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/user-0.slice.d/90-root-exempt.conf
+    mode: "0644"
+    content: |
+      # Ansible/resource_limits (user_slices.yml) — elle değiştirmeyin.
+      # 90- öneki 50-user-limits.conf'tan SONRA uygulanır → root için
+      # şablon limitlerini geçersiz kılar. root'un efektif tavanı
+      # user.slice toplamlarıdır; toplamlar kullanıcı limitlerinden
+      # büyük olduğundan root'a her senaryoda headroom kalır.
+      [Slice]
+      CPUQuota=
+      MemoryHigh=infinity
+      MemoryMax=infinity
+      MemorySwapMax=infinity
+      TasksMax=infinity
+  notify: systemd daemon-reload
+
+# --- Eski şema temizliği (idempotent) ---------------------------------
+# Önceki tasarımın dosyaları: toplam-ezme (20-security-total.conf),
+# eski root override'ı (10-unlimited.conf) ve UID-enumerasyonlu
+# fork-bomb drop-in'leri. Yeni şema bunların hepsini kapsar.
+
+- name: "Eski şema — sabit yollu drop-in'leri kaldır"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/user.slice.d/20-security-total.conf
+    - /etc/systemd/system/user-0.slice.d/10-unlimited.conf
+    # VM şablonundan gelen elle-yazılmış kalıntı (repo hiç yazmadı; haproxy
+    # base image'ında bulundu). 90-root-exempt.conf zaten eziyor ama tek
+    # doğruluk kaynağı ilkesi gereği kaldırılır.
+    - /etc/systemd/system/user-0.slice.d/10-no-limits.conf
+  notify: systemd daemon-reload
+
+- name: "Eski şema — UID-enumerasyonlu fork-bomb drop-in'lerini bul"
+  ansible.builtin.shell: |
+    set -o pipefail
+    find /etc/systemd/system -maxdepth 2 \
+      -path '*/user-[0-9]*.slice.d/10-fork-bomb.conf' 2>/dev/null || true
+  register: _legacy_forkbomb
+  changed_when: false
+
+- name: "Eski şema — UID-enumerasyonlu fork-bomb drop-in'lerini kaldır"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ _legacy_forkbomb.stdout_lines }}"
+  notify: systemd daemon-reload
+
+# --- Uygula ve doğrula -------------------------------------------------
+# daemon-reload çalışan slice'lara da kaynak ayarlarını yeniden uygular
+# (aktif oturumu olan kullanıcılar için yeni limitler anında geçerli).
+
+- name: Slice değişikliklerini uygula (daemon-reload şimdi)
+  ansible.builtin.meta: flush_handlers
+
+- name: Katmanlı limitleri doğrula (user.slice + root)
+  ansible.builtin.command:
+    cmd: systemctl show {{ item }} -p CPUQuotaPerSecUSec,MemoryHigh,MemoryMax,TasksMax
+  loop:
+    - user.slice
+    - user-0.slice
+  register: _slice_verify
+  changed_when: false
+
+- name: Katmanlı limit özeti
+  ansible.builtin.debug:
+    msg: |
+      ── Katmanlı Kullanıcı Kaynak İzolasyonu ─────────────────────
+      TOPLAM  (user.slice)  : CPU={{ user_slice_cpu_quota }}  MemMax={{ _eff_total_mem_max }}  Tasks={{ user_slice_tasks_max }}
+      KULLANICI (her UID)   : CPU={{ user_slice_user_cpu_quota }}  MemHigh={{ _eff_user_mem_high }}  MemMax={{ _eff_user_mem_max }}  Tasks={{ user_slice_user_tasks_max }}
+      ROOT    (user-0)      : muaf (tavan=toplam) → {{ _slice_verify.results[1].stdout_lines | join('  ') }}
+      Doğrulama: systemctl status user-<UID>.slice
+      ─────────────────────────────────────────────────────────────

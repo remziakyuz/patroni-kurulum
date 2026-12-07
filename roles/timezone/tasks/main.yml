@@ -1,0 +1,21 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  timezone — sistem saat dilimi hizası (TEK doğruluk kaynağı)
+#
+#  Neden ayrı rol: saat dilimi görevleri common (patroni),
+#  02-haproxy ve 08-backup içinde ÜÇ kopya olarak yaşıyordu — imajlar
+#  karışık TZ ile gelebildiğinden (EDT/UTC/+03 karışımı yaşandı) TÜM
+#  düğümlerin otomatik ve tek mekanizmayla hizalanması gerekir. Cron/timer
+#  zamanlamaları (etcd snapshot 04:00, defrag Paz 05:00, AIDE 03:30) ve
+#  rapor/journal damgaları düğümler arası ancak böyle tutarlı kalır.
+#
+#  Ayar: inventory/group_vars/all/vars.yml → system_timezone
+#  Boş ("") verilirse hiçbir şey yapılmaz (TZ yönetilmez).
+# =====================================================================
+
+- name: Sistem saat dilimi ({{ system_timezone | default('yönetilmiyor') }})
+  community.general.timezone:
+    name: "{{ system_timezone }}"
+  when: system_timezone | default('') | length > 0

@@ -1,0 +1,62 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  21-zaman-ve-dns.yml — NTP (chrony) ve DNS (resolver) hizası, TÜM düğümler
+#
+#  Ne zaman: ntp_servers / ntp_minsources / dns_servers değiştiğinde, tüm
+#  kurulumu (01/02/08) yeniden koşmadan yalnız bu iki rolü uygulamak için.
+#  Çeklist adımı DEĞİLDİR; kurulumda aynı roller 01 (common), 02 ve 08
+#  içinden zaten çalışır. İki rol de idempotenttir (değer aynıysa changed=0).
+#
+#  Güvenlik:
+#   • chrony rolünün saat adımı kapısı liderde geçerlidir: ofset > 1 sn ise
+#     chronyd yeniden başlatılmaz, yapılandırma yine yazılır (SORUN satırı).
+#   • resolver rolü NM bağlantısını DÜŞÜRMEZ (device reapply); ad çözümleme
+#     doğrulanamazsa eski DNS değerine döner ve düşer.
+#   • Güvenli ilerleme kuralı: önce --check --diff, sonra --limit ile yedek
+#     düğüm → LB'ler → replikalar → lider. serial 1 + any_errors_fatal: bir
+#     düğüm düşerse play DURUR. (Not: serial 1'de
+#     any_errors_fatal olmasa da play durur - Ansible bir dalganın TÜM
+#     sunucuları düşünce play'i keser ve serial 1'de dalga tek sunucudur.
+#     any_errors_fatal, serial 1'den büyük verildiğinde aynı davranışı korur.)
+#
+#  Kullanım:
+#    ansible-playbook -i inventory/infra.yml playbooks/21-zaman-ve-dns.yml --check --diff
+#    ansible-playbook -i inventory/infra.yml playbooks/21-zaman-ve-dns.yml --limit patroni-backup
+#    ansible-playbook -i inventory/infra.yml playbooks/21-zaman-ve-dns.yml
+#
+#  Ölçek (400-2000 VM): düğüm başına ~15-75 sn (chronyd -Q <=20 sn, waitsync
+#  <=60 sn, nmcli). serial 1 ile toplam süre: 400 VM 1,7-8,3 sa; 1000 VM
+#  4,2-20,8 sa; 1400 VM 5,8-29,2 sa; 2000 VM 8,3-41,7 sa (serial 10 ile
+#  onda biri: 2000 VM 0,8-4,2 sa) -> dalgalarda
+#  `-e zaman_dns_serial=10` (ya da 5) ve --limit grup ile koşulur; lab'da
+#  varsayılan 1. Zamanlanmış iş üretmez; fact toplanmaz (roller fact kullanmaz).
+# =====================================================================
+
+# AIDE onaylı değişiklik aralığının başı (yalnız denetleyicide değişken)
+- name: AIDE onaylı değişiklik aralığı başlangıcı
+  ansible.builtin.import_playbook: ortak/aide-onay-baslangic.yml
+
+- name: Zaman (chrony) ve ad çözümleme (resolver) hizası
+  hosts: all:!localhost
+  become: true
+  gather_facts: false
+  serial: "{{ zaman_dns_serial | default(1) }}"
+  any_errors_fatal: true
+  tasks:
+    - name: Zaman senkronu (chrony)
+      ansible.builtin.include_role:
+        name: chrony
+
+    - name: Ad çözümleme (resolver)
+      ansible.builtin.include_role:
+        name: resolver
+
+# Bu playbook /etc ya da /usr altını değiştirir; gece AIDE taraması
+# tabanı bu işarete göre ek okuma yapmadan günceller (playbooks/ortak/aide-onay-isareti.yml).
+- name: AIDE onaylı değişiklik işareti
+  ansible.builtin.import_playbook: ortak/aide-onay-isareti.yml
+  vars:
+    aide_onay_hedef: all
+    aide_onay_kaynak: 21-zaman-ve-dns

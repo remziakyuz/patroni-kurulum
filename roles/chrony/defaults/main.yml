@@ -1,0 +1,33 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  chrony — varsayılanlar (v1.1)
+#  Kurumsal değerler: inventory/group_vars/all/vars.yml
+# =====================================================================
+
+# --- Saat adımı güvenlik kapısı --------------------------------------
+# chronyd yeniden başlatmak büyük ofsette saati ADIMLAYABİLİR. Gözcü
+# yalnız LİDERDE kuruludur (zaman aşımı = ttl - safety_margin); eşiği
+# aşan GERİ adım lideri SIFIRLATIR.
+chrony_step_guard_enabled: true
+# |ofset| bu değeri aşarsa VEYA ölçüm alınamazsa, düğüm LİDER ise
+# chronyd yeniden başlatma + makestep ATLANIR.
+chrony_safe_offset_sec: 1.0
+# Açık operatör kararı (yalnız bakım penceresi): lider + büyük ofsette
+# bile yeniden başlat.
+chrony_leader_force: false
+
+# --- Tek saat düzenleyici --------------------------------------------
+# Linux'ta saati YALNIZ chronyd düzenler. İkinci bir düzenleyici
+# (systemd-timesyncd, ntpd, hipervizör guest-time-sync, Centrify
+# adclient) periyodik ve habersiz adımlama üretir; bu adımlar
+# lideri sıfırlatabilir.
+chrony_single_regulator_enforce: true
+chrony_mask_timesyncd: true
+
+# Deploy anında senkron kanıtı zorunlu mu (acil durumda false)
+chrony_waitsync_required: true
+# RTC'yi UTC'ye sabitle. Yerel saatte tutulan RTC, rtcsync ile birlikte
+# her açılışta saat adımı üretir (bkz. tasks/main.yml açıklaması).
+chrony_rtc_utc_enforce: true

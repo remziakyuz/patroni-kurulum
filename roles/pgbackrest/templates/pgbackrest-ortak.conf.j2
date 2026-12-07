@@ -1,0 +1,16 @@
+{{ pgbackrest_ortak_isaret }}
+# /etc/pgbackrest/pgbackrest.conf - YEDEK SUNUCUSU ortak dosyası
+# ansible tarafından yönetilir (pgbackrest rolü) - elle düzenlemeyin.
+#
+# Bu sunucu birden çok kümeye (stanza) hizmet verebilir. Bu dosya bütün
+# kümelerde AYNI içerikle yazılır: kümeye özgü değer ve sır İÇERMEZ.
+#   Stanza (küme) ayarları : {{ pgbackrest_repo_conf_d }}/<stanza>.conf
+#   TLS sunucuları         : {{ pgbackrest_repo_sunucu_dir }}/<stanza>.conf
+#                            (pgbackrest-tls-server@<stanza>.service)
+#
+# Elle komut: sudo -u {{ pgbackrest_repo_user }} pgbackrest --stanza=<stanza> info
+
+[global]
+log-level-console=info
+log-level-file=detail
+log-path=/var/log/pgbackrest

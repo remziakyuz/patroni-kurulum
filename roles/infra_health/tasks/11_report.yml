@@ -1,0 +1,102 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# Bu dosyadaki tüm görevler tek kez, controller'da çalışır.
+
+- name: Rapor ve log dizinlerini olustur
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ health_report_dir }}"
+    - "{{ health_log_dir }}"
+  delegate_to: localhost
+  run_once: true
+
+- name: Rapor zaman damgası oluştur
+  ansible.builtin.set_fact:
+    _report_ts: "{{ ansible_date_time.date }}-{{ ansible_date_time.hour }}{{ ansible_date_time.minute }}"
+  delegate_to: localhost
+  run_once: true
+
+- name: HTML raporu oluştur (controller'da)
+  ansible.builtin.template:
+    src: infra-health-report.html.j2
+    dest: "{{ health_report_dir }}/infra-health-{{ _report_ts }}.html"
+    mode: "0644"
+  delegate_to: localhost
+  run_once: true
+
+- name: Metin özeti oluştur (controller'da)
+  ansible.builtin.template:
+    src: infra-health-summary.txt.j2
+    dest: "{{ health_report_dir }}/infra-health-{{ _report_ts }}.txt"
+    mode: "0644"
+  delegate_to: localhost
+  run_once: true
+
+- name: Detayli calistirma logu yaz (logs/ dizinine)
+  ansible.builtin.template:
+    src: infra-health-run.log.j2
+    dest: "{{ health_log_dir }}/infra-health-{{ _report_ts }}.log"
+    mode: "0644"
+  delegate_to: localhost
+  run_once: true
+
+# ── Makine-okunur çıktı (JSON + Prometheus) ───────────────────────────
+- name: Makine-okunur çıktı — host _health listesini topla
+  ansible.builtin.set_fact:
+    _health_hosts: >-
+      {{ ansible_play_hosts_all
+         | map('extract', hostvars)
+         | selectattr('_health', 'defined')
+         | map(attribute='_health') | list }}
+  delegate_to: localhost
+  run_once: true
+  when: health_json_enabled | bool or health_prometheus_enabled | bool
+
+- name: JSON raporu yaz (tam _health verisi — alerting/otomasyon)
+  ansible.builtin.copy:
+    content: "{{ {'generated': ansible_date_time.iso8601, 'scope_hours': health_since_hours, 'host_count': _health_hosts | length, 'hosts': _health_hosts} | to_nice_json }}"
+    dest: "{{ health_report_dir }}/infra-health-{{ _report_ts }}.json"
+    mode: "0644"
+  delegate_to: localhost
+  run_once: true
+  when: health_json_enabled | bool
+
+- name: Prometheus textfile yaz (node_exporter textfile collector)
+  ansible.builtin.template:
+    src: infra-health.prom.j2
+    dest: "{{ health_report_dir }}/infra-health-{{ _report_ts }}.prom"
+    mode: "0644"
+  vars:
+    # 'hosts' Ansible rezerve adıdır (var-naming) → prom_hosts
+    prom_hosts: "{{ _health_hosts }}"
+    report_epoch: "{{ ansible_date_time.epoch }}"
+  delegate_to: localhost
+  run_once: true
+  when: health_prometheus_enabled | bool
+
+# Kalıcı kopya: controller reports/ AWX/EE'de geçicidir
+- name: Raporları ilk patroni düğümüne yayınla
+  ansible.builtin.include_role:
+    name: rapor_yayin
+  vars:
+    rapor_yayin_dosyalar:
+      - "{{ health_report_dir }}/infra-health-{{ _report_ts }}.html"
+      - "{{ health_report_dir }}/infra-health-{{ _report_ts }}.txt"
+      - "{{ health_report_dir }}/infra-health-{{ _report_ts }}.json"
+      - "{{ health_report_dir }}/infra-health-{{ _report_ts }}.prom"
+  run_once: true
+
+- name: "Rapor hazir"
+  ansible.builtin.debug:
+    msg:
+      - "HTML : {{ health_report_dir }}/infra-health-{{ _report_ts }}.html"
+      - "TXT  : {{ health_report_dir }}/infra-health-{{ _report_ts }}.txt"
+      - "LOG  : {{ health_log_dir }}/infra-health-{{ _report_ts }}.log"
+      - "JSON : {{ health_report_dir }}/infra-health-{{ _report_ts }}.json{{ '' if health_json_enabled | bool else ' (kapalı)' }}"
+      - "PROM : {{ health_report_dir }}/infra-health-{{ _report_ts }}.prom{{ '' if health_prometheus_enabled | bool else ' (kapalı)' }}"
+  delegate_to: localhost
+  run_once: true

@@ -1,0 +1,22 @@
+[Unit]
+Description=pgBackRest TLS server ({{ pgbackrest_service_user }})
+Documentation=https://pgbackrest.org/user-guide-rhel.html
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ pgbackrest_service_user }}
+Group={{ pgbackrest_service_user }}
+ExecStart=/usr/bin/pgbackrest server
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+# Yedek süreçleri DB'den önce GELMEZ: düşük CPU/IO önceliği.
+# (OOM koruması BİLİNÇLİ yok — bellek darlığında yedek ölür, DB ölmez.)
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+[Install]
+WantedBy=multi-user.target

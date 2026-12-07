@@ -1,0 +1,73 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# MGLRU kapatma — çalışma zamanı + önyükleme kalıcılığı (KB 7079541).
+# Sysfs düğümü yoksa (MGLRU derlenmemiş çekirdek) sessizce atlanır.
+
+- name: MGLRU sysfs düğümü var mı?
+  ansible.builtin.stat:
+    path: "{{ kernel_tune_mglru_sysfs }}"
+  register: _mglru_stat
+
+- name: "MGLRU bu çekirdekte yok — atlanıyor"
+  ansible.builtin.debug:
+    msg: "{{ kernel_tune_mglru_sysfs }} yok; çekirdek MGLRU desteklemiyor."
+  when: not _mglru_stat.stat.exists
+
+- name: MGLRU kapatma
+  when: _mglru_stat.stat.exists
+  block:
+    - name: "systemd birimi: {{ kernel_tune_mglru_birim }}"
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ kernel_tune_mglru_birim }}"
+        owner: root
+        group: root
+        mode: "0644"
+        # NOT: 'ansible_managed' YALNIZ template modülünde tanımlıdır;
+        # copy+content içinde kullanılamaz.
+        content: |
+          # patroni-kurulum tarafindan yonetilir — elle duzenlemeyin.
+          # Kurum karari: RHEL 9'da MGLRU kapatilir (kswapd soft lockup
+          # ailesi RH-7113642 / RH-7077348; yontem KB 7079541).
+          [Unit]
+          Description=MGLRU (Multi-Gen LRU) devre disi birak
+          DefaultDependencies=no
+          After=sysinit.target
+          ConditionPathExists={{ kernel_tune_mglru_sysfs }}
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/bin/sh -c "echo 0 > {{ kernel_tune_mglru_sysfs }}"
+
+          [Install]
+          WantedBy=multi-user.target
+      register: _mglru_unit
+
+    - name: Birimi etkinleştir ve uygula
+      ansible.builtin.systemd:
+        name: "{{ kernel_tune_mglru_birim }}"
+        enabled: true
+        state: started
+        daemon_reload: "{{ _mglru_unit is changed }}"
+
+    # SONUÇ ölçülür (yazılan değil, etkin olan doğrulanır)
+    - name: MGLRU etkin durumu
+      ansible.builtin.command: "cat {{ kernel_tune_mglru_sysfs }}"
+      register: _mglru_deger
+      changed_when: false
+
+    - name: "MGLRU kapalı olmalı"
+      ansible.builtin.assert:
+        that:
+          - (_mglru_deger.stdout | trim | regex_replace('^0x0*', '')) in ['', '0']
+        fail_msg: >-
+          MGLRU KAPANMADI: {{ kernel_tune_mglru_sysfs }} =
+          {{ _mglru_deger.stdout | trim }}. Kurum kararı tüm RHEL 9
+          sistemlerinde MGLRU'nun kapalı olmasıdır (kswapd soft lockup
+          ailesi — RH-7113642). Denetleyin:
+          systemctl status {{ kernel_tune_mglru_birim }}
+        success_msg: >-
+          MGLRU kapalı ({{ kernel_tune_mglru_sysfs }} =
+          {{ _mglru_deger.stdout | trim }}); {{ kernel_tune_mglru_birim }}
+          etkin — yeniden başlatmada da kapalı kalır.

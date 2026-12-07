@@ -1,0 +1,525 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  Systemd Servis Sertleştirme
+#
+#  Her kritik servis için güvenlik drop-in dosyaları oluşturulur.
+#  Mevcut oom-protect.conf dosyaları DEĞİŞTİRİLMEZ — yeni bir
+#  security.conf drop-in eklenir.
+#
+#  Uygulanan kısıtlamalar:
+#    LimitNPROC      → servis başına maksimum proses (fork bomb)
+#    LimitNOFILE     → servis başına maksimum açık dosya
+#    LimitCORE       → core dump engeli
+#    NoNewPrivileges → setuid/setcap ile yetki yükseltme engeli
+#    PrivateTmp      → /tmp namespace izolasyonu
+#    ProtectHome     → /home /root /run/user erişim yasağı
+#    ProtectSystem   → /usr /boot /etc read-only
+#    ProtectKernelTunables → /proc/sys read-only
+#    ProtectKernelModules  → modprobe/rmmod engeli
+#    ProtectControlGroups  → cgroup yazma yasağı
+#    RestrictSUIDSGID      → SUID/SGID bit set etme yasağı
+#    LockPersonality       → execution domain değişimi yasağı
+#    CapabilityBoundingSet → gereksiz Linux capability'leri kaldır
+#
+#  keepalived: root olarak çalışır, ağ arabirimi yönetir.
+#  NET_ADMIN + NET_RAW kapasiteleri KORUNUR; diğerleri kaldırılır.
+#
+#  patroni: Python (JIT için MemoryDenyWriteExecute=false bırakılır).
+#  /dev/watchdog erişimi korunur (DeviceAllow eklemez, PrivateDevices=false).
+# =====================================================================
+
+# ── etcd ─────────────────────────────────────────────────────────────
+
+- name: etcd — güvenlik drop-in dizini
+  ansible.builtin.file:
+    path: /etc/systemd/system/etcd.service.d
+    state: directory
+    mode: "0755"
+  when: "'etcd.service' in ansible_facts.services"
+
+- name: etcd — güvenlik drop-in
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/etcd.service.d/security.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # etcd güvenlik sertleştirme — ansible tarafından yönetilir
+      [Service]
+      # Proses ve dosya limitleri
+      LimitNPROC={{ sec_etcd_nproc }}
+      LimitNOFILE={{ sec_etcd_nofile }}
+      LimitCORE=0
+
+      # Yetki yükseltme engeli (etcd non-root çalışır)
+      NoNewPrivileges=true
+
+      # Namespace izolasyonu
+      PrivateTmp=true
+      ProtectHome=true
+
+      # Dosya sistemi koruması
+      # strict: tüm hiyerarşi read-only (ReadWritePaths hariç)
+      # NOT: PrivateTmp=true ile ReadWritePaths'teki dizinler önceden
+      # var olmalıdır; olmayan dizin namespace kurulumunu kırar.
+      # etcd yalnızca /var/lib/etcd'ye yazar; journald ile log üretir.
+      ProtectSystem=strict
+      ReadWritePaths=/var/lib/etcd
+
+      # Kernel koruması
+      ProtectKernelTunables=true
+      ProtectKernelModules=true
+      ProtectKernelLogs=true
+      ProtectControlGroups=true
+
+      # Yetki kısıtlama
+      RestrictSUIDSGID=true
+      LockPersonality=true
+
+      # Tüm gereksiz Linux capabilities kaldır (etcd'nin hiçbirini gerektirmez)
+      CapabilityBoundingSet=
+      AmbientCapabilities=
+
+      # Gereksiz sistem çağrılarını engelle
+      RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+      RestrictNamespaces=true
+  when: "'etcd.service' in ansible_facts.services"
+  register: _sec_dropin_etcd
+  notify: systemd daemon-reload
+
+# ── patroni ──────────────────────────────────────────────────────────
+
+- name: patroni — güvenlik drop-in dizini
+  ansible.builtin.file:
+    path: /etc/systemd/system/patroni.service.d
+    state: directory
+    mode: "0755"
+  when: "'patroni.service' in ansible_facts.services"
+
+- name: patroni — güvenlik drop-in
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/patroni.service.d/security.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # patroni güvenlik sertleştirme — ansible tarafından yönetilir
+      [Service]
+      # Proses ve dosya limitleri
+      LimitNPROC={{ sec_patroni_nproc }}
+      LimitNOFILE={{ sec_patroni_nofile }}
+      LimitCORE=0
+
+      # Yetki yükseltme engeli (patroni postgres kullanıcısı olarak çalışır)
+      NoNewPrivileges=true
+
+      # Namespace izolasyonu
+      # PrivateTmp=true: patroni /tmp kullanmaz; pg socket /var/run/postgresql
+      PrivateTmp=true
+      ProtectHome=true
+
+      # Dosya sistemi koruması
+      # full: /usr /boot /etc read-only; /var hâlâ yazılabilir
+      # (strict yerine full — patroni /var altına yaygın erişim gerektirir)
+      ProtectSystem=full
+
+      # Kernel koruması
+      ProtectKernelTunables=true
+      ProtectKernelModules=true
+      ProtectKernelLogs=true
+      ProtectControlGroups=true
+
+      # Yetki kısıtlama
+      RestrictSUIDSGID=true
+      LockPersonality=true
+
+      # patroni capabilities gerektirmez (postgres user olarak çalışır)
+      CapabilityBoundingSet=
+      AmbientCapabilities=
+
+      # Ağ: public + cluster ağlarına ihtiyaç var
+      RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+      # MemoryDenyWriteExecute: Python/JIT için KAPALI (kırmaz)
+      MemoryDenyWriteExecute=false
+
+      # Watchdog: /dev/watchdog erişimi korunur
+      # PrivateDevices=false (varsayılan) — /dev/watchdog görünür kalır
+  when: "'patroni.service' in ansible_facts.services"
+  register: _sec_dropin_patroni
+  notify: systemd daemon-reload
+
+# ── haproxy ──────────────────────────────────────────────────────────
+
+- name: haproxy — güvenlik drop-in dizini
+  ansible.builtin.file:
+    path: /etc/systemd/system/haproxy.service.d
+    state: directory
+    mode: "0755"
+  when: "'haproxy.service' in ansible_facts.services"
+
+- name: haproxy — güvenlik drop-in
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/haproxy.service.d/security.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # haproxy güvenlik sertleştirme — ansible tarafından yönetilir
+      [Service]
+      LimitNPROC={{ sec_haproxy_nproc }}
+      LimitNOFILE={{ sec_haproxy_nofile }}
+      LimitCORE=0
+
+      NoNewPrivileges=true
+      PrivateTmp=true
+      ProtectHome=true
+      ProtectSystem=full
+
+      ProtectKernelTunables=true
+      ProtectKernelModules=true
+      ProtectKernelLogs=true
+      ProtectControlGroups=true
+
+      RestrictSUIDSGID=true
+      LockPersonality=true
+
+      # haproxy root olarak başlar, chroot yapar, sonra haproxy kullanıcısına geçer.
+      # CAP_SYS_CHROOT : chroot(/var/lib/haproxy) için zorunlu
+      # CAP_SETUID/GID : user haproxy / group haproxy privilege drop için zorunlu
+      # CAP_DAC_READ_SEARCH : chroot hedefi /var/lib/haproxy mode 0700 (sahibi
+      #   haproxy). Worker root olarak chroot ederken dizinin 'search' (x) iznine
+      #   ihtiyaç duyar; sahibi olmadığı için bunu yalnızca DAC bypass ile yapar.
+      #   Bounding set bu cap'i dışlarsa chroot() EPERM verir → "Cannot chroot"
+      #   → worker exit 1 → HAProxy failed → VIP:5432 down.
+      #   READ_SEARCH, DAC_OVERRIDE'dan dar (yazma bypass'ı yok) — yeterli+güvenli.
+      # CAP_NET_BIND_SERVICE gerekmez (portlar 1024 üstü: 5432, 5433, 7000+)
+      # CAP_KILL: master root, worker'lar 'haproxy' UID'si
+      #   ile çalışır; başka UID'ye sinyal CAP_KILL ister. Eksikken master
+      #   reload'da eski worker'a SIGUSR1 (yumuşak durdurma), stop'ta SIGTERM
+      #   GÖNDEREMİYORDU (EPERM, sessiz): eski worker'lar günlerce yaşayıp
+      #   YENİ bağlantı kabul etti (reload yapılandırmayı yarım uyguluyordu —
+      #   ölçüldü), admin.sock'a hepsi yanıt verdi, 'systemctl stop'
+      #   90 sn asılıp SIGKILL'e kaldı. SELinux haproxy_t yalnız kendi
+      #   alanına sinyal izni verir → yetki fiilen kendi süreçleriyle sınırlı.
+      CapabilityBoundingSet=CAP_SYS_CHROOT CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH CAP_KILL
+      AmbientCapabilities=
+
+      RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+      MemoryDenyWriteExecute=true
+
+      # /run/haproxy admin socket dizini — servis başlamadan önce oluşturulur.
+      # Paket bu dizini tmpfiles.d ile yönetmeyebilir; drop-in ile garantilenir.
+      RuntimeDirectory=haproxy
+      RuntimeDirectoryMode=0775
+  when: "'haproxy.service' in ansible_facts.services"
+  register: _sec_dropin_haproxy
+  notify: systemd daemon-reload
+
+- name: haproxy — /run/haproxy tmpfiles.d (reboot kalıcılığı)
+  ansible.builtin.copy:
+    dest: /etc/tmpfiles.d/haproxy-run.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # /run/haproxy — haproxy admin socket dizini
+      # RuntimeDirectory ile örtüşür; sistem başlangıcında erken oluşturur.
+      # Sahiplik root:root: master root olarak admin.sock'u burada oluşturur;
+      # haproxy sahipliğinde SELinux dac_override reddi servisi düşürür
+      # (ayrıntı: haproxy rolündeki not).
+      d /run/haproxy 0775 root root -
+  when: "'haproxy.service' in ansible_facts.services"
+
+# Kalıcı fcontext: boot'ta tmpfiles/RuntimeDirectory tarafından yeniden
+# oluşturulan dizin doğru SELinux etiketini alır → boot sonrası ilk koşuda
+# sahte-changed üretmez.
+- name: haproxy — /run/haproxy SELinux bağlamı kalıcı yap
+  community.general.sefcontext:
+    # SELinux equivalency kuralı '/run → /var/run' nedeniyle spec
+    # /var/run ile yazılmalıdır (aksi hâlde semanage ValueError üretir).
+    target: '/var/run/haproxy(/.*)?'
+    setype: haproxy_var_run_t
+    state: present
+  when: "'haproxy.service' in ansible_facts.services"
+
+# Sahiplik root:root — haproxy rolündeki dizin task'ı ve tmpfiles.d ile
+# HİZALI (v2.3.2 dac_override düzeltmesi); haproxy:haproxy bırakılırsa
+# iki rol arasında sahiplik ping-pong'u her koşuda changed üretir.
+- name: haproxy — /run/haproxy şimdi oluştur (reboot öncesi)
+  ansible.builtin.file:
+    path: /run/haproxy
+    state: directory
+    owner: root
+    group: root
+    mode: "0775"
+    setype: haproxy_var_run_t
+  when: "'haproxy.service' in ansible_facts.services"
+
+- name: haproxy — chroot içi syslog dizini oluştur
+  ansible.builtin.file:
+    path: /var/lib/haproxy/dev
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+    # rsyslogd_t yalnızca var_log_t bağlamında socket oluşturabilir.
+    # haproxy_var_lib_t bağlamı olursa rsyslog boot'ta bloklanır (~80s gecikme).
+    setype: var_log_t
+  when: "'haproxy.service' in ansible_facts.services"
+
+- name: haproxy — chroot syslog dizini SELinux bağlamı kalıcı yap
+  community.general.sefcontext:
+    target: '/var/lib/haproxy/dev(/.*)?'
+    setype: var_log_t
+    state: present
+  when: "'haproxy.service' in ansible_facts.services"
+
+# changed_when: false — restorecon her koşuda çalışır ama bağlam zaten
+# doğruysa değişiklik raporlamaz (idempotent koşuda changed=0 hedefi).
+- name: haproxy — SELinux bağlamını uygula (restorecon)
+  ansible.builtin.command: restorecon -Rv /var/lib/haproxy/dev
+  when: "'haproxy.service' in ansible_facts.services"
+  changed_when: false
+  failed_when: false
+
+- name: haproxy — rsyslog chroot socket config (chroot içi /dev/log)
+  ansible.builtin.copy:
+    dest: /etc/rsyslog.d/haproxy-chroot.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # haproxy global config'te 'log /dev/log' kullanıyor.
+      # chroot(/var/lib/haproxy) sonrası /dev/log → /var/lib/haproxy/dev/log aranır.
+      # rsyslog bu ek soketi açarak chroot içi log alımını sağlar.
+      # Dizin bağlamı var_log_t olmalı; aksi hâlde rsyslogd_t socket oluşturamaz.
+      $AddUnixListenSocket /var/lib/haproxy/dev/log
+  when: "'haproxy.service' in ansible_facts.services"
+  notify: restart rsyslog
+
+# ── keepalived ───────────────────────────────────────────────────────
+# keepalived root olarak çalışır, VRRP için NET_ADMIN + NET_RAW gerektirir.
+# Diğer kapasiteler kaldırılır.
+
+- name: keepalived — güvenlik drop-in dizini
+  ansible.builtin.file:
+    path: /etc/systemd/system/keepalived.service.d
+    state: directory
+    mode: "0755"
+  when: "'keepalived.service' in ansible_facts.services"
+
+- name: keepalived — güvenlik drop-in
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/keepalived.service.d/security.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # keepalived güvenlik sertleştirme — ansible tarafından yönetilir
+      [Service]
+      LimitNPROC={{ sec_keepalived_nproc }}
+      LimitNOFILE={{ sec_keepalived_nofile }}
+      LimitCORE=0
+
+      # keepalived root çalışır; NoNewPrivileges=true setuid'i engeller
+      # Ağ arabirimi yönetimi için gerekli değil → true güvenli
+      NoNewPrivileges=true
+      PrivateTmp=true
+      ProtectHome=true
+      ProtectSystem=full
+
+      # VRRP için /proc/sys/net yazmaya ihtiyaç var → ProtectKernelTunables kapalı.
+      # NOT: systemd satır-içi yorum DESTEKLEMEZ; yorum ayrı satırda olmalı
+      # (aksi halde "Failed to parse boolean value, ignoring" ile direktif düşer).
+      ProtectKernelTunables=false
+      ProtectKernelModules=true
+      ProtectKernelLogs=true
+      ProtectControlGroups=true
+
+      RestrictSUIDSGID=true
+      LockPersonality=true
+
+      # NET_ADMIN : VIP ekle/kaldır (ip addr add/del)
+      # NET_RAW   : VRRP multicast için raw socket
+      # SETGID    : vrrp_script child process setgroups() için zorunlu
+      # SETUID    : vrrp_script child process setresuid() için zorunlu
+      CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BROADCAST CAP_SETGID CAP_SETUID
+      AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BROADCAST CAP_SETGID CAP_SETUID
+
+      # AF_NETLINK: VRRP için rtnetlink (VIP ekle/kaldır, arayüz durumu izle)
+      RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_PACKET AF_NETLINK
+      MemoryDenyWriteExecute=true
+  when: "'keepalived.service' in ansible_facts.services"
+  register: _sec_dropin_keepalived
+  notify: systemd daemon-reload
+
+# ── pgbouncer ────────────────────────────────────────────────────────
+
+- name: pgbouncer — güvenlik drop-in dizini
+  ansible.builtin.file:
+    path: /etc/systemd/system/pgbouncer.service.d
+    state: directory
+    mode: "0755"
+  when: "'pgbouncer.service' in ansible_facts.services"
+
+- name: pgbouncer — güvenlik drop-in
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/pgbouncer.service.d/security.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # pgbouncer güvenlik sertleştirme — ansible tarafından yönetilir
+      [Service]
+      LimitNPROC={{ sec_pgbouncer_nproc }}
+      LimitNOFILE={{ sec_pgbouncer_nofile }}
+      LimitCORE=0
+
+      NoNewPrivileges=true
+      PrivateTmp=true
+      ProtectHome=true
+      # haproxy ile aynı gerekçe: RuntimeDirectory + SELinux çakışması.
+      # full ile /etc /usr /boot read-only, /var /run yazılabilir kalır.
+      ProtectSystem=full
+
+      ProtectKernelTunables=true
+      ProtectKernelModules=true
+      ProtectKernelLogs=true
+      ProtectControlGroups=true
+
+      RestrictSUIDSGID=true
+      LockPersonality=true
+
+      CapabilityBoundingSet=
+      AmbientCapabilities=
+
+      RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+      MemoryDenyWriteExecute=true
+  when: "'pgbouncer.service' in ansible_facts.services"
+  register: _sec_dropin_pgbouncer
+  notify: systemd daemon-reload
+
+# ── pgbouncer-ro ─────────────────────────────────────────────────────
+
+- name: pgbouncer-ro — güvenlik drop-in dizini
+  ansible.builtin.file:
+    path: /etc/systemd/system/pgbouncer-ro.service.d
+    state: directory
+    mode: "0755"
+  when: "'pgbouncer-ro.service' in ansible_facts.services"
+
+- name: pgbouncer-ro — güvenlik drop-in
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/pgbouncer-ro.service.d/security.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # pgbouncer-ro güvenlik sertleştirme — ansible tarafından yönetilir
+      [Service]
+      LimitNPROC={{ sec_pgbouncer_nproc }}
+      LimitNOFILE={{ sec_pgbouncer_nofile }}
+      LimitCORE=0
+
+      NoNewPrivileges=true
+      PrivateTmp=true
+      ProtectHome=true
+      ProtectSystem=full
+
+      ProtectKernelTunables=true
+      ProtectKernelModules=true
+      ProtectKernelLogs=true
+      ProtectControlGroups=true
+
+      RestrictSUIDSGID=true
+      LockPersonality=true
+
+      CapabilityBoundingSet=
+      AmbientCapabilities=
+
+      RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+      MemoryDenyWriteExecute=true
+  when: "'pgbouncer-ro.service' in ansible_facts.services"
+  register: _sec_dropin_pgbouncer_ro
+  notify: systemd daemon-reload
+
+# ── Daemon reload ve doğrulama ────────────────────────────────────────
+# Koşulsuz daemon-reload görevi KALDIRILDI: drop-in yazan her
+# görev zaten 'systemd daemon-reload' handler'ını bildiriyor; değişiklik
+# yoksa reload da yok (idempotent koşuda changed=0 hedefi).
+# systemd-analyze verify dosyaları diskten okur — reload gerektirmez.
+
+# sssd dayanıklılık drop-in'i: softdog
+# reset'i sonrası G/Ç-yavaş boot'ta sssd responder'ları zaman aşımına
+# düşüp "Could not restart critical service" ile exit 1 verir; paket
+# varsayılanı Restart=on-abnormal exit-1'i YENİDEN BAŞLATMAZ → sssd
+# kalıcı failed kalır (zorunlu servis doğrulaması düşer, IPA girişleri
+# ölür). on-failure + kısa bekleme bunu kendiliğinden toparlar.
+- name: sssd drop-in dizini garanti et
+  ansible.builtin.file:
+    path: /etc/systemd/system/sssd.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: "'sssd.service' in ansible_facts.services"
+
+- name: sssd — başarısızlıkta yeniden başlatma drop-in'i
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/sssd.service.d/90-restart.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # sssd dayanıklılık — ansible tarafından yönetilir (security rolü)
+      # Boot'ta G/Ç açlığı responder zaman aşımı → exit 1: on-abnormal
+      # bunu yakalamaz; on-failure + 10 sn aralıkla toparlanır.
+      [Service]
+      Restart=on-failure
+      RestartSec=10s
+  when: "'sssd.service' in ansible_facts.services"
+  notify: systemd daemon-reload
+
+# Drop-in'i DEĞİŞEN servislerin listesi — AŞAMA 3 (03-security.yml) bu
+# listeyi kullanarak reboot YERİNE kontrollü rolling restart uygular.
+# Sıra önemli: etcd (DCS) önce, patroni sonra, LB servisleri en son.
+- name: Restart gerektiren servis listesini çıkar (drop-in değişenler)
+  ansible.builtin.set_fact:
+    _sec_restart_services: >-
+      {{ (['etcd']         if (_sec_dropin_etcd         is changed) else [])
+       + (['patroni']      if (_sec_dropin_patroni      is changed) else [])
+       + (['haproxy']      if (_sec_dropin_haproxy      is changed) else [])
+       + (['keepalived']   if (_sec_dropin_keepalived   is changed) else [])
+       + (['pgbouncer']    if (_sec_dropin_pgbouncer    is changed) else [])
+       + (['pgbouncer-ro'] if (_sec_dropin_pgbouncer_ro is changed) else []) }}
+
+- name: Drop-in değişiklik özeti
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'Drop-in değişen servisler (AŞAMA 3 rolling restart uygulanacak): '
+         ~ (_sec_restart_services | join(', '))
+         if _sec_restart_services | length > 0
+         else 'Drop-in değişikliği yok — servis restart gerekmiyor.' }}
+
+- name: Drop-in dosyaları doğrula (systemd-analyze verify)
+  ansible.builtin.command: "systemd-analyze verify {{ item }}.service"
+  loop:
+    - etcd
+    - patroni
+    - haproxy
+    - keepalived
+    - pgbouncer
+    - pgbouncer-ro
+  when: "item ~ '.service' in ansible_facts.services"
+  register: _verify_result
+  changed_when: false
+  failed_when: false   # Hata olsa bile playbook durmasın; check ile doğrula
+
+- name: Doğrulama sonuçlarını göster
+  ansible.builtin.debug:
+    msg: "{{ item.item }}: {{ 'OK' if item.rc == 0 else 'UYARI: ' ~ item.stderr }}"
+  loop: "{{ _verify_result.results }}"
+  when: item.item ~ '.service' in ansible_facts.services

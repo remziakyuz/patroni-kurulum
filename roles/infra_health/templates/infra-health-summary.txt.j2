@@ -1,0 +1,151 @@
+================================================================================
+ALTYAPI SAĞLIK RAPORU — {{ ansible_date_time.date }} {{ ansible_date_time.time }}
+Kapsam: Son {{ health_since_hours }} saat
+================================================================================
+
+{# NOT (whitespace): Ansible template trim_blocks=True çalışır — blok tag'lerin
+   KENDİ satır sonu otomatik silinir. Bu yüzden çıktı üreten bir satırdan SONRA
+   gelen tag'lerde `{%-` KULLANILMAZ (önceki satırın newline'ını yer ve satırlar
+   birleşir). `{%-` yalnızca önceki token da tag olduğunda zararsızdır. #}
+{% set ns = namespace(all_hosts=[], unreachable_hosts=[]) %}
+{% for h in groups['all'] if h != 'localhost' and hostvars[h]._health is defined %}
+{% set _ = ns.all_hosts.append(h) %}
+{% endfor %}
+{% for h in groups['all'] if h != 'localhost' and hostvars[h]._health is not defined %}
+{% set _ = ns.unreachable_hosts.append(h) %}
+{% endfor %}
+{% if ns.unreachable_hosts | length > 0 %}
+[!] ULASILAMAYANLAR (SSH baglantisi kesildi, veri yok): {{ ns.unreachable_hosts | join(', ') }}
+{% endif %}
+
+SUNUCU ÖZETİ
+------------
+{% for h in ns.all_hosts %}
+{% set hv = hostvars[h]._health %}
+  {{ "%-20s" | format(h) }} OS={{ hv.os }} | CPU={{ hv.cpu_count }} | RAM={{ hv.memory_mb }}MB | {{ hv.uptime }}
+{% set patroni_m = hv.patroni_svc | regex_search('state=(\S+)', '\\1') %}
+{% if patroni_m %}
+    Patroni   : {{ patroni_m[0] }}
+    Patroni   : {{ hv.patroni_list | regex_replace('\n', '\n              ') if hv.patroni_list | length > 5 else 'N/A' }}
+{% endif %}
+{% set haproxy_m = hv.haproxy_svc | regex_search('state=(\S+)', '\\1') %}
+{% if haproxy_m %}
+    HAProxy   : {{ haproxy_m[0] }}
+    Keepalived: {{ hv.kp_vip | default('N/A') }}
+{% endif %}
+    Bellek    : {{ hv.mem_usage }}
+    CPU       : {{ hv.cpu_usage }}
+    Yük       : {{ hv.load_avg }}
+{# health_cpu/mem/load eşikleri GERÇEKTEN karşılaştırılır —
+   eskiden yalnız tanımlıydılar, CPU %100 olsa bile uyarı üretilmiyordu. #}
+{% set _idl = hv.cpu_usage | regex_search('idl=([0-9.]+)', '\\1') %}
+{% if _idl and (100 - (_idl[0] | float)) > (health_cpu_warn_pct | default(80) | float) %}
+    [!] CPU UYARI: kullanım %{{ (100 - (_idl[0] | float)) | round(1) }} > eşik %{{ health_cpu_warn_pct | default(80) }}
+{% endif %}
+{% set _mt = hv.mem_usage | regex_search('total=([0-9]+)', '\\1') %}
+{% set _ma = hv.mem_usage | regex_search('avail=([0-9]+)', '\\1') %}
+{% if _mt and _ma and (_mt[0] | int) > 0 and (100 * ((_mt[0] | int) - (_ma[0] | int)) / (_mt[0] | int)) > (health_mem_warn_pct | default(85) | float) %}
+    [!] BELLEK UYARI: kullanım %{{ (100 * ((_mt[0] | int) - (_ma[0] | int)) / (_mt[0] | int)) | round(1) }} > eşik %{{ health_mem_warn_pct | default(85) }}
+{% endif %}
+{% set _l1 = hv.load_avg | regex_search('^([0-9.]+)', '\\1') %}
+{% if _l1 and (hv.cpu_count | default(0) | int) > 0 and (_l1[0] | float) > ((hv.cpu_count | int) * (health_load_warn_factor | default(2.0) | float)) %}
+    [!] YÜK UYARI: load1 {{ _l1[0] }} > {{ (hv.cpu_count | int) }} çekirdek × {{ health_load_warn_factor | default(2.0) }}
+{% endif %}
+{% if hv.failed_units not in ['none',''] and hv.failed_units | length > 3 %}
+    [!] BAŞARISIZ UNIT: {{ hv.failed_units | truncate(100) }}
+{% endif %}
+{% endfor %}
+
+SERVİS DURUMLARI
+----------------
+{% for h in ns.all_hosts %}
+{% set hv = hostvars[h]._health %}
+{{ h }}:
+{{ hv.svc_status }}
+{% endfor %}
+
+POSTGRESQL REPLIKASYON
+----------------------
+{% for h in ns.all_hosts %}
+{% set hv = hostvars[h]._health %}
+{% if 'patroni' in hv.group %}
+{% set _rlag = hv.pg_repl_lag | default('') %}
+{% set _rlag_parts = _rlag.split('|lsn_diff=') %}
+{# Boşta kümede pg_last_xact_replay_timestamp() yaşı büyümeye devam eder;
+   gerçek durum lsn_diff'tir. lsn_diff=0 iken büyük saniye değeri göstermek
+   yanıltıcıdır — "yakalanmış" olarak raporlanır (bkz. README.md). #}
+{{ h }}:
+  Replikasyon Gecikmesi: {{ (('yok — yakalanmış (lsn_diff=0; boşta replay yaşı ' ~ _rlag_parts[0] ~ 's normaldir)') if _rlag_parts[1] | int(0) <= 0 else ('[!] ' ~ _rlag_parts[0] ~ 's geride (lsn_diff=' ~ _rlag_parts[1] ~ 'b)')) if _rlag_parts | length > 1 else _rlag }}
+  Bağlantılar         : {{ hv.pg_connections }}
+  Replikasyon Detayı  :
+    {{ hv.pg_replication | default('N/A') | regex_replace('\n','\n    ') }}
+  Replikasyon Slotları:
+    {{ hv.pg_repl_slots | default('N/A') | regex_replace('\n','\n    ') }}
+  WAL Arşivleyici     : {{ hv.pg_archiver | default('N/A') }}{{ '  [!] ARŞIV ZİNCİRİ KOPUK' if '|health=fail' in (hv.pg_archiver | default('')) else '' }}
+{% endif %}
+{% endfor %}
+
+DOĞRULAMA KONTROLLERİ (v2 katalog)
+----------------------------------
+{% for h in ns.all_hosts %}
+{% set hv = hostvars[h]._health %}
+{{ h }}:
+{% if 'patroni' in hv.group %}
+  XID wraparound      : {{ hv.pg_xid_wrap.split('\n') | first | default('veri yok') }}{{ '  [!!] %75 ÜZERİ — ACİL' if (hv.pg_xid_wrap | regex_search('xid_pct=([0-9.]+)', '\\1') or ['0'])[0] | float(0) > 75 else ('  [!] %50 üzeri' if (hv.pg_xid_wrap | regex_search('xid_pct=([0-9.]+)', '\\1') or ['0'])[0] | float(0) > 50 else '') }}
+  Veri bütünlüğü      : {{ hv.pg_checksums | default('veri yok') }}{{ '  [!!] CHECKSUM HATASI' if (hv.pg_checksums | regex_search('failures=(\d+)', '\\1') or ['0'])[0] | int(0) > 0 else '' }}
+  Idle-in-tx (>5dk)   : {{ hv.pg_idle_tx | default('veri yok') }}
+  Prepared xact (2PC) : {{ hv.pg_prepared if hv.pg_prepared not in ['pg-not-accessible',''] and hv.pg_prepared | length > 3 else 'yok' }}
+  Patroni pause       : {{ hv.patroni_pause }}{{ '  [!!] OTOMATİK FAILOVER KAPALI' if 'pause=true' in hv.patroni_pause else '' }}
+  Watchdog            : {{ hv.watchdog_state }}{{ '  [!] CİHAZ YOK' if 'device=missing' in hv.watchdog_state else '' }}
+  Olay imzası (PAT-07): {{ hv.clock_guard | default('veri yok') }}{{ '  [!!] GÖZCÜ ETKİN + SAAT SENKRONSUZ' if 'IMZA=KRITIK' in (hv.clock_guard | default('')) else ('  [!] sapma' if 'IMZA=SAPMA' in (hv.clock_guard | default('')) else '') }}
+  etcd alarm/kota     : {{ hv.etcd_alarms }}{{ '  [!!] NOSPACE' if 'NOSPACE' in hv.etcd_alarms else '' }}
+  etcd snapshot       : {{ hv.etcd_snap }}
+{% endif %}
+  chrony              : {{ hv.chrony_sync }}
+  Saat düzenleyici     : {{ hv.time_regulator | default('veri yok') }}{{ '  [!] TEK DÜZENLEYİCİ İLKESİ İHLALİ' if 'durum=SAPMA' in (hv.time_regulator | default('')) else '' }}
+  Paket seri (PKG-01)  : {{ hv.pkg_drift | default('veri yok') }}{{ '  [!] SERİ SAPMASI' if 'durum=SAPMA' in (hv.pkg_drift | default('')) else '' }}
+  Bellek (MEM-01/02)   : {{ hv.mem_reclaim | default('veri yok') }}{{ '  [!] MGLRU AÇIK' if 'mglru=ACIK' in (hv.mem_reclaim | default('')) else '' }}
+  Saat sıçraması       : {{ (hv.clock_jumps | default('')).split('\n') | first | default('veri yok') }}{% if 'CANLI-TANIK' in (hv.clock_jumps | default('')) %}  [!!] TANIK VAR{% elif 'KURULUM-PENCERESI' in (hv.clock_jumps | default('')) %}  [i] kurulum penceresi — Patroni çalışmıyordu{% endif %}
+  inode >%70          : {{ hv.inode_usage if hv.inode_usage | trim | length > 0 else 'temiz' }}
+  TLS sertifika       : {{ hv.cert_expiry.split('\n') | first | default('-') }}
+{% endfor %}
+
+LOG ANALİZİ ÖZETİ
+-----------------
+{% for h in ns.all_hosts %}
+{% set hv = hostvars[h]._health %}
+{{ h }}:
+  Servis Yeniden Başlatmalar:
+    {{ hv.svc_restarts | regex_replace('\n','\n    ') }}
+{% if hv.oom_events not in ['no-oom-events',''] and hv.oom_events | length > 5 %}
+  [!] OOM OLAYLARI TESPIT EDILDI
+{% endif %}
+{% if hv.kernel_panics not in ['no-panic-events',''] and hv.kernel_panics | length > 10 %}
+  [!!] KERNEL PANİK/WATCHDOG OLAYLARI TESPIT EDİLDİ
+{% endif %}
+{% endfor %}
+
+DISK KULLANIMI
+--------------
+{% for h in ns.all_hosts %}
+{% set hv = hostvars[h]._health %}
+{{ h }}:
+{{ hv.disk_usage }}
+{% endfor %}
+
+PCP DURUMU
+----------
+{% for h in ns.all_hosts %}
+{% set hv = hostvars[h]._health %}
+  {{ h }}: PCP={{ hv.pcp_available }}
+{% if hv.pcp_available == 'installed' %}
+  {{ hv.pcp_services | replace('\n', ' ') }}
+{% if hv.pcp_top_consumers not in ['pcp-not-installed','arsiv-bulunamadi',''] and hv.pcp_top_consumers | length > 10 %}
+{{ hv.pcp_top_consumers }}
+{% endif %}
+{% endif %}
+{% endfor %}
+
+================================================================================
+Rapor: {{ health_report_dir }}/infra-health-{{ ansible_date_time.date }}-{{ ansible_date_time.hour }}{{ ansible_date_time.minute }}.html
+================================================================================

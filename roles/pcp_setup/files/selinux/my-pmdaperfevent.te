@@ -1,0 +1,11 @@
+module my-pmdaperfevent 1.2;
+
+require {
+    type pcp_pmcd_t;
+    type tracefs_t;
+    class dir read;
+    class file { getattr open read };
+}
+
+allow pcp_pmcd_t tracefs_t:dir read;
+allow pcp_pmcd_t tracefs_t:file { getattr open read };

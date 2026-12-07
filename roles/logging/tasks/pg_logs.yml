@@ -1,0 +1,116 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  PostgreSQL log / denetim (pgaudit) dizini budama
+#
+#  Sorun: log_filename 'postgresql-%Y-%m-%d.log'
+#  GÜNLÜK yeni dosya üretir, log_truncate_on_rotation kapalı olduğundan
+#  log_rotation_size fiilen etkisizdir ve dosyalar HİÇ silinmez —
+#  20 günde düğüm başına 86-153 MB birikmişti. Dizin ({{ pg_log_dir }})
+#  ayrı LV değilse PGDATA dosya sistemindedir; dolması PostgreSQL'i
+#  DURDURUR. pgaudit açıkken üretim hacmi bunun katlarıdır.
+#
+#  Çözüm: logrotate DEĞİL (günlük ADLI dosyaları yeniden adlandırmak
+#  PG'nin açık dosya tanıtıcısıyla çakışır) — yaşa göre silen systemd
+#  timer. PG o dosyaları artık açık TUTMAZ (yalnız bugünkü dosyayı
+#  yazar), dolayısıyla silme güvenlidir.
+#
+#  Saklama süresi KVKK/denetim gereksinimine göre belirlenir:
+#  logging_pg_log_retention_days (varsayılan 14 gün).
+# =====================================================================
+
+- name: "PG log budama scripti (/usr/local/sbin/pg-log-budama.sh)"
+  ansible.builtin.copy:
+    dest: /usr/local/sbin/pg-log-budama.sh
+    owner: root
+    group: root
+    mode: "0750"
+    content: |
+      #!/usr/bin/env bash
+      # patroni-kurulum — PostgreSQL log/denetim dizini budama (ansible yönetir)
+      # {{ logging_pg_log_retention_days }} günden eski PG günlük dosyalarını siler.
+      set -euo pipefail
+      DIZIN="{{ pg_log_dir }}"
+      GUN={{ logging_pg_log_retention_days }}
+      [ -d "$DIZIN" ] || exit 0
+      SAYAC=$(find "$DIZIN" -maxdepth 1 -type f \( -name 'postgresql-*.log' -o -name 'postgresql-*.log.*' -o -name '*.csv' \) -mtime +${GUN} -print -delete | wc -l)
+      if [ "$SAYAC" -gt 0 ]; then
+        # Log hijyeni: durum DEĞİŞTİYSE tek satır yaz, değişmediyse SUS.
+        logger -t pg-log-budama "silinen dosya: ${SAYAC} (>${GUN} gün, ${DIZIN})"
+      fi
+  when: logging_pg_log_purge_enabled | bool
+
+- name: "PG log budama servisi (oneshot)"
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/pg-log-budama.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=PostgreSQL log/denetim dizini budama ({{ logging_pg_log_retention_days }} gun)
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/pg-log-budama.sh
+  register: _pg_log_budama_svc
+  when: logging_pg_log_purge_enabled | bool
+
+- name: "PG log budama zamanlayıcısı (günlük, sunucuya özgü sabit dakika)"
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/pg-log-budama.timer
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=PostgreSQL log budama zamanlayicisi
+      [Timer]
+      # İLK UYGULAMA: saat değişince systemd sonraki çalışmayı SON
+      # tetiklenmeden hesaplar → yeni saat (son tetikleme, şimdi) aralığındaysa iş
+      # daemon-reload anında BİR KEZ koşar. Değişikliği dalgalı/sıralı uygulayın.
+      # 03:00 + [0..59] dk sabit kaydırma (yuk_sunucu_ozet); hafif iş
+      # (log dizininde find), yine de tüm VM'ler aynı dakikada koşmaz.
+      # Persistent=false: kaçan gün ertesi gün telafi edilir.
+      # İşe özgü tuzlu özet (yuk_sunucu_ozet_pglog). Saat değişince
+      # systemd budamayı o sunucuda BİR KEZ hemen tetikleyebilir (hafif iş: log dizininde find).
+      OnCalendar=*-*-* 03:{{ '%02d' | format(yuk_sunucu_ozet_pglog | int % 60) }}:00
+      Persistent=false
+      [Install]
+      WantedBy=timers.target
+  register: _pg_log_budama_timer
+  when: logging_pg_log_purge_enabled | bool
+
+- name: "PG log budama timer etkinleştir"
+  ansible.builtin.systemd:
+    name: pg-log-budama.timer
+    enabled: true
+    state: started
+    daemon_reload: "{{ (_pg_log_budama_svc is changed) or (_pg_log_budama_timer is changed) }}"
+  when: logging_pg_log_purge_enabled | bool
+
+- name: "PG log budama kapalıysa kaldır (yakınsama)"
+  ansible.builtin.systemd:
+    name: pg-log-budama.timer
+    enabled: false
+    state: stopped
+  failed_when: false
+  when: not (logging_pg_log_purge_enabled | bool)
+
+# Bilgi: dizinin mevcut hacmi ve en eski dosyası (sapma izleme)
+- name: "PG log dizini durumu ({{ pg_log_dir }})"
+  ansible.builtin.shell: |
+    set -o pipefail
+    [ -d "{{ pg_log_dir }}" ] || { echo "dizin=yok"; exit 0; }
+    BOYUT=$(du -sh "{{ pg_log_dir }}" 2>/dev/null | awk '{print $1}')
+    ADET=$(find "{{ pg_log_dir }}" -maxdepth 1 -type f -name 'postgresql-*' | wc -l)
+    ESKI=$(find "{{ pg_log_dir }}" -maxdepth 1 -type f -name 'postgresql-*' -printf '%TY-%Tm-%Td\n' 2>/dev/null | sort | head -1)
+    FS=$(findmnt -no TARGET --target "{{ pg_log_dir }}" 2>/dev/null)
+    echo "boyut=${BOYUT:-0}|dosya=${ADET}|en_eski=${ESKI:-yok}|fs=${FS:-bilinmiyor}|saklama={{ logging_pg_log_retention_days }}gün"
+  register: _pg_log_durum
+  changed_when: false
+  check_mode: false
+
+- name: "PG log dizini durumu"
+  ansible.builtin.debug:
+    msg: "{{ _pg_log_durum.stdout }}"

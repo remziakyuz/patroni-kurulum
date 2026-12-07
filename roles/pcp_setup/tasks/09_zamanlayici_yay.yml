@@ -1,0 +1,262 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  PCP zamanlayıcılarını sunucuya özgü SABİT kaydırmayla yay
+#
+#  SORUN: paket varsayılanında her sunucuda aynı dakika - pmie_daily 00:08,
+#  pmlogger_daily 00:10 (birleştirme + sıkıştırma + eski arşiv silme),
+#  pmlogger_check / farm :25/:55, pmie_check / farm :28/:58. Saha ölçümü:
+#  00:10:21-00:11:20 OS diski %86-100, yazma beklemesi 0,4-2,7 sn.
+#
+#  ALGORİTMA (aynı sunucuda aynı dosyayı yazan başka bir otomasyon varsa
+#  BİREBİR aynı olmalıdır; aynı içerik yazıldıkça birbirini ezmez):
+#    AD = hostname -s ;  oz(x) = md5(x) ilk 8 onaltılık hane
+#    G  = oz("AD-gece")    mod (PG*60+1) sn     PG = pcp_gunluk_kaydirma_azami_dk
+#    K  = oz("AD-kontrol") mod (PK*60+1) sn     PK = pcp_kontrol_kaydirma_azami_dk
+#    KI = (K+180) mod (PK*60+1)
+#    TABAN = 00:10 (600 sn); RHEL 8 ailesi ya da PCP < 6 ise 03:10 (11400 sn)
+#    pmlogger_daily = TABAN+G ; pmie_daily = TABAN-120+G
+#    pmlogger_check :K ve :K+30dk ; pmie_check :KI ve :KI+30dk ; farm_check +10 sn
+#  Dosya: <zamanlayıcı>.d/50-yuk-dagitimi.conf (başlık satırı dahil aynı).
+#  BİLİNEN FARK: önceki tasarımdaki "aynı sunucuda yarım saatlik iş günlük
+#  işten 5-12 dk sonra" bağı bu algoritmada YOK (G ve K bağımsız); bir sunucuda
+#  pmlogger_check ile pmlogger_daily aynı dakikaya düşebilir. Etkisi ölçülmedi
+#  (etkisi bilinmiyor).
+#
+#  ÖLÇEK (sn çözünürlüğü; PG=120 dk -> 7201 dilim, PK=29 dk -> 1741 dilim).
+#  Benzetim (sunucu0000..N adlarıyla aynı formül; dakika başına
+#  ortalama / en çok, parantezde aynı SANİYEYE düşen en çok sunucu):
+#    VM sayısı    günlük iş              yarım saatlik iş
+#       400       3,3 / 11  (2)          13,3 / 24
+#      1000       8,3 / 19  (3)          33,3 / 46
+#      1400      11,6 / 22  (4)          46,7 / 62
+#      2000      16,5 / 27  (4)          66,7 / 83
+#  (önce: hepsi aynı dakikada). 2000 VM için yeterli olup olmadığı ortak
+#  depolamada ÖLÇÜLMEDİ; PG/PK büyütülürse öteki otomasyonla birlikte büyütülür.
+#
+#  GEÇİŞ KAPISI: drop-in yazılıp daemon-reload yapılınca systemd,
+#  yeni takvimin "son tetiklemeden sonra, şimdiden önce" kalan saatini kaçmış
+#  sayar ve pmlogger_daily / pmie_daily'yi O ANDA koşar; Persistent=false bunu
+#  ÖNLEMEZ (ölçüldü: systemd 239/252/257). Çözüm: iki servise
+#  51-gecis-kapisi.conf (ConditionPathExists=!/run/pcp-gece-gecis); işaret
+#  YALNIZ reload süresince durur. Yazma + reload TEK kabuk adımındadır: dosya
+#  yazılıp reload yapılmadan kalan bir durum (sonraki kapısız reload'da toplu
+#  tetikleme) oluşmasın diye.
+#    - İşaret yalnız değişiklik VARSA konur (değişiklik yoksa hiçbir şey yazılmaz).
+#    - İşaret dururken (yaklaşık 6 sn) zamanı gelen gece işi o gece ATLANIR;
+#      ertesi gece iki günü birlikte işler. Uygulamayı gece işi saatlerinde
+#      (00:10-02:15) yapmayın.
+#    - Takılı kalmış işaret her koşunun başında kaldırılır (UYARI).
+#
+#  YAPILMAYANLAR (bilinçli): RandomizedDelaySec YOK (pmlogger -T24h10m);
+#  zamanlayıcılar YENİDEN BAŞLATILMAZ (pmlogger.service BindsTo -> pmlogger durur).
+#
+#  GEÇİŞ GECESİ: saat ileri kaydıysa pmlogger'ın -T24h10m süresi yeni saatten
+#  önce dolabilir; bir sonraki pmlogger_check (en geç 30 dk) yeniden başlatır.
+#  O gece en çok ~30 dk arşiv boşluğu OLABİLİR - lab'da ilk gece ölçülecek.
+#
+#  YÜK: koşu başına bir kabuk adımı (md5sum x2, en çok 8 küçük dosya); yalnız
+#  değişiklikte bir daemon-reload (zaman aşımı 120 sn) + 5 sn bekleme.
+#  EK DENETİMLER: alt sınır denetimi, 'localhost' adı kapısı, yazma
+#  sonucu denetimi, oluşturulan dosyaların kaydı, zaman aşımı.
+# =====================================================================
+
+- name: PCP yayma süreleri geçerli mi (sıfır/çok kısa süre tüm sunucuları aynı dakikaya toplar)
+  ansible.builtin.assert:
+    that:
+      - pcp_gunluk_kaydirma_azami_dk | int >= 30
+      - pcp_gunluk_kaydirma_azami_dk | int <= 1200
+      - pcp_kontrol_kaydirma_azami_dk | int >= 5
+      - pcp_kontrol_kaydirma_azami_dk | int <= 29
+    fail_msg: >-
+      pcp_gunluk_kaydirma_azami_dk 30-1200, pcp_kontrol_kaydirma_azami_dk 5-29 olmalı
+      (şimdi: {{ pcp_gunluk_kaydirma_azami_dk }} / {{ pcp_kontrol_kaydirma_azami_dk }}).
+
+# pipefail BİLİNÇLİ yok: grep -q erken çıkınca üretici SIGPIPE alır ve boru hattı
+# yanlış "başarısız" döner; sonuçlar satır satır denetleniyor.
+- name: PCP zamanlayıcı kaydırması ve geçiş kapısı (tek adım - yaz, kapılı reload)  # noqa: risky-shell-pipe
+  ansible.builtin.shell: |
+    set -u
+    KURU={{ '1' if ansible_check_mode else '0' }}
+    ETKIN={{ '1' if (pcp_zamanlayici_yay | bool) else '0' }}
+    PG={{ pcp_gunluk_kaydirma_azami_dk | int }}
+    PK={{ pcp_kontrol_kaydirma_azami_dk | int }}
+    SD=/etc/systemd/system
+    DOSYA=50-yuk-dagitimi.conf
+    KAPI=51-gecis-kapisi.conf
+    ISARET=/run/pcp-gece-gecis
+    KOK=/var/backup/patroni-kurulum
+    DAMGA=$(date +%Y%m%dT%H%M%S)
+
+    # Önceki koşu işaret ile reload arasında kesildiyse gece işleri açılışa
+    # kadar çalışmaz: takılı işaret her koşuda kaldırılır.
+    if [ -e "$ISARET" ]; then
+      if [ "$KURU" = 1 ]; then echo "UYARI: takili gecis isareti var ($ISARET) - kuru kosu, kaldirilmadi"
+      else rm -f "$ISARET"; echo "UYARI: takili gecis isareti bulundu ve kaldirildi ($ISARET)"; fi
+    fi
+
+    AD=$(hostname -s 2>/dev/null || true)
+    [ -n "$AD" ] || AD=$(cut -d. -f1 /proc/sys/kernel/hostname 2>/dev/null)
+    [ -n "$AD" ] || { echo "SORUN: sunucu kisa adi okunamadi - kaydirma hesaplanamaz, dokunulmadi"; exit 0; }
+    # Ayarlanmamis sunucu adi tum boyle sunucularda AYNI kaydirmayi uretir
+    [ "$AD" != localhost ] || { echo "SORUN: sunucu kisa adi 'localhost' - kaydirma hesaplanamaz, dokunulmadi"; exit 0; }
+    echo "AD=$AD"
+
+    oz() { printf '%s' "$1" | md5sum | cut -c1-8; }
+    G=$(( 16#$(oz "$AD-gece") % (PG * 60 + 1) ))
+    K=$(( 16#$(oz "$AD-kontrol") % (PK * 60 + 1) ))
+    KI=$(( (K + 180) % (PK * 60 + 1) ))
+    sa() { printf '%02d:%02d:%02d' $(( $1 / 3600 )) $(( $1 % 3600 / 60 )) $(( $1 % 60 )); }
+    dk() { printf '%02d:%02d' $(( $1 / 60 )) $(( $1 % 60 )); }
+    BAS="# PCP gece isleri yuk dagitimi (kurum olcek kurali): sunucu kisa adindan sabit kaydirma - PCP rol playbooklari yazar, elle degistirmeyin"
+    KAPI_ICERIK=$(printf '%s\n[Unit]\nConditionPathExists=!%s' "# PCP gece isi gecis kapisi: isaret varken servis calismaz (daemon-reload aninda toplu calismayi onler) - elle degistirmeyin" "$ISARET")
+
+    MOD=karsilastir; FARK=0; RELOAD=0; RELOAD_YAPILDI=0
+    kayit() { mkdir -p "$KOK" && chmod 0700 "$KOK" && printf '%s\n' "$1" >> "$KOK/_kosum-$DAMGA.txt"; }
+    yaz() {  # yaz <birim> <icerik> <dosya>
+      d="$SD/$1.d"; f="$d/$3"
+      if [ -f "$f" ] && [ "$(cat "$f")" = "$2" ]; then return 0; fi
+      if [ "$MOD" = karsilastir ]; then FARK=1; [ "$KURU" = 1 ] && echo "degisecek: $f"; return 0; fi
+      mkdir -p "$d" || { echo "SORUN: dizin olusturulamadi: $d"; return 1; }
+      if [ -f "$f" ]; then
+        h="$KOK$f-$DAMGA"
+        mkdir -p "$(dirname "$h")" && chmod 0700 "$KOK" && cp -a "$f" "$h" \
+          || { echo "SORUN: yedek alinamadi, dosyaya dokunulmadi: $f"; return 1; }
+        kayit "$(sha256sum "$f" | awk '{print $1}')  $f  $h"
+      else
+        kayit "OLUSTURULDU  $f"
+      fi
+      printf '%s\n' "$2" > "$f.tmp.$$" && chmod 0644 "$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"
+      # Yazma sonucu denetlenir
+      if [ -f "$f" ] && [ "$(cat "$f")" = "$2" ]; then echo "yazildi: $f"; RELOAD=1
+      else rm -f "$f.tmp.$$"; echo "SORUN: yazilamadi: $f"; return 1; fi
+    }
+    kaldir() {  # kaldir <birim> <dosya>
+      f="$SD/$1.d/$2"; [ -f "$f" ] || return 0
+      if [ "$MOD" = karsilastir ]; then FARK=1; [ "$KURU" = 1 ] && echo "degisecek (kaldirilacak): $f"; return 0; fi
+      h="$KOK$f-$DAMGA"; mkdir -p "$(dirname "$h")" && chmod 0700 "$KOK" && mv -f "$f" "$h" \
+        || { echo "SORUN: tasinamadi: $f"; return 1; }
+      kayit "tasindi  $f  $h"; echo "tasindi (artik gereksiz): $f"; RELOAD=1
+    }
+    zam() {
+      b=$1; shift
+      systemctl cat "$b" >/dev/null 2>&1 || { [ "$MOD" = karsilastir ] && echo "BILGI: $b yok - atlandi"; return 0; }
+      if [ "$ETKIN" != 1 ]; then kaldir "$b" "$DOSYA"; return $?; fi
+      i=$(printf '%s\n[Timer]\nOnCalendar=' "$BAS")
+      for c in "$@"; do i=$(printf '%s\nOnCalendar=%s' "$i" "$c"); done
+      yaz "$b" "$i" "$DOSYA"
+    }
+    # Kapi yayma KAPALIYKEN de yerinde kalir. Yayma kapatilinca takvim paket
+    # varsayilanina (00:10) doner; kapi ayni reload'da kaldirilsaydi gece isi o
+    # anda kosabilirdi. Isaret yokken kapinin hicbir etkisi yoktur.
+    kapi() {
+      systemctl cat "$1" >/dev/null 2>&1 || return 0
+      yaz "$1" "$KAPI_ICERIK" "$KAPI"
+    }
+    # Dosyalar yazili ama YUKLENMEMIS olabilir (onceki kosu reload'da kesildi).
+    # Icerik esit gorunse de kapili reload yeniden yapilir; yoksa sonraki herhangi
+    # bir kapisiz reload gece isini o anda tetikler.
+    yuklu_mu() {
+      for b in pmlogger_daily.service pmie_daily.service pmlogger_daily.timer pmie_daily.timer \
+               pmlogger_check.timer pmie_check.timer pmlogger_farm_check.timer pmie_farm_check.timer; do
+        systemctl cat "$b" >/dev/null 2>&1 || continue
+        [ "$(systemctl show -p NeedDaemonReload --value "$b" 2>/dev/null)" = yes ] && return 1
+      done
+      return 0
+    }
+    # Gunluk is tabani: RHEL 9/10 00:10; RHEL 8 ailesi (PCP 5.3) 03:10 (+03 = 00:10 UTC;
+    # PCP 5.3 pmlogger yeniden yuklemede arsiv adini UTC ile yazar - olculdu).
+    OSR=/etc/os-release
+    TABAN=600
+    PV=$(rpm -q --qf '%{VERSION}' pcp 2>/dev/null | cut -d. -f1)
+    if [ "$(. "$OSR" 2>/dev/null; echo "${VERSION_ID%%.*}")" = 8 ] || { [ -n "$PV" ] && [ "$PV" -lt 6 ] 2>/dev/null; }; then
+      TABAN=11400
+    fi
+    hepsi() {
+      kapi pmlogger_daily.service || return 1
+      kapi pmie_daily.service || return 1
+      zam pmlogger_daily.timer "*-*-* $(sa $(( TABAN + G )))" || return 1
+      zam pmie_daily.timer "*-*-* $(sa $(( TABAN - 120 + G )))" || return 1
+      zam pmlogger_check.timer "*-*-* *:$(dk "$K")" "*-*-* *:$(dk $(( K + 1800 )))" || return 1
+      zam pmie_check.timer "*-*-* *:$(dk "$KI")" "*-*-* *:$(dk $(( KI + 1800 )))" || return 1
+      zam pmlogger_farm_check.timer "*-*-* *:$(dk $(( K + 10 )))" "*-*-* *:$(dk $(( K + 1810 )))" || return 1
+      zam pmie_farm_check.timer "*-*-* *:$(dk $(( KI + 10 )))" "*-*-* *:$(dk $(( KI + 1810 )))" || return 1
+    }
+    echo "TAKVIM pmlogger_daily=$(sa $(( TABAN + G ))) pmie_daily=$(sa $(( TABAN - 120 + G ))) pmlogger_check=:$(dk "$K"),:$(dk $(( K + 1800 ))) pmie_check=:$(dk "$KI"),:$(dk $(( KI + 1800 ))) etkin=$ETKIN"
+
+    hepsi   # 1. tur: yalniz karsilastir
+    BEKLEYEN=0
+    if ! yuklu_mu; then BEKLEYEN=1; echo "UYARI: yazilmis ama yuklenmemis birim degisikligi var - kapili reload yapilacak"; fi
+    if [ "$FARK" = 0 ] && [ "$BEKLEYEN" = 0 ]; then echo "DEGISIKLIK_YOK"; exit 0; fi
+    if [ "$KURU" = 1 ]; then [ "$BEKLEYEN" = 1 ] && echo "degisecek: kapili daemon-reload"; echo "KURU: yazilmadi"; exit 0; fi
+
+    # 2. tur: isaret -> yaz -> kapili reload -> isareti kaldir
+    son() {
+      if [ "$RELOAD" = 1 ] && [ "$RELOAD_YAPILDI" = 0 ]; then
+        timeout 120 systemctl daemon-reload || echo "SORUN: daemon-reload basarisiz ya da zaman asimi"
+        sleep 5
+      fi
+      rm -f "$ISARET"
+    }
+    touch "$ISARET" || { echo "SORUN: gecis isareti konulamadi - hicbir sey yazilmadi"; exit 1; }
+    trap son EXIT
+    MOD=yaz
+    [ "$BEKLEYEN" = 1 ] && RELOAD=1
+    hepsi; rc=$?
+    if [ "$RELOAD" = 1 ]; then
+      if timeout 120 systemctl daemon-reload; then echo "kapili daemon-reload yapildi"; else echo "SORUN: daemon-reload basarisiz ya da zaman asimi"; rc=1; fi
+      RELOAD_YAPILDI=1
+      sleep 5
+    fi
+    exit $rc
+  args:
+    executable: /bin/bash
+  register: _pcp_yay
+  changed_when: "'yazildi:' in _pcp_yay.stdout or 'tasindi' in _pcp_yay.stdout or 'degisecek' in _pcp_yay.stdout or 'kapili daemon-reload yapildi' in _pcp_yay.stdout"
+  failed_when: _pcp_yay.rc != 0 or 'SORUN:' in _pcp_yay.stdout
+  check_mode: false
+
+- name: PCP zamanlayıcı olguları (boyut yöneticisi ve özet için)
+  ansible.builtin.set_fact:
+    _pcp_ad: "{{ _pcp_yay.stdout | regex_search('AD=(\\S+)', '\\1') | first }}"
+    _pcp_takvim:
+      pmlogger_daily: "{{ _pcp_yay.stdout | regex_search('pmlogger_daily=(\\S+)', '\\1') | first }}"
+
+# -- Doğrulama (salt okunur) --------------------------------------------
+# pipefail BİLİNÇLİ yok: "systemctl cat | grep -q" içinde grep erken çıkınca
+# systemctl SIGPIPE alır; pipefail bu durumu yanlış "kapı yüklenmemiş" sayardı.
+- name: Geçiş kapısı durumu (salt okunur)  # noqa: risky-shell-pipe
+  ansible.builtin.shell: |
+    s=""
+    for b in pmlogger_daily pmie_daily; do
+      systemctl cat "$b.service" >/dev/null 2>&1 || continue
+      [ -f "/etc/systemd/system/$b.service.d/51-gecis-kapisi.conf" ] || s="$s kapi-yok:$b"
+      systemctl cat "$b.service" 2>/dev/null | grep -q 'ConditionPathExists=!/run/pcp-gece-gecis' || s="$s kapi-yuklenmemis:$b"
+    done
+    [ -e /run/pcp-gece-gecis ] && s="$s isaret-takili"
+    # Kosul sonucu yalniz servis en az bir kez denendiyse anlamlidir
+    for b in pmlogger_daily pmie_daily; do
+      systemctl cat "$b.service" >/dev/null 2>&1 || continue
+      [ "$(systemctl show -p ConditionResult --value "$b.service")" = no ] \
+        && [ -n "$(systemctl show -p ConditionTimestamp --value "$b.service")" ] && s="$s son-deneme-kapida-atlandi:$b"
+    done
+    echo "durum=${s:- tamam}"
+  register: _pcp_kapi
+  changed_when: false
+  check_mode: false
+  when: pcp_zamanlayici_yay | bool
+
+- name: "Geçiş kapısı yerinde ve işaret yok (fail-loud)"
+  ansible.builtin.assert:
+    that: "'tamam' in _pcp_kapi.stdout or ('kapi-' not in _pcp_kapi.stdout and 'isaret-takili' not in _pcp_kapi.stdout)"
+    fail_msg: >-
+      PCP geçiş kapısı eksik ya da işaret takılı: {{ _pcp_kapi.stdout }}.
+      İşaret takılıysa gece işleri ÇALIŞMAZ: rm -f /run/pcp-gece-gecis
+  when:
+    - pcp_zamanlayici_yay | bool
+    - not ansible_check_mode
+
+- name: PCP zamanlayıcı saatleri (özet)
+  ansible.builtin.debug:
+    msg: "{{ _pcp_yay.stdout_lines | select('match', '^(TAKVIM|DEGISIKLIK_YOK|yazildi|tasindi|degisecek|kapili|UYARI|KURU)') | list }}"

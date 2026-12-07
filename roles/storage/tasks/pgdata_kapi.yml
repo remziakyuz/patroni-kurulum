@@ -1,0 +1,44 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# =====================================================================
+#  storage/pgdata_kapi.yml - veri diski bos mu denetimi
+#
+#  pgdata_disk baska bir diske (isletim sistemi, takas, WAL, baska veri
+#  diski) denk geliyorsa LVM kurulumu baslamadan DURUR; diske dokunulmaz.
+#  Yalniz /var/lib/pgsql bagli degilken ve disk varken cagrilir (main.yml).
+#
+#  Yuk: salt okunur. readlink, lsblk, blkid -p (diskin basindan birkac
+#  sektor okur) ve pvs (LVM ust verisini okur). Yazma yok, sure 1 sn alti
+#  (laboratuvar olcumu).
+#  Kabul edilen durumlar: tamamen bos disk; ya da yarida kalmis onceki
+#  calistirmadan kalan, vg_pgdata uyesi ya da VG'siz LVM fiziksel birimi.
+# =====================================================================
+- name: Veri diski boş mu (salt okunur)
+  ansible.builtin.shell: |
+    set -o pipefail
+    d=$(readlink -f "$DISK")
+    satir=$(lsblk -nr -o NAME "$d" | wc -l)
+    tur=$(blkid -p -o value -s TYPE "$d" 2>/dev/null || true)
+    bolum=$(blkid -p -o value -s PTTYPE "$d" 2>/dev/null || true)
+    if [ "$satir" -eq 1 ] && [ -z "$tur" ] && [ -z "$bolum" ]; then echo "BOS $d"; exit 0; fi
+    if [ "$tur" = "LVM2_member" ]; then
+      vg=$(pvs --noheadings -o vg_name "$d" 2>/dev/null | tr -d " " || true)
+      if [ "$vg" = "vg_pgdata" ] || [ -z "$vg" ]; then echo "BIZIM $d vg=${vg:-yok}"; exit 0; fi
+    fi
+    echo "DOLU $d imza=${tur:-yok} bolum_tablosu=${bolum:-yok} alt_aygit=$((satir - 1))"
+  environment:
+    DISK: "{{ pgdata_disk }}"
+  register: _pgdata_disk_bos
+  changed_when: false
+  check_mode: false
+
+- name: "KAPI: veri diski boş olmalı (dolu diske dokunulmaz)"
+  ansible.builtin.assert:
+    that: not (_pgdata_disk_bos.stdout | default('')).startswith('DOLU')
+    fail_msg: >-
+      DURDURULDU (diske dokunulmadı): pgdata_disk ({{ pgdata_disk }}) boş değil:
+      {{ _pgdata_disk_bos.stdout | default('') }}. Bu yol bu sunucuda başka bir diske (işletim sistemi,
+      takas, WAL, başka veri diski) denk geliyor olabilir. 'lsblk' ile doğru diski bulun ve envanterde
+      pgdata_disk değerini düzeltin. Disk gerçekten veri için ayrıldıysa önce elle temizleyin; otomasyon
+      imza silmez.
+    quiet: true

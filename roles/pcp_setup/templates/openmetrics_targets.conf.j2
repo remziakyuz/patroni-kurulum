@@ -1,0 +1,10 @@
+# openmetrics PMDA scrape hedefleri
+# /var/lib/pcp/pmdas/openmetrics/config.d/targets.conf
+#
+# Her satır: "etiket URL"
+# openmetrics PMDA bu URL'leri Prometheus/OpenMetrics formatında scrape eder.
+# Metrikler pcp.openmetrics.<etiket>.* namespace'inde görünür.
+
+{% for target in pcp_openmetrics_targets %}
+{{ target }}
+{% endfor %}

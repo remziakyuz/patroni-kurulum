@@ -1,0 +1,22 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  kume-db-checkpoint.yml — planlı durdurma/reboot ÖNCESİ CHECKPOINT
+#  (03-security AŞAMA 3 ve 19-kontrollu-yama)
+#
+#  Kapanış checkpoint'i kirli tamponların HEPSİNİ diske indirir (lab:
+#  ~26 MB/s → shared_buffers dolu iken ~150 sn). Durdurmadan hemen önce
+#  alınan CHECKPOINT (replikada restartpoint) kirli kümeyi boşaltır; düğüm
+#  hizmetteyken yapılır, kapanış ve dolayısıyla kesinti penceresi kısalır.
+#  Hata koşumu DURDURMAZ (yalnız hızlandırıcı) — sonuç raporlanır.
+# =====================================================================
+- name: Planlı durdurma öncesi CHECKPOINT (kapanışı kısaltır)
+  ansible.builtin.shell: |
+    set -o pipefail
+    t0=$(date +%s)
+    su - postgres -c "psql -XAtc CHECKPOINT" >/dev/null
+    echo "checkpoint_sn=$(( $(date +%s) - t0 ))"
+  register: _kume_ckpt
+  changed_when: false
+  failed_when: false

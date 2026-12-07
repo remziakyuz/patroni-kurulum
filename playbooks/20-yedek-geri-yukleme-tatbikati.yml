@@ -1,0 +1,285 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  20-yedek-geri-yukleme-tatbikati.yml — pgBackRest GERİ YÜKLEME TATBİKATI
+#
+#  Ne kanıtlar: son yedek GERÇEKTEN geri yüklenir, tutarlı noktaya
+#  ilerleyip açılır ve üretimdeki veritabanlarını içerir. Ölçülen süre
+#  (RTO) ve sonuç yedek sunucusunda
+#  /etc/pgbackrest/restore-drill-<stanza>.json dosyasına yazılır; kayıt
+#  son tatbikatın kanıtıdır ("geri yüklemediğin yedek, yedek değildir").
+#
+#  ÇALIŞAN KÜMEYE DOKUNMAZ: bir REPLİKADA (lider her koşuda yeniden
+#  okunur) ayrı dizine geri yükler; kopya yalnız kendi Unix soketinde
+#  (TCP yok) ayrı portta açılır; arşivleme, replikasyon bağlantısı ve
+#  slot adı açıkça KAPATILIR (yedek replikadan alındığı için — backup-
+#  standby=y — yapılandırmada üretim birincisine bağlantı bilgisi vardır);
+#  günlük kopyanın kendi dizinine yazılır. Tatbikat sonunda kopya durdurulur
+#  ve dizin HER durumda silinir.
+#
+#  separate_wal: true iken --link-map=pg_wal ŞARTTIR: verilmezse pgBackRest
+#  ÜRETİMİN /var/lib/pgwal dizinine yazmaya çalışır.
+#
+#  Kullanım:
+#    ansible-playbook playbooks/20-yedek-geri-yukleme-tatbikati.yml
+#    ... -e restore_tatbikat_hedef=patroni03.example.com
+# =====================================================================
+
+# AIDE onaylı değişiklik aralığının başı (yalnız denetleyicide değişken)
+- name: AIDE onaylı değişiklik aralığı başlangıcı
+  ansible.builtin.import_playbook: ortak/aide-onay-baslangic.yml
+
+- name: Tatbikat hedefi (streaming replika)
+  hosts: patroni
+  gather_facts: false
+  tags: [tatbikat]
+  tasks:
+    - name: Replika seç (lider yeniden okunur)
+      ansible.builtin.shell: |
+        set -o pipefail
+        patronictl -c /etc/patroni/patroni.yml list -f json | python3 -c '
+        import json, sys
+        d = json.load(sys.stdin)
+        r = sorted(m["Member"] for m in d if m.get("Role") != "Leader" and m.get("State") == "streaming")
+        print(r[-1] if r else "")'
+      register: _rt_secim
+      run_once: true
+      changed_when: false
+      failed_when: _rt_secim.stdout | trim | length == 0
+
+    - name: Hedef grup
+      ansible.builtin.add_host:
+        name: "{{ restore_tatbikat_hedef | default(_rt_secim.stdout | trim) }}"
+        groups: restore_tatbikat
+      run_once: true
+      changed_when: false
+
+- name: pgBackRest geri yükleme tatbikatı
+  hosts: restore_tatbikat
+  gather_facts: false
+  tags: [tatbikat]
+  vars:
+    _dizin: /var/lib/pgsql/restore-tatbikat
+    _port: 5599
+    _bin: "/usr/pgsql-{{ postgres_version }}/bin"
+    _pgb: "pgbackrest --stanza={{ pgbackrest_stanza }}"
+  tasks:
+    - name: Hedef lider OLMAMALI (yeniden doğrula)
+      ansible.builtin.shell: |
+        set -o pipefail
+        su - postgres -c "psql -XtAc 'SELECT pg_is_in_recovery()'"
+      register: _rt_recov
+      changed_when: false
+      failed_when: _rt_recov.stdout | trim != 't'
+
+    - name: Tatbikat
+      block:
+        - name: Önceki kalıntıyı durdur ve sil
+          ansible.builtin.shell: |
+            if [ -f {{ _dizin }}/data/postmaster.pid ]; then
+              su - postgres -c "{{ _bin }}/pg_ctl -D {{ _dizin }}/data stop -m immediate" || true
+            fi
+            rm -rf {{ _dizin }}
+          changed_when: true
+
+        - name: Tatbikat dizini (0700 postgres)
+          ansible.builtin.file:
+            path: "{{ _dizin }}"
+            state: directory
+            owner: postgres
+            group: postgres
+            mode: "0700"
+
+        - name: Son yedek bilgisi ve boş alan
+          ansible.builtin.shell: |
+            set -eo pipefail
+            su - postgres -c "{{ _pgb }} info --output=json" | python3 -c '
+            import json, sys
+            b = json.load(sys.stdin)[0]["backup"][-1]
+            print(b["label"], b["info"]["size"])' > {{ _dizin }}/.son-yedek
+            cat {{ _dizin }}/.son-yedek
+            ETIKET=$(awk '{print $1}' {{ _dizin }}/.son-yedek)
+            rm -f {{ _dizin }}/.son-yedek
+            # Yedeğin KENDİ veritabanı listesi (beklenen). database-ref yalnız
+            # --set ile istenen AYRINTILI bilgide döner (genel info çıktısında yok).
+            su - postgres -c "{{ _pgb }} --set=$ETIKET info --output=json" | python3 -c '
+            import json, sys
+            b = json.load(sys.stdin)[0]["backup"][0]
+            ad = sorted(d["name"] for d in b.get("database-ref", []) if not d["name"].startswith("template"))
+            assert ad, "yedek kumesinde database-ref bos"
+            print(",".join(ad))'
+            df -B1 --output=avail,size {{ _dizin }} | tail -1
+          register: _rt_bilgi
+          changed_when: false
+
+        # Kopya, replikanın ÜRETİM PGDATA dosya sistemindedir: geri yüklemeden
+        # SONRA da dosya sisteminin en az %20'si boş kalmalı (replika dolarsa
+        # replikasyon durur). Gereken = yedek boyutu × 1,3.
+        - name: "Yeterli boş alan (geri yükleme sonrası ≥ %20 boş kalır)"
+          ansible.builtin.assert:
+            that:
+              - ((_rt_bilgi.stdout_lines[2].split()[0] | int)
+                 - ((_rt_bilgi.stdout_lines[0].split()[1] | int) * 1.3))
+                >= ((_rt_bilgi.stdout_lines[2].split()[1] | int) * 0.2)
+            fail_msg: >-
+              Boş alan yetersiz: boş {{ _rt_bilgi.stdout_lines[2].split()[0] }} /
+              toplam {{ _rt_bilgi.stdout_lines[2].split()[1] }} bayt; yedek
+              {{ _rt_bilgi.stdout_lines[0].split()[1] }} bayt. Başka bir replika seçin
+              (-e restore_tatbikat_hedef=...).
+            quiet: true
+
+        - name: Başlangıç zamanı
+          ansible.builtin.command: date +%s
+          register: _rt_t0
+          changed_when: false
+
+        # --set: beklenen DB listesi okunan setten alınır; bilgi adımı ile
+        # geri yükleme arasında yeni yedek biterse başka set geri yüklenmesin.
+        - name: Geri yükle (--type=immediate, arşiv kapalı)
+          ansible.builtin.shell: |
+            su - postgres -c "{{ _pgb }} --pg1-path={{ _dizin }}/data \
+              --set={{ _rt_bilgi.stdout_lines[0].split()[0] }} \
+              --type=immediate --archive-mode=off --target-action=promote \
+              {{ ('--link-map=pg_wal=' ~ _dizin ~ '/wal') if (separate_wal | default(true) | bool) else '' }} \
+              --log-level-console=warn restore"
+          changed_when: true
+
+        # Yalıtım: kopya üretimle HİÇBİR kanal paylaşmaz. Son yazılan değer
+        # geçerlidir (postgresql.auto.conf, postgresql.conf'tan SONRA okunur).
+        - name: Kopyayı yalıt (port, soket, arşiv, replikasyon, günlük, bellek)
+          ansible.builtin.blockinfile:
+            path: "{{ _dizin }}/data/postgresql.auto.conf"
+            marker: "# {mark} 20-yedek-geri-yukleme-tatbikati yalitim"
+            owner: postgres
+            group: postgres
+            mode: "0600"
+            block: |
+              port = {{ _port }}
+              listen_addresses = ''
+              unix_socket_directories = '{{ _dizin }}'
+              ssl = off
+              archive_mode = off
+              archive_command = ''
+              primary_conninfo = ''
+              primary_slot_name = ''
+              synchronous_standby_names = ''
+              hot_standby = off
+              cluster_name = 'restore-tatbikat'
+              log_directory = 'log'
+              shared_buffers = '128MB'
+              huge_pages = off
+
+        - name: Kopyayı başlat (kurtarma + tutarlı noktada promote)
+          ansible.builtin.shell: |
+            su - postgres -c "{{ _bin }}/pg_ctl -D {{ _dizin }}/data -l {{ _dizin }}/baslat.log -w -t 600 start"
+          changed_when: true
+
+        - name: Kurtarma bitti (okuma-yazma açık)
+          ansible.builtin.shell: |
+            su - postgres -c "psql -h {{ _dizin }} -p {{ _port }} -XtAc 'SELECT pg_is_in_recovery()'"
+          register: _rt_acik
+          retries: 60
+          delay: 5
+          until: _rt_acik.stdout | trim == 'f'
+          changed_when: false
+
+        - name: Bitiş zamanı
+          ansible.builtin.command: date +%s
+          register: _rt_t1
+          changed_when: false
+
+        - name: Veritabanları — kopya ve üretim
+          ansible.builtin.shell: |
+            set -eo pipefail
+            Q="SELECT string_agg(datname, ',' ORDER BY datname) FROM pg_database WHERE datname NOT LIKE 'template%'"
+            su - postgres -c "psql -h {{ _dizin }} -p {{ _port }} -XtAc \"$Q\""
+            su - postgres -c "psql -XtAc \"$Q\""
+            su - postgres -c "psql -h {{ _dizin }} -p {{ _port }} -XtAc \"SELECT count(*) FROM pg_class WHERE relkind = 'r'\""
+          register: _rt_veri
+          changed_when: false
+
+        - name: Tatbikat sonucu
+          ansible.builtin.set_fact:
+            _rt_sonuc:
+              date: "{{ lookup('pipe', 'date +%F') }}"
+              # Ölçüt: kopya, YEDEĞİN KENDİ veritabanı
+              # listesiyle (pgBackRest database-ref) birebir aynı olmalı.
+              # Eskiden bugünkü üretim listesiyle karşılaştırılıyordu —
+              # --type=immediate yedeğin tutarlılık noktasına döner; yedekten
+              # SONRA oluşturulan her DB (sıfır kurulumda db_test'in
+              # pgbench_test'i) sahte FAIL üretiyordu.
+              result: "{{ 'PASS' if (_rt_veri.stdout_lines[0] == _rt_bilgi.stdout_lines[1]) else 'FAIL' }}"
+              expected_databases: "{{ _rt_bilgi.stdout_lines[1] }}"
+              production_databases: "{{ _rt_veri.stdout_lines[1] }}"
+              # Bilgi: yedekten sonra oluşan (bir sonraki yedekte olacak) DB'ler
+              created_after_backup: "{{ (_rt_veri.stdout_lines[1].split(',') | difference(_rt_bilgi.stdout_lines[1].split(','))) | join(',') }}"
+              rto_seconds: "{{ (_rt_t1.stdout | int) - (_rt_t0.stdout | int) }}"
+              rto_minutes: "{{ (((_rt_t1.stdout | int) - (_rt_t0.stdout | int)) / 60) | round(1) }}"
+              backup_label: "{{ _rt_bilgi.stdout_lines[0].split()[0] }}"
+              databases: "{{ _rt_veri.stdout_lines[0] }}"
+              tables: "{{ _rt_veri.stdout_lines[2] | int }}"
+              target_node: "{{ node_name }}"
+              method: "pgbackrest --type=immediate yalitilmis kopya (port {{ _port }}, soket, arsiv/replikasyon kapali)"
+
+      # Tatbikat düşerse de KAYIT yazılır (FAIL): aksi hâlde eski PASS kaydı
+      # yerinde kalır ve başarısız tatbikatı gizlerdi.
+      rescue:
+        - name: Tatbikat başarısız — FAIL kaydı
+          ansible.builtin.set_fact:
+            _rt_sonuc:
+              date: "{{ lookup('pipe', 'date +%F') }}"
+              result: FAIL
+              failed_task: "{{ ansible_failed_task.name | default('?') }}"
+              reason: "{{ (ansible_failed_result.msg | default('')) | string | truncate(200) }}"
+              target_node: "{{ node_name }}"
+              method: "pgbackrest --type=immediate yalitilmis kopya"
+
+      always:
+        - name: Kopyayı durdur
+          ansible.builtin.shell: |
+            if [ -f {{ _dizin }}/data/postmaster.pid ]; then
+              su - postgres -c "{{ _bin }}/pg_ctl -D {{ _dizin }}/data stop -m immediate" || true
+            fi
+          changed_when: true
+
+        - name: Tatbikat dizinini sil
+          ansible.builtin.file:
+            path: "{{ _dizin }}"
+            state: absent
+
+    # Ortak yedek sunucusu: kayıt stanza başına; öbür kümenin
+    # tatbikat kanıtı ezilmez. Eski ad (restore-drill.json) bu küme dışında
+    # da yazılmış olabileceğinden yazılmaz; geçerli kayıt stanza adlı dosyadır.
+    - name: Tatbikat kaydını yedek sunucusuna yaz
+      ansible.builtin.copy:
+        dest: "/etc/pgbackrest/restore-drill-{{ pgbackrest_stanza }}.json"
+        content: "{{ _rt_sonuc | combine({'stanza': pgbackrest_stanza}) | to_nice_json }}\n"
+        mode: "0644"
+      delegate_to: "{{ item }}"
+      loop: "{{ groups['backup'] | default([]) }}"
+
+    - name: Sonuç
+      ansible.builtin.debug:
+        msg: >-
+          Geri yükleme tatbikatı {{ _rt_sonuc.result }} — RTO {{ _rt_sonuc.rto_seconds | default('-') }} sn,
+          yedek {{ _rt_sonuc.backup_label | default('-') }}, veritabanları [{{ _rt_sonuc.databases | default('-') }}]
+          (yedekteki: [{{ _rt_sonuc.expected_databases | default('-') }}]; yedekten sonra oluşan: [{{ _rt_sonuc.created_after_backup | default('') }}]),
+          {{ _rt_sonuc.tables | default('-') }} tablo, hedef {{ _rt_sonuc.target_node }}
+          {{ ('— düşen adım: ' ~ _rt_sonuc.failed_task ~ ': ' ~ _rt_sonuc.reason) if _rt_sonuc.failed_task is defined else '' }}
+
+    - name: Tatbikat PASS olmalı
+      ansible.builtin.assert:
+        that: _rt_sonuc.result == 'PASS'
+        fail_msg: >-
+          Tatbikat FAIL (kayıt yazıldı). {{ ('Kopya: ' ~ _rt_veri.stdout_lines[0] ~ ' / yedekteki: ' ~ _rt_bilgi.stdout_lines[1])
+          if (_rt_veri.stdout_lines | default([]) | length) > 1 else (_rt_sonuc.reason | default('')) }}
+        quiet: true
+
+# Bu playbook /etc ya da /usr altını değiştirir; gece AIDE taraması
+# tabanı bu işarete göre ek okuma yapmadan günceller (playbooks/ortak/aide-onay-isareti.yml).
+- name: AIDE onaylı değişiklik işareti
+  ansible.builtin.import_playbook: ortak/aide-onay-isareti.yml
+  vars:
+    aide_onay_hedef: restore_tatbikat
+    aide_onay_kaynak: 20-yedek-geri-yukleme-tatbikati

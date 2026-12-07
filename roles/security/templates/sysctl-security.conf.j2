@@ -1,0 +1,140 @@
+# /etc/sysctl.d/80-ha-security.conf
+# Patroni HA kümesi — Kernel güvenlik parametreleri
+# Ansible tarafından yönetilir — elle değiştirmeyin.
+# ──────────────────────────────────────────────────────────────────────
+
+# ── Swappiness — TÜM sunucularda 1 (KESİN KURAL) ─────────────────────
+# patroni + haproxy + backup — hepsi 1. Tek kaynak
+# pg_os_swappiness; 90-postgresql.conf ve tuned proje profilleri aynı
+# değeri yazar, etkin değer security/swappiness_guard.yml ile doğrulanır.
+vm.swappiness = {{ sysctl_swappiness }}
+
+# ── Bellek Overcommit — Sıkı Mod (Strict Overcommit) ────────────────
+
+# 0 = heuristic (varsayılan — OOM Killer aktif, tahmin bazlı)
+# 1 = sınırsız overcommit (tehlikeli)
+# 2 = sıkı mod: CommitLimit = swap + RAM × (overcommit_ratio/100)
+#     CommitLimit aşılırsa malloc()/mmap() ENOMEM döner.
+#     Uygulama başlarken commit alanı yoksa başlamaz; OOM Killer nadiren devreye girer.
+#     PostgreSQL 9.3+ ana segmenti anonim paylaşımlı mmap ile açar (shm_open yalnız
+#     dinamik paylaşımlı bellek içindir); eski shmget() sorunu yok.
+vm.overcommit_memory = {{ sysctl_overcommit_memory }}
+
+# CommitLimit = (RAM − HugeTLB havuzu) × ratio/100 + swap
+# (HugeTLB commit'ten düşülür — PG düğümünde havuz büyüktür; ratio buna
+#  göre 90 seçildi, ayrıntı: defaults/main.yml. Doğrulama:
+#  grep CommitLimit /proc/meminfo)
+vm.overcommit_ratio = {{ sysctl_overcommit_ratio }}
+
+# ── Bellek / Proses Güvenliği ─────────────────────────────────────────
+
+# ASLR: Address Space Layout Randomization
+# 2 = tam randomization (stack + heap + mmap + vdso + brk)
+# Buffer overflow saldırılarında tahmin edilebilir adres olmaz.
+kernel.randomize_va_space = {{ sysctl_randomize_va_space }}
+
+# Kernel pointer gizleme — /proc ve dmesg'de kernel adres sızdırma
+# 1 = root görebilir, 2 = kimse göremez
+kernel.kptr_restrict = {{ sysctl_kptr_restrict }}
+
+# dmesg — root olmayan kullanıcılar okuyamaz
+# Donanım/kernel bilgisi saldırı vektörü olabilir
+kernel.dmesg_restrict = {{ sysctl_dmesg_restrict }}
+
+# perf_event — AYRICALIKSIZ kullanıcı kısıtı (root/CAP_PERFMON her
+# seviyede serbesttir; 2=ayrıcalıksız kernel profilleme yasak,
+# 3=ayrıcalıksıza tamamen kapalı)
+kernel.perf_event_paranoid = {{ sysctl_perf_event_paranoid }}
+
+# SysRq: acil kurtarma tuşları (bitmask; 0 = tümü kapalı, 1 = tümü açık)
+# Fiziksel erişim olan saldırgan sync+reboot yapabilir
+kernel.sysrq = {{ sysctl_sysrq }}
+
+# ptrace kısıtlama (Yama modülü)
+# 0 = kısıtsız, 1 = sadece child proses, 2 = root, 3 = hiç
+# strace/gdb araçları yalnızca child prosese çalışır (geliştiricileri etkilemez)
+kernel.yama.ptrace_scope = {{ sysctl_yama_ptrace_scope }}
+
+# SUID ikili dosyalarından core dump üretme
+# 0 = SUID core dump yok (önerilir)
+fs.suid_dumpable = {{ sysctl_suid_dumpable }}
+
+# Core dump hedefi — /bin/false'a yönlendir (etkisiz kılar)
+kernel.core_pattern = {{ sec_coredump_desen }}
+
+# Hardlink koruması: başka kullanıcının dosyasına hardlink yasak
+fs.protected_hardlinks = {{ sysctl_protected_hardlinks }}
+
+# Symlink koruması: /tmp'deki symlink saldırılarına karşı
+fs.protected_symlinks = {{ sysctl_protected_symlinks }}
+
+# ── Ağ Güvenliği ─────────────────────────────────────────────────────
+
+# SYN flood koruması — TCP syncookie
+# SYN kuyruğu dolduğunda cookie kullanır, yarım bağlantı hafızası tükenmez
+net.ipv4.tcp_syncookies = {{ sysctl_tcp_syncookies }}
+
+# IP spoofing: Reverse Path Filtering
+# Gelen paketin kaynak IP'si yönlendirme tablosuyla doğrulanır
+# 2 = loose (Patroni'nin çift NIC'i için uygun)
+net.ipv4.conf.all.rp_filter = {{ sysctl_rp_filter }}
+net.ipv4.conf.default.rp_filter = {{ sysctl_rp_filter }}
+
+# ICMP redirect kabul etme (MITM saldırısı aracı)
+net.ipv4.conf.all.accept_redirects = {{ sysctl_accept_redirects }}
+net.ipv4.conf.default.accept_redirects = {{ sysctl_accept_redirects }}
+net.ipv6.conf.all.accept_redirects = {{ sysctl_accept_redirects }}
+net.ipv6.conf.default.accept_redirects = {{ sysctl_accept_redirects }}
+
+# ICMP redirect gönderme (router olmayan sunucular göndermemeli)
+net.ipv4.conf.all.send_redirects = {{ sysctl_send_redirects }}
+net.ipv4.conf.default.send_redirects = {{ sysctl_send_redirects }}
+
+# Source routing (IP seçenek alanıyla rota belirleme) — yasak
+net.ipv4.conf.all.accept_source_route = {{ sysctl_accept_source_route }}
+net.ipv4.conf.default.accept_source_route = {{ sysctl_accept_source_route }}
+
+# Sahte kaynak IP'li paketleri logla (martian packets)
+net.ipv4.conf.all.log_martians = {{ sysctl_log_martians }}
+net.ipv4.conf.default.log_martians = {{ sysctl_log_martians }}
+
+# ICMP broadcast ping yanıtı kapat (smurf amplification)
+net.ipv4.icmp_echo_ignore_broadcasts = {{ sysctl_icmp_echo_ignore_broadcasts }}
+
+# Hatalı ICMP hata mesajlarını yoksay
+net.ipv4.icmp_ignore_bogus_error_responses = 1
+
+# TIME_WAIT assassination — RFC 1337 uyumlu koruma
+# Eski TCP segmentleri yeni bağlantıları bozamaz
+net.ipv4.tcp_rfc1337 = {{ sysctl_tcp_rfc1337 }}
+
+# SYN queue boyutu — yüksek bağlantı patlamasına karşı
+net.ipv4.tcp_max_syn_backlog = {{ sysctl_tcp_max_syn_backlog }}
+
+# accept() kuyruğu üst sınırı — dinleyicilerin (HAProxy/PgBouncer/PG)
+# backlog talebi bu değere KIRPILIR; 5000-bağlantı dalgasında EL9
+# varsayılanı (4096) sınırda kalır. pgbouncer listen_backlog ile hizalı.
+net.core.somaxconn = {{ sysctl_somaxconn | default(8192) }}
+
+# SYN yeniden deneme sayısı (hızlı ret → port tarama yavaşlar)
+net.ipv4.tcp_syn_retries = {{ sysctl_tcp_syn_retries }}
+net.ipv4.tcp_synack_retries = {{ sysctl_tcp_synack_retries }}
+
+# FIN_WAIT timeout — bağlantı kapatma hızlandır
+# Yüksek bağlantı sayısında TIME_WAIT birikimi azalır
+net.ipv4.tcp_fin_timeout = {{ sysctl_tcp_fin_timeout }}
+
+# TCP keepalive — ölü bağlantıları tespit et
+net.ipv4.tcp_keepalive_time = {{ sysctl_tcp_keepalive_time }}
+net.ipv4.tcp_keepalive_probes = {{ sysctl_tcp_keepalive_probes }}
+net.ipv4.tcp_keepalive_intvl = {{ sysctl_tcp_keepalive_intvl }}
+
+# IPv6 router advertisement kabul etme — kapat (router değiliz)
+net.ipv6.conf.all.accept_ra = 0
+net.ipv6.conf.default.accept_ra = 0
+{% if (sysctl_ip_local_reserved_ports | default('') | string | length) > 0 %}
+
+# Ayrılmış yerel portlar: PCP portları geçici port aralığında;
+# giden bağlantıya kaynak port olarak verilmesinler (pmcd/pmproxy dinleyemez).
+net.ipv4.ip_local_reserved_ports = {{ sysctl_ip_local_reserved_ports }}
+{% endif %}

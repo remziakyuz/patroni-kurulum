@@ -1,0 +1,81 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  disk_kalibrasyon — depolama ölçümü ve PostgreSQL IO parametre önerisi
+# =====================================================================
+
+# ── Ön koşullar ──────────────────────────────────────────────────────
+- name: fio kur
+  ansible.builtin.dnf:
+    name: fio
+    state: present
+
+- name: Hedef dizinleri ve boş alanı doğrula
+  ansible.builtin.shell: |
+    set -eo pipefail
+    for d in {{ disk_kalib_dirs | join(' ') }}; do
+      [ -d "$d" ] || { echo "DIZIN_YOK: $d"; exit 1; }
+      free_gb=$(df -BG --output=avail "$d" | tail -1 | tr -d ' G')
+      [ "$free_gb" -ge {{ disk_kalib_min_free_gb }} ] || {
+        echo "YETERSIZ_ALAN: $d (${free_gb}G < {{ disk_kalib_min_free_gb }}G)"; exit 1; }
+      echo "OK: $d (${free_gb}G boş)"
+    done
+  register: _kalib_precheck
+  changed_when: false
+
+- name: PostgreSQL çalışıyorsa uyar (test canlı IO'yu etkiler)
+  ansible.builtin.shell: |
+    set -o pipefail
+    systemctl is-active patroni postgresql* 2>/dev/null | grep -qc "^active" \
+      && echo "CALISIYOR" || echo "KAPALI"
+  register: _pg_state
+  changed_when: false
+  failed_when: false
+
+- name: Canlı küme uyarısı
+  ansible.builtin.debug:
+    msg: >-
+      UYARI: PostgreSQL/Patroni bu sunucuda ÇALIŞIYOR. Kalibrasyon disk
+      IO'sunu doygunluğa sürer ve sorgu gecikmelerini geçici olarak
+      artırır. Üretimde bakım penceresinde koşun.
+  when: "'CALISIYOR' in _pg_state.stdout"
+
+# ── Ölçüm ────────────────────────────────────────────────────────────
+- name: Kalibrasyon scriptini yerleştir
+  ansible.builtin.template:
+    src: disk-kalibrasyon.sh.j2
+    dest: /usr/local/bin/disk-kalibrasyon.sh
+    owner: root
+    group: root
+    mode: "0750"
+
+# Süre: dizin başına ~13 fio adımı × runtime + fsync sondası.
+# quick: ~2×(13×15+90) ≈ 10 dk | full: ~2×(13×15+300) ≈ 17 dk
+- name: Kalibrasyonu çalıştır (uzun sürer — fio + fsync sondası)
+  ansible.builtin.command: /usr/local/bin/disk-kalibrasyon.sh
+  register: _kalib_run
+  changed_when: false
+  timeout: "{{ 3600 if (disk_kalib_full | bool) else 1800 }}"
+
+# ── Rapor ────────────────────────────────────────────────────────────
+- name: Rapor dizinini oluştur (controller)
+  ansible.builtin.file:
+    path: "{{ disk_kalib_report_dir }}"
+    state: directory
+    mode: "0755"
+  delegate_to: localhost
+  become: false
+  run_once: true
+
+- name: Raporu controller'a yaz
+  ansible.builtin.copy:
+    content: "{{ _kalib_run.stdout }}\n"
+    dest: "{{ disk_kalib_report_dir }}/disk-kalibrasyon-{{ inventory_hostname_short }}-{{ ansible_date_time.date }}.txt"
+    mode: "0644"
+  delegate_to: localhost
+  become: false
+
+- name: Kalibrasyon özeti
+  ansible.builtin.debug:
+    msg: "{{ _kalib_run.stdout_lines[-16:] }}"

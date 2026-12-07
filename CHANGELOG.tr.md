@@ -1,0 +1,51 @@
+# Değişiklik Geçmişi
+
+[English](CHANGELOG.md) | **Türkçe**
+
+Bu projedeki önemli değişiklikler. Biçim
+[Keep a Changelog](https://keepachangelog.com/) yaklaşımını, sürümleme
+[SemVer](https://semver.org/lang/tr/) yaklaşımını izler.
+
+## [Yayımlanmamış]
+
+Henüz değişiklik yok.
+
+## [2.6.0] - 2026-12-08
+
+GPL-3.0-or-later altında herkese açık ilk yayın.
+
+### Eklendi
+- RHEL 9 üzerinde PostgreSQL 18 + Patroni 4 yüksek erişilebilirlik kümesi için
+  kurulum ve işletim playbook'ları: etcd, HAProxy, Keepalived, PgBouncer.
+- pgBackRest ile yedekleme ve belirli bir ana geri dönüş; tek yedek sunucusu
+  birden çok kümeye hizmet verebilir.
+- İç CA ile tüm bileşenler arasında TLS/mTLS.
+- Güvenlik sertleştirmesi: yalnız anahtarla SSH, firewalld bölge ayrımı,
+  SELinux, AIDE, denetim (audit) kuralları.
+- PCP izleme, isteğe bağlı merkezi syslog iletimi ve isteğe bağlı
+  Grafana/Prometheus kaydı.
+- İsteğe bağlı FreeIPA kimlik doğrulama.
+- Ön denetimler, sağlık ve kurulum raporları, kesinti ölçümü playbook'u.
+- `example.com` adları ve örnek adreslerle örnek envanter; sır şablonu
+  `vault.yml.example`. İsteğe bağlı bütünleştirmeler varsayılan olarak kapalı.
+- Gerekli Ansible koleksiyonları `collections/` altında depoyla birlikte gelir.
+- etcd rolünde sağlık kapısı (`etcd_saglik_kapisi`, varsayılan açık): bir üye
+  sağlıksızken yapılandırma değiştirilmez ve öbür üyeler yeniden başlatılmaz.
+- etcd aksaklık giderme prosedürü: güncelleme sırasında etcd sorununun tespiti
+  ve giderilmesi; her adım test kümesinde uygulanmıştır.
+- Veri diski için dolu disk denetimi: `pgdata_disk` boş değilse (dosya sistemi,
+  takas, bölüm tablosu, yabancı LVM) depolama rolü diske dokunmadan durur
+  (`pgwal_disk` denetiminin eşi).
+- `etcd-snapshot` takma adı düzeltildi: düğümün kendi uç noktasından alır (tüm uç
+  noktalarla `snapshot save` hata veriyordu) ve dosya adını bir kez üretir.
+- Belge biçim kuralları: yazı boyutu 10 ile 18 punto arasında (belge başlığı 18);
+  bir sayfaya sığan kod bloğu, diyagram ve tablo sayfalar arasında bölünmez; dik
+  sayfaya sığmayan diyagram yatay sayfaya alınır (`tools/odt-sayfa-duzeni.py`,
+  kalite kapısında denetlenir).
+- Her belgenin sonunda o belgede kullanılan takma adların tablosu
+  (`tools/belge-takma-ad-eki.py`; takma ad şablonundan üretilir, kalite kapısında
+  denetlenir).
+- Belgelerin dili baştan sona gözden geçirildi: yabancı ve iç jargon ifadeler
+  (örnek: "yeşil saha" yerine "sıfırdan kurulum") düz Türkçeyle yazıldı.
+- Belgeler Türkçe ve İngilizce, Markdown ve ODT olarak; çalışan sisteme yük
+  bindiren ya da kesinti üreten işlemler için açık uyarılarla.

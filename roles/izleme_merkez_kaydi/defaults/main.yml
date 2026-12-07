@@ -1,0 +1,187 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  izleme_merkez_kaydi - kümeyi merkezi Grafana/Prometheus'a KAYDEDER
+#  Hedef: izleme_grafana_sunucu (bu proje dışında kurulmuş, var olan bir
+#  Grafana/Prometheus sunucusu).
+#
+#  TEK SAHİP: bu rol o sunucuda YALNIZ kendi dosyalarını yazar; adlarının
+#  hepsi "patroni-<küme>" ile başlar. Sunucunun kendi dosyalarına
+#  (prometheus.yml, başka kurallar, başka panolar) DOKUNMAZ.
+#  Ön koşul: prometheus.yml içinde scrape.d dizinini okuyan
+#  scrape_config_files satırı.
+#
+#  YÜK (hedef sunucular, küme başına):
+#    - Patroni REST /metrics: düğüm başına 30 sn'de bir, ~50 ms, 5 KB.
+#    - pmproxy /metrics?names=...: sunucu başına 60 sn'de bir, SEÇİLİ metrikler
+#      (37-84 seri), 15-35 ms (lab ölçümü; bir DB düğümü ve bir LB düğümü).
+#      Disk, swap, ağ kartı, dosya sistemi ve TCP metrikleri eklendikten sonra
+#      istek başına ek 77 seri / 21 KB / 42-45 ms (LB düğümü, tek disk; ayrı ölçüm).
+#      Disk ve dosya sistemi sayısı arttıkça seri sayısı artar (aygıt başına 8, bölüm başına 3).
+#      names süzgeci ZORUNLUDUR: süzgeçsiz istek tüm PCP ad uzayını (süreç başına
+#      metrikler dahil) döker.
+#    - Ölçek: çekme aralıkları Prometheus tarafında hedefe göre kendiliğinden
+#      kaydırılır (aynı anda tüm hedeflere gitmez).
+#      Sunucu başına İKİ pmproxy işi (pcp ve pcp-ha)
+#      ve yedekli düzende İKİ Prometheus vardır; istek = sunucu x 2 x 2 / dk:
+#        400 VM 1.600, 1000 VM 4.000, 1400 VM 5.600, 2000 VM 8.000 pmproxy isteği/dk.
+#      Patroni REST: DB düğümü başına 30 sn x 2 Prometheus = 4 istek/dk.
+#      Ortak yedek sunucusu sunucu başına TEK kayıtla çekilir (aşağıya bakın):
+#      o sunucuya istek = 4 / dk, küme sayısından bağımsız.
+#      Seri sayısı: sunucu başına 37-84 + 77 (yukarıdaki ölçümler); boyutlandırma
+#      tablosu VM başına 250 seri varsayar. Bu ölçekte ÖLÇÜLMEDİ.
+# =====================================================================
+izleme_merkez_prom_config: /etc/prometheus
+izleme_merkez_prom_port: 9090
+izleme_merkez_prom_grup: prometheus
+izleme_merkez_gf_provizyon: /etc/grafana/provisioning
+izleme_merkez_gf_grup: grafana
+izleme_merkez_gf_servis: grafana-server
+izleme_merkez_pano_dizin: /var/lib/grafana/dashboards-patroni
+# Grafana veri kaynağı kimliği: ORTAMINIZA GÖRE DEĞİŞTİRİN (Grafana > Connections >
+# Data sources içindeki Prometheus kaynağının UID değeri).
+izleme_merkez_datasource_uid: prometheus-couchbase
+izleme_merkez_klasor: "Patroni Izleme"
+izleme_merkez_kume: "{{ patroni_scope }}"
+
+# ORTAK YEDEK SUNUCUSU. Yedek sunucusu, sunucu başına TEK kayıtla çekilir
+# (scrape.d/patroni-yedek-<sunucu>.yml); o sunucuyu kullanan her küme aynı dosyayı yazar.
+# İstek sayısı küme sayısından BAĞIMSIZDIR: 2 iş x 2 Prometheus = sunucuya 4 istek/dk (önceden
+# 4 x küme sayısı; 50 kümede 200). Yedek serileri tek kopyadır.
+# izleme_yedek_sunucu_kumesi: sunucunun SAHİBİ küme. Yedek sunucusunun işletim sistemi, saat,
+# sertifika ve "hedef erişilemiyor" alarmları yalnız bu kümenin kural dosyasında çalar ve bu
+# kümenin panosunda görünür. Tek kümeli kurulumda değiştirilmez (kendi kümesi). Aynı yedek
+# sunucusunu paylaşan kümelerin HEPSİNDE AYNI değer yazılmalıdır (farklıysa dosya her kayıtta
+# değişir ve Prometheus her seferinde yeniden yükler).
+izleme_yedek_sunucu_kumesi: "{{ patroni_scope }}"
+izleme_yedek_sunucu_adi: "{{ (groups.get('backup', []) | sort | first | default('yok')).split('.')[0] }}"
+
+izleme_patroni_scrape_araligi: 30s
+izleme_pcp_scrape_araligi: 60s
+
+# pmproxy'den çekilen metrik adları. HER AD hedefte VAR olmalı: olmayan tek ad
+# yanıtın içine hata satırı sokar ve Prometheus tüm çekmeyi reddeder (rol sonunda
+# her hedef "up" mı diye denetlenir).
+izleme_pcp_metrik_os:
+  - kernel.all.load
+  - kernel.all.cpu.user
+  - kernel.all.cpu.sys
+  - kernel.all.cpu.idle
+  - kernel.all.cpu.wait.total
+  - kernel.all.cpu.steal
+  - kernel.all.pressure.cpu.some.avg
+  - kernel.all.pressure.memory.some.avg
+  - kernel.all.pressure.memory.full.avg
+  - kernel.all.pressure.io.some.avg
+  - kernel.all.pressure.io.full.avg
+  - mem.physmem
+  - mem.util.available
+  - swap.pagesout
+  - filesys.full
+  - hinv.ncpu
+  - kernel.all.uptime
+  # -- disk, swap, ağ kartı, dosya sistemi, TCP (hepsi çekirdek sayaçları,
+  #    pmcd'nin linux eklentisi /proc ve /sys özet dosyalarından okur, süreç başına okuma yok) --
+  - disk.dev.read
+  - disk.dev.write
+  - disk.dev.read_bytes
+  - disk.dev.write_bytes
+  - disk.dev.avactive
+  - disk.dev.aveq
+  - disk.dev.read_rawactive
+  - disk.dev.write_rawactive
+  - swap.length
+  - swap.used
+  - swap.pagesin
+  - network.interface.up
+  - network.interface.speed
+  - network.interface.in.bytes
+  - network.interface.out.bytes
+  - network.interface.in.packets
+  - network.interface.out.packets
+  - network.interface.in.errors
+  - network.interface.out.errors
+  - network.interface.in.drops
+  - network.interface.out.drops
+  - filesys.usedfiles
+  - filesys.maxfiles
+  - filesys.readonly
+  - mem.vmstat.oom_kill
+  - network.tcp.retranssegs
+  - network.tcp.outsegs
+  - network.tcp.listenoverflows
+  - network.tcp.listendrops
+  - network.tcp.currestab
+  - vfs.files.count
+  - vfs.files.max
+izleme_pcp_metrik_db:
+  - postgresql.stat.database.numbackends
+  - postgresql.stat.database.xact_commit
+  - postgresql.stat.database.xact_rollback
+izleme_pcp_metrik_lb:
+  - haproxy.stat.act
+  - haproxy.stat.bck
+  - haproxy.stat.scur
+  - haproxy.stat.slim
+  - haproxy.stat.chkdown
+  - haproxy.stat.econ
+  - haproxy.stat.eresp
+  - haproxy.stat.rate
+  - haproxy.stat.qcur
+  - haproxy.info.idle_pct
+  - haproxy.info.uptime_sec
+  - haproxy.stat.lastchg
+  - haproxy.stat.downtime
+  - haproxy.stat.ctime
+  - haproxy.stat.rtime
+  - haproxy.stat.qtime
+  - haproxy.stat.wretr
+  - haproxy.stat.wredis
+  - haproxy.stat.bin
+  - haproxy.stat.bout
+# mmv.ha (arşiv/yedek durumu) ayrı çekme işindedir (şablon).
+
+# Alarm eşikleri
+izleme_esik_replika_gecikme_bayt: 67108864     # 64 MiB, 5 dk
+izleme_esik_arsiv_gecikme_parca: 8             # lider WAL parçası - depodaki en yeni, 15 dk
+izleme_esik_yedek_yasi_sn: 108000              # 30 saat (günlük yedek + pay)
+izleme_esik_tam_yedek_yasi_sn: 777600          # 9 gün (haftalık tam + pay)
+izleme_esik_dosya_sistemi_yuzde: 80            # kurum kuralı: bölüm %80'i geçmez
+izleme_esik_bellek_basinci: 10                 # PSI memory some avg (1 dk), 10 dk
+
+# İşletim sistemi eşikleri (disk, swap, ağ, dosya sistemi, TCP)
+izleme_esik_disk_mesgul: 0.9                   # disk meşgul oranı (iostat %util karşılığı), 15 dk
+izleme_esik_disk_gecikme_ms: 100               # işlem başına ortalama disk gecikmesi (ms), 10 dk
+izleme_esik_swap_kullanim: 0.25                # kullanılan swap / swap boyutu, 15 dk (swappiness=1: beklenen 0)
+izleme_esik_ag_hata_oran: 0.01                 # ağ kartı (hata + düşen paket) / paket, 10 dk
+izleme_esik_ag_hata_asgari_paket: 100          # yalnız saniyede bundan çok paket taşıyan kart değerlendirilir
+# (lab: sabit 0,5 adet/sn taban, saniyede 40 paketlik kartta %1,2 oran veriyordu: yanlış alarm; 100 pakette %0,5)
+# Lab ölçümü: altı sunucunun hepsinde ens20 gelen hata ve ens18/ens19 gelen düşen paket
+# sürekli 0,4-0,5 adet/sn (sanal köprüden gelen, çekirdeğin işlemediği çerçeveler; ortam kaynaklı sabit taban).
+# Bu yüzden mutlak sayı yerine ORAN kullanılır.
+izleme_esik_inode_yuzde: 80                    # inode doluluğu (%), 10 dk
+izleme_esik_tcp_yeniden_iletim: 0.02           # yeniden iletilen / gönderilen TCP parçası, 15 dk
+izleme_esik_acik_dosya: 0.8                    # açık dosya / sistem sınırı, 10 dk
+izleme_esik_dolacak_alt_yuzde: 60              # "24 saatte dolacak" tahmini yalnız bu doluluğun üstünde değerlendirilir
+
+# Alarm e-postasi alicisi (virgulle birden cok adres). Doluysa kume kendi bildirim
+# hedefini (patroni-<kume>) ve "Patroni izleme [<kume>] - <alarm>" konusunu kullanir;
+# bossa izleme sunucusunun varsayilan bildirim politikasi gecerlidir.
+# Yuk: bildirim yalniz durum degisince ve tekrar araliginda gider (kritik 1 sa, uyari 4 sa).
+izleme_merkez_alarm_eposta: ""
+
+# Yük dengeleyici eşikleri
+izleme_esik_lb_oturum_doluluk: 0.8             # ön uç oturum / sınır, 5 dk
+izleme_esik_lb_bosta_yuzde: 20                 # HAProxy süreç boşta yüzdesi bunun altına inerse, 10 dk
+
+# PgBouncer iç havuz eşikleri (mmv.ha.pgb.*)
+izleme_esik_pgb_bekleme_ms: 5000               # en uzun bekleyen istemci (ms), 1 dk; reserve_pool_timeout 5 sn
+izleme_esik_pgb_istemci_doluluk: 0.8           # bağlı istemci / max_client_conn, 5 dk
+izleme_esik_pgb_havuz_doluluk: 0.9             # arka uç bağlantısı / max_db_connections, 5 dk
+
+
+# Saat ve sertifika eşikleri (mmv.ha.sistem.*)
+izleme_esik_sertifika_uyari_gun: 30            # en yakın sertifika bitişine kalan gün (uyarı)
+izleme_esik_sertifika_kritik_gun: 7            # (kritik)
+izleme_esik_saat_azami_hata_us: 1000000        # 1 sn; çekirdeğin saat hata sınırı. Lab: 5-70 ms; eşitleme durunca saniyede 500 us büyür (yaklaşık 30 dk sonra eşiği geçer)

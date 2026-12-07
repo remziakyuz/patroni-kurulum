@@ -1,0 +1,84 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  aide-taban-guncelle.yml — meşru değişiklik sonrası AIDE taban çizgisi.
+#  Kurulum sonu (13-stack-manifest) ve yama sonu
+#  (19-kontrollu-yama) çağırır. Bizim playbook'larımız /etc altını
+#  değiştirir; taban güncellenmezse ertesi günün kontrolü MEŞRU değişikliği
+#  alarm olarak raporlar ve gerçek alarm alarm yorgunluğunda kaybolur.
+#  aide --update çıkış kodu: 0 fark yok, 1-7 fark (bit maskesi), >=14 hata.
+# =====================================================================
+#  KANIT ATILMAZ: taban güncellemesi son tabandan bu yana
+#  olan HER değişikliği aklar — kötü niyetli olanı da. Bu yüzden fark listesi
+#  önce 0600 kayda (/var/lib/aide/taban-guncelleme-<zaman>.log) ve özeti
+#  journal'a (aide-taban) yazılır; bizim yönetmediğimiz yollardaki farklar
+#  (aide_taban_beklenen_yollar dışı) UYARI olarak raporlanır.
+#
+#  BEKLEYEN FARK KURALI: sunucuda önceki gece taramasından kalan çözülmemiş
+#  fark varsa (/var/lib/aide/son-fark.ozet) taban GÜNCELLENMEZ; uyarı yazılır,
+#  koşu sürer, alarm ve onay işareti olduğu gibi kalır. Gece betiğindeki kuralın
+#  aynısıdır (roles/security/tasks/aide.yml, koşul 1). Lab vakası: ortak yedek
+#  sunucusunda günlerdir alarm veren iki dosya, kurulum sonu güncellemesiyle
+#  kimse incelemeden tabana girdi.
+#  Fark incelenip onaylanınca: playbooks/23-aide-taban-guncelle.yml (o playbook
+#  aide_taban_bekleyen_farki_kabul=true verir; inceleme yapıldığı varsayılır).
+#  Bedel: böyle bir sunucuda 23 koşulana kadar gece alarmı sürer ve bu koşunun
+#  kendi meşru değişiklikleri de tabana girmez.
+#  Yük: bu durumda aide --update HİÇ koşmaz (tek dosya varlık denetimi).
+- name: AIDE taban çizgisini güncelle (meşru değişiklik sonrası — fark kaydıyla)
+  ansible.builtin.shell: |
+    set -o pipefail
+    [ -f /var/lib/aide/aide.db.gz ] || { echo "AIDE_YOK"; exit 0; }
+    if [ -s /var/lib/aide/son-fark.ozet ] && [ "$BEKLEYEN_KABUL" != "evet" ]; then
+      echo "BEKLEYEN_FARK taban guncellenmedi (cozulmemis gece farki: /var/lib/aide/son-fark.ozet)"
+      exit 0
+    fi
+    K=/var/lib/aide/taban-guncelleme-$(date +%Y%m%d-%H%M%S).log
+    ( umask 077; nice -n 19 ionice -c3 aide --update > "$K" 2>&1 ); rc=$?
+    if [ "$rc" -ge 14 ]; then echo "HATA rc=$rc (kayıt: $K)"; exit 1; fi
+    mv -f /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz
+    # Taban güncellendi; onaylı değişiklik işareti ve önceki gecenin çözülmemiş
+    # fark özeti tüketildi (özet kalırsa sonraki işaret kendiliğinden kabul edilmez)
+    rm -f /var/lib/aide/onayli-degisiklik /var/lib/aide/son-fark.ozet
+    if [ "$rc" -eq 0 ]; then rm -f "$K"; echo "DEGISIKLIK_YOK"; exit 0; fi
+    # AIDE 0.16 özet satırları: "f++++++++++++++++: /yol" (eklenen), "f----…: /yol"
+    # (silinen), "f   ...    .C... : /yol" (değişen) — tür harfi + öznitelik alanı + ": /".
+    DEGISEN=$(grep -E '^[fdlbcps][^:]{3,}: /' "$K" | sed -E 's/^[^:]*: //' | sort -u)
+    N=$(echo "$DEGISEN" | grep -c / || true)
+    BEKLENMEYEN=$(echo "$DEGISEN" | grep -vE '^({{ aide_taban_beklenen_yollar | default(['/etc', '/usr', '/var/lib/rpm', '/boot', '/opt'] ) | map('regex_escape') | join('|') }})(/|$)' | grep / || true)
+    NB=$(echo "$BEKLENMEYEN" | grep -c / || true)
+    logger -t aide-taban "taban güncellendi: $N değişiklik (beklenmeyen yol: $NB) — kayıt $K"
+    echo "GUNCELLENDI rc=$rc degisiklik=$N beklenmeyen=$NB kayit=$K"
+    [ "$NB" -gt 0 ] && echo "$BEKLENMEYEN" | head -10 | sed 's/^/BEKLENMEYEN: /'
+    exit 0
+  environment:
+    BEKLEYEN_KABUL: "{{ 'evet' if (aide_taban_bekleyen_farki_kabul | default(false) | bool) else 'hayir' }}"
+  register: _aide_taban
+  # Tam dosya sistemi okuması aynı anda YALNIZ BİR sunucuda (eşzamanlı tam
+  # okuma ortak depolamada okuma/yazma sorunu üretir).
+  throttle: 1
+  changed_when: "'GUNCELLENDI' in _aide_taban.stdout"
+  when:
+    - sec_aide_enabled | default(true) | bool
+    - not ansible_check_mode
+
+- name: "UYARI — AIDE tabanına alınan beklenmeyen yol değişiklikleri (inceleyin)"
+  ansible.builtin.debug:
+    msg: "{{ _aide_taban.stdout_lines | select('match', '^(GUNCELLENDI|BEKLENMEYEN)') | list }}"
+  when:
+    - _aide_taban is defined
+    - _aide_taban.stdout is defined
+    - "'beklenmeyen=0' not in _aide_taban.stdout"
+    - "'GUNCELLENDI' in _aide_taban.stdout"
+
+- name: "UYARI — AIDE tabanı güncellenmedi: çözülmemiş gece farkı var (inceleyin)"
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: önceki gece taramasından kalan çözülmemiş fark var; taban GÜNCELLENMEDİ ve
+      bu koşunun değişiklikleri de tabana alınmadı. Farkı inceleyin (journalctl -t aide-check); meşruysa
+      ansible-playbook playbooks/23-aide-taban-guncelle.yml --limit {{ inventory_hostname }}
+  when:
+    - _aide_taban is defined
+    - _aide_taban.stdout is defined
+    - "'BEKLEYEN_FARK' in _aide_taban.stdout"

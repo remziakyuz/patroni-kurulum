@@ -1,0 +1,246 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# PMDA'ların Install scriptleri çalıştırılmadan ÖNCE konfigürasyon
+# dosyaları oluşturulur. Böylece Install, doğru ayarları okur.
+
+# ── PCP izleme rolü (yalnız PG düğümleri; primary yakınsar) ──────────
+# pcp_monitor: LOGIN + pg_monitor üyesi, CONNECTION LIMIT 3. Parola login
+# testi geçiyorsa hiçbir şey yapılmaz (idempotent, ikinci koşu changed=0).
+# pg_hba 'local all pcp_monitor scram-sha-256' satırı patroni rolünce
+# uygulanmış olmalıdır (01-patroni.yml).
+- name: PCP izleme rolü (pcp_monitor) — primary'de yakınsa
+  # Parola stdin'den, SQL'e psql \getenv ile: betik metni
+  # ve psql -c argümanı ps'te görünürdü; artık parola yalnız süreç
+  # ortamında (sahibine özel) ve :'pw' ile güvenle tırnaklanır.
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      IFS= read -r PCP_PW; export PCP_PW
+      [ "$(sudo -u postgres psql -XtAc 'SELECT pg_is_in_recovery()')" = "f" ] \
+        || {{ '{' }} echo "SKIP_REPLICA"; exit 0; {{ '}' }}
+      if PGPASSWORD="$PCP_PW" psql -U {{ pcp_monitor_user }} \
+           -h /var/run/postgresql -d postgres -XtAc "SELECT 1" >/dev/null 2>&1; then
+        echo "OK_NOCHANGE"; exit 0
+      fi
+      sudo -u postgres psql -XtAc \
+        "SELECT 1 FROM pg_roles WHERE rolname='{{ pcp_monitor_user }}'" | grep -q 1 \
+        || sudo -u postgres psql -Xc "CREATE ROLE {{ pcp_monitor_user }} LOGIN"
+      sudo --preserve-env=PCP_PW -u postgres psql -X -v ON_ERROR_STOP=1 <<'SQL'
+      \getenv pw PCP_PW
+      ALTER ROLE {{ pcp_monitor_user }} WITH LOGIN PASSWORD :'pw' CONNECTION LIMIT 3;
+      SQL
+      sudo -u postgres psql -Xc "GRANT pg_monitor TO {{ pcp_monitor_user }}"
+      echo "CONVERGED"
+    stdin: "{{ pcp_monitor_password }}"
+  register: _pcp_role
+  changed_when: "'CONVERGED' in _pcp_role.stdout"
+  no_log: true
+  when: "'patroni' in group_names"
+
+# ── PMDA yapılandırma YOLU ─────────────────────────────────
+# Paket /var/lib/pcp/pmdas/<pmda>/<dosya> yolunu /etc/pcp/<pmda>/<dosya>
+# %config(noreplace) dosyasına SEMBOLİK BAĞ olarak kurar (rpm -q --dump).
+# Eski görevler şablonu /var/lib yoluna yazıyordu: template modülü bağı
+# SIRADAN DOSYAYLA eziyordu; güvenlik yaması paketi güncelleyince rpm bağı
+# geri kurdu ve PMDA paket varsayılanını okudu — izleme ayarı sessizce
+# kayboldu (örnek: postgresql PMDA pcp_monitor yerine 'postgres' süper
+# kullanıcısıyla bağlandı; haproxy PMDA hiç veri alamadı). Artık yalnız
+# /etc'deki %config dosyası yazılır ve ezilmiş bağ onarılır.
+- name: Ezilmiş PMDA yapılandırma bağlarını onar (/var/lib → /etc)
+  ansible.builtin.shell: |
+    set -o pipefail
+    ONARILAN=""
+    for c in postgresql/pmdapostgresql.conf haproxy/haproxy.conf; do
+      l=/var/lib/pcp/pmdas/$c; e=/etc/pcp/$c
+      [ -e "$e" ] || continue
+      if [ -f "$l" ] && [ ! -L "$l" ]; then
+        rm -f "$l" && ln -s "../../../../../etc/pcp/$c" "$l" && ONARILAN="$ONARILAN $c"
+      fi
+    done
+    # Hiçbir PMDA tarafından okunmayan eski dosya (yanlış ad + yanlış bölüm)
+    [ -f /var/lib/pcp/pmdas/haproxy/pmdahaproxy.conf ] \
+      && rm -f /var/lib/pcp/pmdas/haproxy/pmdahaproxy.conf && ONARILAN="$ONARILAN pmdahaproxy.conf(silindi)"
+    echo "onarilan=${ONARILAN:- yok}"
+  register: _pmda_bag
+  changed_when: "'onarilan= yok' not in _pmda_bag.stdout"
+  notify: restart pmcd
+
+# ── PostgreSQL PMDA (yalnız DB) ───────────────────────────────────────
+- name: PostgreSQL PMDA yapılandırması (/etc/pcp/postgresql — %config)
+  ansible.builtin.template:
+    src: pmdapostgresql.conf.j2
+    dest: /etc/pcp/postgresql/pmdapostgresql.conf
+    owner: root
+    group: root
+    mode: "0640"
+  # İzleme rolü parolası içerir: --diff çıktısına basılmasın.
+  diff: false
+  # PMDA yapılandırmayı yalnız başlangıçta okur.
+  notify: restart pmcd
+  when: "'postgresql' in _pcp_pmda_istenen"
+
+# ── HAProxy PMDA (yalnız LB) ──────────────────────────────────────────
+- name: HAProxy PMDA yapılandırması (/etc/pcp/haproxy — %config, [pmda])
+  ansible.builtin.template:
+    src: pmdahaproxy.conf.j2
+    dest: /etc/pcp/haproxy/haproxy.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: restart pmcd
+  when: "'haproxy' in _pcp_pmda_istenen"
+
+# ── dbping PMDA: TASARIMDAN ÇIKARILDI ────────────────────
+# Kaldırma görevleri 03_enable_pmdas.yml'de.
+# ── logger / netcheck / statsd PMDA: TASARIMDAN ÇIKARILDI ─
+# Üçü de pmcd'ye hiç kaydolmamıştı ya da metriği arşive yazılmıyordu;
+# netcheck hedefi 8.8.8.8'di (lab/üretim ağında anlamsız), logger
+# /var/log/secure'u pmcd üzerinden yayınlayacaktı. Kalan yapılandırma
+# dosyaları paketleriyle birlikte kaldırılır (03_enable_pmdas.yml).
+
+# ── Kernel task_delayacct — hotproc iowait ön koşulu ─────────────────
+# RHEL 9'da varsayılan 0; o durumda /proc/<pid>/stat delayacct_blkio ve
+# dolayısıyla hotproc iowait predicate değişkeni HEP SIFIR kalır
+# (yük-testi kalibrasyonuyla doğrulandı).
+- name: kernel.task_delayacct etkinleştir (hotproc iowait için)
+  ansible.posix.sysctl:
+    name: kernel.task_delayacct
+    value: "1"
+    state: present
+    sysctl_file: /etc/sysctl.d/90-pcp-delayacct.conf
+    reload: true
+  when:
+    - pcp_hotproc_enabled | bool
+    - pcp_task_delayacct | bool
+
+- name: kernel.task_delayacct sysctl dosyasını kaldır (devre dışıysa)
+  ansible.builtin.file:
+    path: /etc/sysctl.d/90-pcp-delayacct.conf
+    state: absent
+  when: not (pcp_hotproc_enabled | bool and pcp_task_delayacct | bool)
+
+# ── hotproc (proc PMDA — yerleşik, dizin kontrolü gerekmez) ──────────
+# Predicate'i aşan prosesler hotproc.* ağacında per-process yayınlanır.
+# Dosya dünya-yazılabilir OLMAMALI: pmdaproc "global write permission,
+# ignoring" diyerek yapılandırmayı reddeder (binary'den doğrulandı).
+- name: hotproc predicate yapılandırması oluştur
+  ansible.builtin.template:
+    src: hotproc.conf.j2
+    dest: /var/lib/pcp/pmdas/proc/hotproc.conf
+    owner: root
+    group: root
+    mode: "0644"
+  when: pcp_hotproc_enabled | bool
+  notify: reload hotproc config
+
+# Devre dışı bırakılırsa dosya kaldırılır; bellekteki predicate bir
+# sonraki pmcd restart'ında temizlenir (reload boş dosya kabul etmez).
+- name: hotproc yapılandırmasını kaldır (devre dışıysa)
+  ansible.builtin.file:
+    path: /var/lib/pcp/pmdas/proc/hotproc.conf
+    state: absent
+  when: not (pcp_hotproc_enabled | bool)
+
+# ── proc PMDA tüm-erişim modu (-A) ───────────────────────────────────
+# pmlogger (pcp kullanıcısı) per-process metrikleri ancak -A ile görür;
+# aksi hâlde arşivde yalnızca pcp'nin kendi prosesleri olur. pmcd yalnızca
+# loopback dinlediğinden (PMCD_LOCAL=1) uzak-istemci riski yoktur.
+# regexp negatif lookahead: -A zaten varsa eşleşmez → idempotent.
+- name: proc PMDA satırına -A bayrağı ekle (pmcd.conf)
+  ansible.builtin.lineinfile:
+    path: /etc/pcp/pmcd/pmcd.conf
+    backrefs: true
+    regexp: '^(proc\s+.*pmdaproc(?!.*\s-A(\s|$)).*)$'
+    line: '\1 -A'
+  when: pcp_proc_all_access | bool
+  notify: restart pmcd
+
+- name: proc PMDA -A bayrağını kaldır (devre dışıysa)
+  ansible.builtin.lineinfile:
+    path: /etc/pcp/pmcd/pmcd.conf
+    backrefs: true
+    regexp: '^(proc\s+.*pmdaproc.*)\s-A(\s*)$'
+    line: '\1\2'
+  when: not (pcp_proc_all_access | bool)
+  notify: restart pmcd
+
+# ── hotproc refresh kalıcılığı — pmcd systemd drop-in ────────────────
+# hotproc.control.refresh yalnızca pmstore ile ayarlanabilir (dosya
+# direktifi yok — pmdaproc(1)) ve pmcd restart'ında PMDA varsayılanına
+# (10 sn) döner. Drop-in her pmcd başlangıcında değeri yeniden basar.
+# "-" öneki: PMDA henüz hazır değilse başlatmayı bozmaz.
+- name: pmcd drop-in dizini oluştur
+  ansible.builtin.file:
+    path: /etc/systemd/system/pmcd.service.d
+    state: directory
+    mode: "0755"
+  when: pcp_hotproc_enabled | bool
+
+- name: pmcd drop-in — hotproc refresh kalıcılığı
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/pmcd.service.d/90-hotproc-refresh.conf
+    mode: "0644"
+    content: |
+      # Ansible yönetimli (pcp_setup) — hotproc refresh {{ pcp_hotproc_refresh }}s
+      [Service]
+      ExecStartPost=-/bin/sh -c 'sleep 3; /usr/bin/pmstore hotproc.control.refresh {{ pcp_hotproc_refresh }}'
+  register: _hotproc_dropin
+  when: pcp_hotproc_enabled | bool
+
+- name: pmcd drop-in kaldır (hotproc devre dışıysa)
+  ansible.builtin.file:
+    path: /etc/systemd/system/pmcd.service.d/90-hotproc-refresh.conf
+    state: absent
+  register: _hotproc_dropin_removed
+  when: not (pcp_hotproc_enabled | bool)
+
+- name: systemd daemon-reload (pmcd drop-in değiştiyse)
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: (_hotproc_dropin is changed) or (_hotproc_dropin_removed is changed)
+
+# ── bcc PMDA ──────────────────────────────────────────────────────────
+# Gerçek config /etc/pcp/bcc/bcc.conf'tur; /var/lib/pcp/pmdas/bcc/bcc.conf
+# pakette buna symlink olarak gelir. Config değişirse pmcd restart gerekir
+# (pmdabcc yapılandırmayı yalnızca başlangıçta okur).
+- name: bcc PMDA dizini var mı?
+  ansible.builtin.stat:
+    path: /var/lib/pcp/pmdas/bcc
+  register: _bcc_pmda_dir
+
+- name: bcc PMDA yapılandırması oluştur
+  ansible.builtin.template:
+    src: bcc.conf.j2
+    dest: /etc/pcp/bcc/bcc.conf
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - "'bcc' in _pcp_pmda_istenen"
+    - _bcc_pmda_dir.stat.exists
+  notify: restart pmcd
+
+# ── openmetrics PMDA ──────────────────────────────────────────────────
+- name: openmetrics PMDA dizini var mı?
+  ansible.builtin.stat:
+    path: /var/lib/pcp/pmdas/openmetrics
+  register: _openmetrics_pmda_dir
+
+- name: openmetrics PMDA yapılandırma dizini oluştur
+  ansible.builtin.file:
+    path: /var/lib/pcp/pmdas/openmetrics/config.d
+    state: directory
+    mode: "0755"
+  when: _openmetrics_pmda_dir.stat.exists
+
+- name: openmetrics PMDA scrape hedeflerini oluştur
+  ansible.builtin.template:
+    src: openmetrics_targets.conf.j2
+    dest: /var/lib/pcp/pmdas/openmetrics/config.d/targets.conf
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - _openmetrics_pmda_dir.stat.exists
+    - pcp_openmetrics_targets | length > 0

@@ -1,0 +1,59 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  09-ipa-auth.yml — FreeIPA/IdM PAM/SSSD kimlik doğrulaması (OPT-IN)
+#
+#  ANA KURULUMA DAHİL DEĞİLDİR. Sistem (01→08) kurulup TEST edildikten
+#  SONRA, IPA entegrasyonu istendiğinde ELLE çalıştırılır. Varsayılan
+#  ipa_auth_enabled=false → yanlışlıkla çalıştırılırsa fail-fast eder.
+#
+#  Ne yapar:
+#    - PG düğümleri: PAM servisi + pg_hba IPA (pam) kuralının doğrulanması
+#      (kural 01-patroni.yml ile gelir) + lider düğümde IPA-eşlemeli
+#      rol/yetki provizyonu.
+#    - LB düğümleri: PgBouncer auth_type=hba (IPA=ldap, admin=scram).
+#
+#  Değişmez kural: postgres (superuser) ve replicator DAİMA yerel scram
+#  kalır — küme kendini kurtarması IPA'ya bağımlı olmaz.
+#
+#  KULLANIM (devreye alma — gerçek IPA hesap adlarını verin):
+#    1) vars.yml: ipa_auth_enabled: true
+#    2) ansible-playbook playbooks/01-patroni.yml   (pam kuralı pg_hba'ya girer)
+#    3) ansible-playbook playbooks/09-ipa-auth.yml
+#
+#  Yalnız bir tarafı sürmek için etiketler:
+#    --tags ipa_pg     (yalnız PostgreSQL düğümleri)
+#    --tags ipa_pgb    (yalnız PgBouncer/LB düğümleri)
+#
+#  Başka bir aktif Patroni kümesinde: envanteri o kümeye çevirip
+#  defaults'taki yolları/grup adlarını -e ile override edin.
+# =====================================================================
+
+# AIDE onaylı değişiklik aralığının başı (yalnız denetleyicide değişken)
+- name: AIDE onaylı değişiklik aralığı başlangıcı
+  ansible.builtin.import_playbook: ortak/aide-onay-baslangic.yml
+
+- name: "IPA auth — PostgreSQL düğümleri (pg_hba + PAM + rol provizyonu)"
+  hosts: patroni
+  become: false
+  gather_facts: false
+  tags: [ipa_auth, ipa_pg]
+  roles:
+    - ipa_auth
+
+- name: "IPA auth — PgBouncer/LB düğümleri (auth_hba + PAM)"
+  hosts: haproxy
+  become: false
+  gather_facts: false
+  tags: [ipa_auth, ipa_pgb]
+  roles:
+    - ipa_auth
+
+# Bu playbook /etc ya da /usr altını değiştirir; gece AIDE taraması
+# tabanı bu işarete göre ek okuma yapmadan günceller (playbooks/ortak/aide-onay-isareti.yml).
+- name: AIDE onaylı değişiklik işareti
+  ansible.builtin.import_playbook: ortak/aide-onay-isareti.yml
+  vars:
+    aide_onay_hedef: patroni:haproxy
+    aide_onay_kaynak: 09-ipa-auth

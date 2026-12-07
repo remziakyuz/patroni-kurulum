@@ -1,0 +1,148 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  18-etcd-geri-yukleme-tatbikati.yml — etcd SNAPSHOT GERİ YÜKLEME
+#
+#  Ne kanıtlar: elimizdeki snapshot GERÇEKTEN geri yüklenebilir ve
+#  içinde kümenin Patroni anahtarları vardır. "Yedek var" demek yetmez;
+#  yedeğin geri yüklendiği görülmelidir.
+#
+#  ÇALIŞAN KÜMEYE DOKUNMAZ: snapshot ayrı bir veri dizinine geri yüklenir
+#  ve YALNIZ 127.0.0.1 üzerinde geçici portlarda (22379/22380) tek üyelik
+#  bir etcd başlatılarak içeriği doğrulanır. Tatbikat sonunda süreç
+#  durdurulur, geçici dizin silinir.
+#
+#  NOT: etcd 3.7'de tüm üyeler yükseltildikten sonra ikili ile geri dönüş
+#  YOKTUR; kurtarma yolu tam olarak budur — bu yüzden tatbikat önemlidir.
+#
+#  Kullanım:
+#    ansible-playbook playbooks/18-etcd-geri-yukleme-tatbikati.yml
+#    ... -e etcd_tatbikat_hedef=patroni02.example.com
+# =====================================================================
+
+- name: etcd geri yükleme tatbikatı
+  hosts: "{{ etcd_tatbikat_hedef | default((groups['patroni'] | sort)[0]) }}"
+  gather_facts: false
+  tags: [etcd, tatbikat]
+  vars:
+    _dizin: /var/tmp/etcd-tatbikat
+    _cli_port: 22379
+    _peer_port: 22380
+    _uc_nokta: "{{ etcd_scheme }}://{{ node_cluster_ip }}:2379"
+    _tls_args: >-
+      {{ ('--cacert=' ~ tls_dir_etcd ~ '/ca.crt --cert=' ~ tls_dir_etcd
+          ~ '/server.crt --key=' ~ tls_dir_etcd ~ '/server.key')
+         if (infra_tls_enabled | default(true) | bool) else '' }}
+  tasks:
+    - name: Tatbikat dizinini hazırla (önceki kalıntı temizlenir)
+      ansible.builtin.file:
+        path: "{{ _dizin }}"
+        state: "{{ item }}"
+        mode: "0700"
+      loop: [absent, directory]
+
+    # Uç nokta ve TLS dosyaları ENVANTERDEN kurulur. Alias dosyasına
+    # güvenilmez: etkileşimsiz kabukta değişkenleri dışa vermiyor
+    # (uç nokta boş kalır ve snapshot düşer).
+    # 127.0.0.1 de KULLANILMAZ: sunucu sertifikası küme IP adresine
+    # düzenlenmiştir, loopback SAN eşleşmez.
+    # NOT: ETCDCTL_API değişkeni etcd 3.6+ ile KALDIRILMIŞTIR (v3 varsayılan).
+    - name: Snapshot al (canlı kümeden)
+      ansible.builtin.shell: |
+        set -o pipefail
+        timeout 60 etcdctl --endpoints="{{ _uc_nokta }}" {{ _tls_args }} \
+          snapshot save {{ _dizin }}/snapshot.db 2>&1 | tail -3
+      register: _snapshot
+      changed_when: true
+
+    - name: Snapshot bütünlüğü (etcdutl status)
+      ansible.builtin.shell: |
+        set -o pipefail
+        etcdutl snapshot status {{ _dizin }}/snapshot.db --write-out=table 2>&1
+      register: _status
+      changed_when: false
+
+    - name: Snapshot ayrı veri dizinine geri yükle
+      ansible.builtin.shell: |
+        set -o pipefail
+        etcdutl snapshot restore {{ _dizin }}/snapshot.db \
+          --name tatbikat \
+          --initial-cluster tatbikat=http://127.0.0.1:{{ _peer_port }} \
+          --initial-advertise-peer-urls http://127.0.0.1:{{ _peer_port }} \
+          --data-dir {{ _dizin }}/data 2>&1 | tail -3
+      register: _restore
+      changed_when: true
+
+    - name: Geri yüklenen veriyle geçici etcd başlat (yalnız 127.0.0.1)
+      ansible.builtin.shell: |
+        set -o pipefail
+        nohup etcd --name tatbikat \
+          --data-dir {{ _dizin }}/data \
+          --listen-client-urls http://127.0.0.1:{{ _cli_port }} \
+          --advertise-client-urls http://127.0.0.1:{{ _cli_port }} \
+          --listen-peer-urls http://127.0.0.1:{{ _peer_port }} \
+          --initial-cluster tatbikat=http://127.0.0.1:{{ _peer_port }} \
+          --initial-advertise-peer-urls http://127.0.0.1:{{ _peer_port }} \
+          > {{ _dizin }}/etcd.log 2>&1 &
+        echo $! > {{ _dizin }}/etcd.pid
+        for i in $(seq 1 30); do
+          etcdctl --endpoints=http://127.0.0.1:{{ _cli_port }} \
+            endpoint health >/dev/null 2>&1 && break
+          sleep 1
+        done
+        etcdctl --endpoints=http://127.0.0.1:{{ _cli_port }} endpoint health 2>&1
+      register: _gecici
+      changed_when: true
+
+    # NOT: `| head` + `set -o pipefail` = rc 141 (SIGPIPE): head erken
+    # kapanınca boru hattı "başarısız" sayılır. Çıktı önce değişkene
+    # alınır, kırpma sonra yapılır.
+    - name: Geri yüklenen veride Patroni anahtarlarını doğrula
+      ansible.builtin.shell: |
+        set -o pipefail
+        ANAHTARLAR=$(etcdctl --endpoints=http://127.0.0.1:{{ _cli_port }} \
+          get --prefix --keys-only /service/ 2>/dev/null | grep -c . || true)
+        echo "$ANAHTARLAR"
+        echo "---ornek---"
+        etcdctl --endpoints=http://127.0.0.1:{{ _cli_port }} \
+          get --prefix --keys-only /service/ 2>/dev/null \
+          | grep -v '^$' | sed -n '1,6p'
+      register: _anahtarlar
+      changed_when: false
+
+    # TEMİZLİK: pkill deseni KÖŞELİ PARANTEZLE yazılır — aksi hâlde desen
+    # komutun kendi satırıyla eşleşir ve kabuk kendini öldürür.
+    - name: Geçici etcd durdur ve tatbikat dizinini sil
+      ansible.builtin.shell: |
+        set -o pipefail
+        if [ -f {{ _dizin }}/etcd.pid ]; then
+          kill "$(cat {{ _dizin }}/etcd.pid)" 2>/dev/null || true
+        fi
+        pkill -f "[e]tcd --name tatbikat" 2>/dev/null || true
+        sleep 2
+        rm -rf {{ _dizin }}
+        exit 0
+      changed_when: true
+
+    - name: "HÜKÜM — snapshot geri yüklenebilir ve küme anahtarlarını içeriyor"
+      ansible.builtin.assert:
+        that:
+          - "'healthy' in _gecici.stdout"
+          - (_anahtarlar.stdout_lines | first | int) > 0
+        fail_msg: |
+          Geri yükleme tatbikatı BAŞARISIZ:
+          durum: {{ _gecici.stdout }}
+          anahtar sayısı: {{ _anahtarlar.stdout_lines | first | default('?') }}
+        success_msg: >-
+          Snapshot geri yüklendi, geçici etcd sağlıklı,
+          /service/ altında {{ _anahtarlar.stdout_lines | first }} anahtar bulundu.
+
+    - name: Tatbikat özeti
+      ansible.builtin.debug:
+        msg: |
+          === etcd GERİ YÜKLEME TATBİKATI ({{ inventory_hostname }}) ===
+          {{ _status.stdout }}
+          Geri yükleme: {{ _restore.stdout_lines | last | default('-') }}
+          Geçici küme : {{ _gecici.stdout | trim }}
+          Anahtarlar  : {{ _anahtarlar.stdout_lines | join(' | ') }}

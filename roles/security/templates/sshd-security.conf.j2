@@ -1,0 +1,110 @@
+# /etc/ssh/sshd_config.d/01-ha-security.conf
+# Patroni HA kümesi — SSH güvenlik yapılandırması
+# Ansible tarafından yönetilir — elle değiştirmeyin.
+# 01- öneki ZORUNLU: sshd her anahtar için ilk okunan değeri kullanır;
+# 04-ipa.conf ve 50-redhat.conf'tan önce okunmalıdır.
+# ──────────────────────────────────────────────────────────────────────
+
+# ── Kimlik Doğrulama ─────────────────────────────────────────────────
+
+# root girişine yalnızca key ile izin ver (Ansible'ın çalışması için)
+# "no" ile tamamen kapatılabilir ancak Ansible root key auth gerektirir
+PermitRootLogin {{ sec_ssh_permit_root_login }}
+
+# Parola ile giriş yasak — yalnızca key authentication
+PasswordAuthentication {{ sec_ssh_password_auth }}
+
+# Boş parola ile giriş yasak
+PermitEmptyPasswords no
+
+# Keyboard-interactive (PAM üzerinden parola) — PasswordAuthentication no
+# tek başına yetmez: PAM bu yoldan parola sorar. Key zorunlu olduğundan kapat.
+# (ChallengeResponseAuthentication bunun eski adıdır.)
+KbdInteractiveAuthentication {{ sec_ssh_kbd_interactive_auth }}
+
+# Kerberos ve GSSAPI ile giriş — IPA kullanıcılarına Kerberos SSO ile SSH
+# gerekiyorsa sec_ssh_gssapi_auth: "yes" yapılır.
+KerberosAuthentication no
+GSSAPIAuthentication {{ sec_ssh_gssapi_auth }}
+
+# Maksimum kimlik doğrulama denemesi
+MaxAuthTries {{ sec_ssh_max_auth_tries }}
+
+# Kimlik doğrulama için verilen süre (saniye)
+LoginGraceTime {{ sec_ssh_login_grace_time }}
+
+# ── Oturum Limitleri ─────────────────────────────────────────────────
+
+# Tek TCP bağlantısı üzerindeki maksimum oturum sayısı
+MaxSessions {{ sec_ssh_max_sessions }}
+
+# Kimlik doğrulanmamış eş zamanlı bağlantı limiti
+# format: başlangıç:oran%:tam_limit
+# 10 bağlantı sonrası %30 oranında ret; 20 bağlantıdan sonra tam ret
+MaxStartups 10:30:20
+
+# ── İnaktivite Yönetimi ──────────────────────────────────────────────
+
+# Sunucu → istemci alive mesajı aralığı (saniye)
+ClientAliveInterval {{ sec_ssh_client_alive_interval }}
+
+# Bu kadar yanıt gelmezse bağlantıyı kes
+ClientAliveCountMax {{ sec_ssh_client_alive_count_max }}
+
+# ── Güvenli Şifreleme Algoritmaları ──────────────────────────────────
+# Zayıf ve kırılmış algoritmalar (MD5, SHA1, DES, Arcfour) çıkarıldı.
+# Bu satırlar 50-redhat.conf'un crypto-policies Include'undan ÖNCE okunduğu
+# için sistem politikasını SSH sunucusu özelinde daraltır.
+
+# Anahtar değişimi: X25519 ve SHA-256/512 tabanlı
+KexAlgorithms {{ sec_ssh_kex_algorithms }}
+
+# Simetrik şifreleme: ChaCha20 ve AES-GCM (authenticated encryption)
+Ciphers {{ sec_ssh_ciphers }}
+
+# MAC algoritmaları: -etm varyantları tercih edilir (encrypt-then-MAC)
+MACs {{ sec_ssh_macs }}
+
+# Host key algoritması: ED25519 ve RSA-SHA2 önce gelir
+HostKeyAlgorithms {{ sec_ssh_hostkey_algorithms }}
+
+# ── Özellik Kısıtlamaları ────────────────────────────────────────────
+
+# X11 forwarding kapat (grafik uygulama iletimi risk oluşturabilir)
+X11Forwarding {{ sec_ssh_x11_forwarding }}
+
+# TCP forwarding kapat (tünel saldırısına karşı)
+AllowTcpForwarding {{ sec_ssh_allow_tcp_forwarding }}
+
+# Agent forwarding kapat
+AllowAgentForwarding no
+
+# StreamLocal forwarding kapat
+AllowStreamLocalForwarding no
+
+# Tünel (tun/tap) desteği kapat
+PermitTunnel no
+
+# Banner — girişi bilgi ifşası etme
+Banner none
+
+# Son giriş bilgisini gösterme
+PrintLastLog no
+
+# MOTD kapat (hassas sistem bilgisi içerebilir)
+PrintMotd no
+
+# TCP keepalive sysctl seviyesinde ayarlı; SSH seviyesinde de aç
+TCPKeepAlive yes
+
+# Compression — kurulu bağlantıda compression saldırısına karşı kapat
+Compression no
+
+# ── Loglama ──────────────────────────────────────────────────────────
+# VERBOSE: kimlik doğrulama yöntemini loglar (audit için önemli)
+LogLevel VERBOSE
+# AUTHPRIV: RHEL rsyslog'u authpriv'i /var/log/secure'a, auth'u
+# /var/log/messages'a yazar. Bu dosya artık 50-redhat.conf'tan ÖNCE
+# okunduğu için buradaki değer kazanır; AUTH yazmak sshd kayıtlarını
+# secure'dan çıkarıyordu (infra_health başarısız giriş sayımı 0'a düşer).
+SyslogFacility {{ sec_ssh_syslog_facility }}

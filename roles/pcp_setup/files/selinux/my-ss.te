@@ -1,0 +1,8 @@
+module my-ss 1.3;
+
+require {
+    type pcp_pmcd_t;
+    class netlink_tcpdiag_socket { bind create getattr nlmsg_read setopt };
+}
+
+allow pcp_pmcd_t self:netlink_tcpdiag_socket { bind create getattr nlmsg_read setopt };

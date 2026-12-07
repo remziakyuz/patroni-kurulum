@@ -1,0 +1,191 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  19-yama-dugum.yml — TEK düğümde kontrollü güvenlik yaması
+#  (19-kontrollu-yama.yml'den serial: 1 play'lerde import edilir)
+#
+#  Sıra: ön durum kaydı → güvenlik yamaları → seri sabitleme teyidi →
+#        gerekiyorsa reboot → çekirdek komut satırı korunmuş mu
+# =====================================================================
+
+- name: Yama öncesi durum (çekirdek + komut satırı)
+  ansible.builtin.shell: |
+    set -o pipefail
+    echo "KERNEL=$(uname -r)"
+    echo "CMDLINE=$(tr ' ' '\n' < /proc/cmdline | grep -vE '^(BOOT_IMAGE|initrd)=' | sort | tr '\n' ' ')"
+  register: _yama_once
+  changed_when: false
+  check_mode: false   # salt okunur yoklama (--check'te de koşar)
+
+# Bileşen (yığın) paketleri OS yamasından dışlanır (vars.yml
+# yama_yigin_haric); çağıran play ek dışlama verebilir (_yama_haric).
+- name: Yamadan dışlanan paket desenleri
+  ansible.builtin.set_fact:
+    _yama_haric_tum: "{{ ((yama_yigin_haric | default([])) + (_yama_haric | default([]))) | unique }}"
+
+# Depo hatası/zaman aşımı "0 yama" SAYILMAZ (aksi hâlde yama sessizce
+# atlanır ve özet yanlış olur): dnf başarısızsa görev düşer.
+# Çıktı: 1. satır uygulanacak (dışlama sonrası), 2. satır yığına kalan
+# (dışlanan paketlerin bekleyen güvenlik yaması; bileşen güncellemesini bekler).
+# YÜK: düğüm başına iki 'dnf updateinfo' (DB düğümünde play'deki karar
+# görevi ile üç). İlki depo üst verisini gerekirse indirir, sonrakiler aynı
+# önbelleği okur (yerel CPU, saniyeler). Etkisi ÖLÇÜLMEDİ; küme içinde seri,
+# kümeler arası dalga ile (2000 VM'de aynı anda dalga genişliği kadar düğüm).
+- name: Bekleyen güvenlik yaması sayısı
+  ansible.builtin.shell: |
+    set -eo pipefail
+    set -f   # desenler (patroni* ...) kabukta dosya adına genişlemesin
+    EX=(); for p in $YAMA_HARIC; do EX+=("--exclude=$p"); done
+    TUM=$(timeout 180 dnf -q updateinfo list security | { grep -c '/' || true; })
+    UYG=$(timeout 180 dnf -q updateinfo list security "${EX[@]}" | { grep -c '/' || true; })
+    echo "$UYG"
+    echo $(( TUM - UYG ))
+  environment:
+    YAMA_HARIC: "{{ _yama_haric_tum | join(' ') }}"
+  register: _yama_bekleyen
+  changed_when: false
+  check_mode: false   # salt okunur yoklama (--check'te de koşar)
+
+- name: Güvenlik yamalarını uygula (yalnız --security, yığın hariç)
+  ansible.builtin.dnf:
+    name: "*"
+    state: latest
+    security: true
+    update_only: true
+    exclude: "{{ _yama_haric_tum }}"
+  register: _yama_dnf
+  when: (_yama_bekleyen.stdout_lines[0] | int) > 0
+
+# Seri sabitlemesi kurulum anında pkg_spec ile uygulanır; bir güvenlik
+# yaması kritik bileşeni başka seriye taşırsa küme SESSİZCE farklı yığına
+# geçmiş olur. Yamadan sonra seri teyidi zorunludur (PKG-01 ile aynı mantık).
+- name: Kritik paket serileri yamadan sonra da beklenenle aynı
+  ansible.builtin.shell: |
+    set -o pipefail
+    ver=$(rpm -q "$PKG" 2>/dev/null | grep -vi 'not installed' | sort -V | tail -1 \
+          | sed -e "s/^$PKG-//" -e 's/^[0-9]*://' -e 's/-.*$//')
+    n=$(( $(echo "$WANT" | grep -o '[.]' | wc -l) + 1 ))
+    got=$(echo "$ver" | cut -d. -f1-"$n")
+    [ "$got" = "$WANT" ] && echo "$PKG=$ver OK" || { echo "SERI-KAYDI $PKG=$ver beklenen=$WANT"; exit 2; }
+  environment:
+    PKG: "{{ item.pkg }}"
+    WANT: "{{ item.major }}"
+  loop: "{{ expected_pkg_major_versions }}"
+  loop_control:
+    label: "{{ item.pkg }}"
+  when: inventory_hostname in (groups[item.group] | default([]))
+  changed_when: false
+
+- name: Yeniden başlatma gerekiyor mu (needs-restarting -r)
+  ansible.builtin.command: needs-restarting -r
+  register: _yama_nr
+  changed_when: false
+  check_mode: false   # salt okunur yoklama (--check'te de koşar)
+  failed_when: _yama_nr.rc not in [0, 1]
+
+# Reboot gerekmese de güncellenen kütüphaneyi (ör. openssl-libs) eski
+# kopyasıyla kullanan servisler olabilir; otomatik yeniden başlatılmaz
+# (lider/VIP kesintisi) - bakım zaman dilimi için UYARI olarak raporlanır.
+# YÜK UYARISI: 'needs-restarting -s' her sürecin /proc/<pid>/smaps
+# dosyasını okur (dnf-plugins-core 4.3.0 kodunda doğrulandı): büyük bellekli
+# süreçlerde (PostgreSQL) mmap_lock + sayfa tablosu dolaşımı; etkisi
+# ÖLÇÜLMEDİ. Varsayılan kapalı (yama_servis_taramasi); DB düğümünde hiç koşmaz.
+- name: Eski kütüphane kullanan servisler (reboot yoksa; tarama açıksa, DB hariç)
+  ansible.builtin.command: needs-restarting -s   # T15-istisna: yama_servis_taramasi ile kapılı, DB düğümünde koşmaz
+  register: _yama_ns
+  changed_when: false
+  check_mode: false   # salt okunur yoklama (--check'te de koşar)
+  failed_when: false
+  when:
+    - _yama_nr.rc == 0
+    - yama_servis_taramasi | default(false) | bool
+    - inventory_hostname not in (groups['patroni'] | default([]))
+
+- name: UYARI — yeniden başlatılması gereken servisler
+  ansible.builtin.debug:
+    msg: "Bakım zaman diliminde yeniden başlatın: {{ _yama_ns.stdout_lines | join(', ') }}"
+  when:
+    - _yama_nr.rc == 0
+    - (_yama_ns.stdout_lines | default([])) | length > 0
+
+- name: UYARI - paket güncellendi, servis taraması yapılmadı
+  ansible.builtin.debug:
+    msg: >-
+      Güncellenen kütüphaneler, onları kullanan süreçler yeniden başlayana kadar
+      devreye girmez. Eski kütüphane kullanan servis taraması (smaps okur) bu
+      düğümde yapılmadı. Gerekirse yeniden başlatmayı küme sırasıyla planlayın.
+  when:
+    - not ansible_check_mode   # --check'te dnf 'changed' der ama kurmaz
+    - _yama_nr.rc == 0
+    - _yama_dnf is changed
+    - _yama_ns is skipped
+
+- name: Düğümü yeniden başlat (yalnız gerekiyorsa)
+  ansible.builtin.reboot:
+    # Yeniden başlatma birkaç saniye sonraya, systemd zamanlayıcısına devredilir:
+    # komut hemen döner. Doğrudan 'shutdown -r 0', sudo use_pty (PCI-DSS imajı)
+    # altında oturumu komut dönmeden kesebiliyor -> modül "Reboot command failed:
+    # Shared connection closed" ile düşüyordu, düğüm ise yeniden başlamıştı.
+    # Modül açılış zamanının değişmesini bekler.
+    # --no-wall ZORUNLU: yayın iletisi ("The system will reboot now!")
+    # sudo use_pty terminaline düşüp boot_id okumasının önüne eklenir; modül
+    # değişen çıktıyı "açılış kimliği değişti" sayıp yeniden başlatma OLMADAN
+    # başarı döner, sonraki görev kapanan düğüme çarpar.
+    reboot_command: "systemd-run --on-active={{ reboot_gecikme_sn | default(5) }} /usr/bin/systemctl --no-wall reboot"
+    # Kapanış (TimeoutStopSec) + açılış payı.
+    reboot_timeout: "{{ [900, (patroni_timeout_stop_sec | int) + 600] | max }}"
+    post_reboot_delay: 10
+    msg: "19-kontrollu-yama: guvenlik yamasi sonrasi yeniden baslatma"
+  when:
+    - _yama_nr.rc == 1
+    - not (_yama_reboot_yok | default(false) | bool)
+
+- name: "UYARI - yeniden başlatma gerekiyor ama yapılmadı"
+  ansible.builtin.debug:
+    msg: "Yeniden başlatma gerekiyor ama yapılmadı: {{ _yama_reboot_neden }}"
+  when:
+    - _yama_nr.rc == 1
+    - _yama_reboot_yok | default(false) | bool
+
+- name: Yama sonrası durum
+  ansible.builtin.shell: |
+    set -o pipefail
+    echo "KERNEL=$(uname -r)"
+    echo "CMDLINE=$(tr ' ' '\n' < /proc/cmdline | grep -vE '^(BOOT_IMAGE|initrd)=' | sort | tr '\n' ' ')"
+  register: _yama_sonra
+  changed_when: false
+  check_mode: false   # salt okunur yoklama (--check'te de koşar)
+
+# Kurulumun çekirdek parametreleri (ör. MGLRU/PSI, crashkernel) yeni
+# çekirdek girdisine taşınmazsa ayar SESSİZCE kaybolur — komut satırı
+# (BOOT_IMAGE hariç) yamadan önceki ile aynı olmalı.
+- name: Çekirdek komut satırı korundu
+  ansible.builtin.assert:
+    that:
+      - (_yama_once.stdout_lines | select('match', '^CMDLINE=') | first)
+        == (_yama_sonra.stdout_lines | select('match', '^CMDLINE=') | first)
+    fail_msg: >-
+      ÇEKİRDEK KOMUT SATIRI DEĞİŞTİ — kurulum parametreleri yeni çekirdekte
+      yok. Önce: {{ _yama_once.stdout_lines | select('match', '^CMDLINE=') | first }}
+      Sonra: {{ _yama_sonra.stdout_lines | select('match', '^CMDLINE=') | first }}
+      (grubby --info=ALL ile inceleyin; kernel_tune rolünü yeniden koşun)
+    quiet: true
+
+- name: Düğüm yama özeti
+  ansible.builtin.set_fact:
+    _yama_ozet: >-
+      {{ inventory_hostname }}: {{ _yama_bekleyen.stdout_lines[0] }} güvenlik yaması;
+      yığına kalan {{ _yama_bekleyen.stdout_lines[1] }} (bileşen güncellemesi bekler);
+      {{ (_yama_once.stdout_lines | first) | replace('KERNEL=', '') }} →
+      {{ (_yama_sonra.stdout_lines | first) | replace('KERNEL=', '') }};
+      reboot={{ 'evet' if _yama_nr.rc == 1 else 'hayır' }}
+
+# Yama sonrası izleme kapısı ve AIDE taban çizgisi: paket
+# güncellemesi PCP ayarını bozabilir ve AIDE'ye meşru değişikliği
+# alarm olarak gösterir.
+- name: Yama sonrası PCP izleme kapısı
+  ansible.builtin.import_tasks: pcp-kapi.yml
+
+- name: Yama sonrası AIDE taban çizgisi
+  ansible.builtin.import_tasks: aide-taban-guncelle.yml

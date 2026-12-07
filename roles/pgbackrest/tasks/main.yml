@@ -1,0 +1,31 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  pgbackrest — ana dispatch
+#  backup grubu → repo host kurulumu; patroni grubu → istemci kurulumu.
+#  backup_enabled=false iken rol hiçbir şey yapmaz (yedeksiz mimari).
+# =====================================================================
+
+- name: Yedekleme devre dışı (inventory'de backup grubu yok)
+  ansible.builtin.debug:
+    msg: >-
+      backup_enabled=false — pgBackRest kurulmuyor; mimari yedeksiz
+      yapılandırılıyor. Etkinleştirmek için inventory'e 'backup' grubu ekleyin
+      (bkz. docs/tr/yedekleme-pgbackrest-plani.md §4).
+  when: not backup_enabled | bool
+  run_once: true
+
+# NOT: certs.yml, repo_host/client içinden paket+kullanıcı oluştuktan SONRA
+# çağrılır (sertifika grubu ancak o zaman mevcuttur).
+- name: Repo host kurulumu
+  ansible.builtin.include_tasks: repo_host.yml
+  when:
+    - backup_enabled | bool
+    - inventory_hostname in groups.get('backup', [])
+
+- name: PG düğümü istemci kurulumu
+  ansible.builtin.include_tasks: client.yml
+  when:
+    - backup_enabled | bool
+    - inventory_hostname in groups.get('patroni', [])

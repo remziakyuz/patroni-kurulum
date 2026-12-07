@@ -1,0 +1,258 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  common  —  sistem hazırlığı (x86_64 RHEL 9 / aarch64 OEL 9)  — v1.0
+# =====================================================================
+
+# Saat dilimi hizası 'timezone' rolüne taşındı — tüm düğüm
+# tipleri (patroni + haproxy + backup) aynı rolü kullanır; 01-patroni bu
+# rolü common'dan önce çalıştırır.
+
+# --- Zaman senkronu (chrony) -----------------------------------------
+# 'chrony' rolüne taşındı — tüm düğüm tipleri (patroni +
+# haproxy + backup) aynı rolü kullanır; LB'ler common almadığından RHEL
+# varsayılan pool ile kalmış, haproxy01 hiç eşitlenememişti.
+- name: Zaman senkronu (chrony rolü)
+  ansible.builtin.include_role:
+    name: chrony
+
+# --- Ad çözümleme (DNS) ----------------------------------------------
+# resolver rolü: dns_servers → public arayüzün NM bağlantısı;
+# tüm düğüm tipleri aynı rolü alır (02-haproxy ve 08-backup da çağırır).
+- name: Ad çözümleme (resolver rolü)
+  ansible.builtin.include_role:
+    name: resolver
+
+# --- /etc/hosts kayıtları -------------------------------------------
+- name: /etc/hosts — küme düğümleri
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "# {mark} PATRONI CLUSTER"
+    block: |
+      {% for n in nodes %}
+      {% set _fqdn = n.name if '.' in n.name else n.name ~ '.' ~ domain_suffix %}
+      {% set _short = n.name.split('.')[0] %}
+      {{ n.public_ip }}  {{ _fqdn }}  {{ _short }}
+      {{ n.cluster_ip }}  {{ _short }}-clu
+      {% endfor %}
+
+# --- Gerekli araçlar -------------------------------------------------
+- name: dnf-plugins-core kur (config-manager için)
+  ansible.builtin.dnf:
+    name: dnf-plugins-core
+    state: present
+
+# --- PGDG + EPEL depoları — yalnız GEREKİYORSA (setup_repos: auto) ---
+# Satellite kayıtlı sunucularda paketler Satellite depolarından gelir;
+# repo_setup rolü 'auto' modda önce mevcut depoları yoklar, aşağıdaki
+# paketlerin tümü sağlanabiliyorsa hiçbir harici depo kurmaz.
+- name: Depoları gerekiyorsa kur (repo_setup — setup_repos kararı)
+  ansible.builtin.include_role:
+    name: repo_setup
+  vars:
+    repo_setup_pgdg: true
+    repo_setup_pgdg_extras: true
+    repo_setup_epel: true
+    # pgbackrest yedekli modda BU rolde kurulur (aşağıda) → yoklamaya dahil;
+    # bağımlılığı libssh2 EPEL'den gelir (Satellite görünümünde
+    # EPEL yokken "nothing provides libssh2" ile düşmüştü).
+    # Sıra: pgdgNN (server, contrib) · pgdg-rhel9-extras (patroni, etcd) · EPEL (watchdog)
+    repo_probe_packages: >-
+      {{ ['postgresql' ~ postgres_version ~ '-server',
+          'postgresql' ~ postgres_version ~ '-contrib',
+          'patroni', 'patroni-etcd', 'etcd', 'watchdog']
+         + (['pgbackrest'] if (backup_enabled | default(false) | bool) else []) }}
+
+# Depo kurulumu atlansa da gerekir: AppStream postgresql modülü PGDG/
+# Satellite paketlerini gölgelemesin.
+- name: Builtin postgresql modülünü kapat
+  ansible.builtin.command: dnf -qy module disable postgresql
+  changed_when: false
+  failed_when: false
+
+# --- Paketler --------------------------------------------------------
+# SÜRÜM SABİTLEME: çıplak paket adı dnf'e "repodaki en yeni"
+# demektir. PGDG etcd 3.7.x yayınlayınca taze kurulum DOĞRULANMAMIŞ ana
+# sürümü kuracaktı (preflight yakaladı). pkg_version_pins'te listeli
+# paketler 'ad-sürüm*' biçimine çevrilir → kurulum her zaman doğrulanmış
+# ana sürümü kurar. Listede olmayan paketler eskisi gibi çıplak geçer.
+- name: Kurulacak paket listesi (sürüm sabitlemeleri uygulanmış)
+  ansible.builtin.set_fact:
+    _common_pkg_list: >-
+      {%- set cikti = [] -%}
+      {%- for p in _common_pkgs_ham -%}
+      {%-   set _ = cikti.append((pkg_spec | default({}))[p] | default(p)) -%}
+      {%- endfor -%}
+      {{ cikti }}
+  vars:
+    _common_pkgs_ham:
+      - "postgresql{{ postgres_version }}-server"
+      - "postgresql{{ postgres_version }}-contrib"
+      - patroni
+      - patroni-etcd
+      - etcd
+      - python3-psycopg2
+      - python3-requests
+      - python3-pyyaml                  # etcd.conf validate (sistem python3) — base image'e bağlı kalma
+      - lvm2
+      - xfsprogs
+      - policycoreutils-python-utils
+      - checkpolicy                    # checkmodule için (custom policy module)
+      - watchdog
+      - sysstat                        # iostat — infra-health I/O metrikleri için
+
+- name: PostgreSQL + Patroni + etcd + sistem araçları
+  ansible.builtin.dnf:
+    name: "{{ _common_pkg_list }}"
+    state: present
+
+# pgaudit (opsiyonel): oturum denetimi eklentisi.
+# Etkinleştirme patroni.yml.j2'de shared_preload_libraries + pgaudit.log
+# ile yapılır (pg_pgaudit_enabled — vars.yml BÖLÜM E Güvenlik).
+- name: pgaudit eklenti paketi (pg_pgaudit_enabled)
+  ansible.builtin.dnf:
+    name: "pgaudit_{{ postgres_version }}"
+    state: present
+  when: pg_pgaudit_enabled | default(false) | bool
+
+# KRİTİK: pgBackRest BINARY'si replika bootstrap'ında
+# 01-patroni'de HAZIR olmalıdır. Yedekli modda patroni.yml'e
+# 'restore_command: pgbackrest archive-get' yazılır; replika basebackup ile
+# ayağa kalkıp recovery'de timeline history dosyasını bu komutla çeker.
+# pgbackrest paketi eskiden yalnız 08-backup'ta kuruluyordu (01'den SONRA) →
+# binary yokken restore_command "command not found" (exit 127) döner →
+# PostgreSQL startup FATAL → postmaster crash → Patroni retry döngüsü;
+# 01→02→08 arası (dakikalar) replikalar 'start failed' kalıyordu (yakınsama
+# kapısı 10 dk bekliyordu). Binary VARKEN archive-get 'WAL yok' için exit 1
+# (graceful) döner → PG streaming'e geçer, crash YOK. (Repo config/stanza 08'de
+# yazılır; ilk bootstrap için binary'nin VARLIĞI yeterlidir.)
+- name: pgBackRest istemci paketi (backup_enabled — replika restore_command için)
+  ansible.builtin.dnf:
+    name: "{{ (pkg_spec | default({})).pgbackrest | default('pgbackrest') }}"
+    state: present
+  when: backup_enabled | default(false) | bool
+
+# --- Firewalld -------------------------------------------------------
+- name: firewalld başlat ve etkinleştir
+  ansible.builtin.service:
+    name: firewalld
+    state: started
+    enabled: true
+
+- name: Gerekli portları aç (bölümleme KAPALIYKEN — eski davranış)
+  ansible.posix.firewalld:
+    port: "{{ item }}"
+    permanent: true
+    immediate: true
+    state: enabled
+  loop:
+    - 5432/tcp     # PostgreSQL
+    - 8008/tcp     # Patroni REST API
+    - 2379/tcp     # etcd client
+    - 2380/tcp     # etcd peer
+  when: not (fw_segmentation_enabled | bool)
+  tags: [fw_bolum]
+
+# import (statik): --tags fw_bolum ile yalnız bu bölüm koşturulabilir.
+- name: Güvenlik duvarı bölümlemesi (küme zonu + kaynak kısıtları)
+  ansible.builtin.import_tasks: firewall_zones.yml
+  when: fw_segmentation_enabled | bool
+  tags: [fw_bolum]
+
+# --- SELinux ---------------------------------------------------------
+- name: SELinux — Patroni REST API portu (8008) etiketle
+  community.general.seport:
+    ports: 8008
+    proto: tcp
+    setype: http_port_t
+    state: present
+
+- name: /etc/selinux/targeted/local dizini
+  ansible.builtin.file:
+    path: /etc/selinux/targeted/local
+    state: directory
+    mode: "0755"
+
+# ── rhsmcertd-gpg modülü ─────────────────────────────────────────────
+# RHSM daemon'u (rhsmcertd_t) dnf GPG doğrulaması sırasında
+# gpg_agent_exec_t:file execute iznine ihtiyaç duyar; varsayılan
+# policy bunu reddeder.
+- name: rhsmcertd-gpg SELinux policy — .te dosyası (kalıcı konum)
+  ansible.builtin.copy:
+    dest: /etc/selinux/targeted/local/rhsmcertd-gpg.te
+    content: |
+      module rhsmcertd-gpg 1.0;
+
+      require {
+          type rhsmcertd_t;
+          type gpg_agent_exec_t;
+          class file execute;
+      }
+
+      #============= rhsmcertd_t ==============
+      allow rhsmcertd_t gpg_agent_exec_t:file execute;
+    mode: "0644"
+  register: _rhsmcertd_te
+
+- name: rhsmcertd-gpg — yüklü mü kontrol et
+  ansible.builtin.shell: |
+      set -o pipefail
+      semodule -l | grep -qE "^rhsmcertd-gpg\b"
+  register: _rhsmcertd_installed
+  changed_when: false
+  failed_when: false
+
+- name: rhsmcertd-gpg SELinux policy — derle ve kur
+  ansible.builtin.shell: |
+    # Geçici dizin mktemp ile: /tmp/<sabit ad> root kabuğunda öngörülebilirdir;
+    # set -e olmadan saldırganın .pp dosyası kurulabilirdi.
+    set -euo pipefail
+    d=$(mktemp -d)
+    trap 'rm -rf "$d"' EXIT
+    checkmodule -M -m -o "$d/rhsmcertd-gpg.mod" /etc/selinux/targeted/local/rhsmcertd-gpg.te
+    semodule_package -o "$d/rhsmcertd-gpg.pp" -m "$d/rhsmcertd-gpg.mod"
+    semodule -X 300 -i "$d/rhsmcertd-gpg.pp"
+  when: _rhsmcertd_installed.rc != 0 or _rhsmcertd_te.changed
+  changed_when: true
+
+# --- tmpfiles.d — /var/run/postgresql RHEL/OEL 9'da tmpfs'tedir ----
+- name: tmpfiles.d — /var/run/postgresql kalıcı kıl
+  ansible.builtin.copy:
+    dest: /etc/tmpfiles.d/postgresql.conf
+    content: "d /var/run/postgresql 0755 postgres postgres -\n"
+    mode: "0644"
+
+- name: tmpfiles.d — şimdiki oturum için dizini oluştur
+  ansible.builtin.command: systemd-tmpfiles --create /etc/tmpfiles.d/postgresql.conf
+  changed_when: false
+
+# --- Watchdog (softdog) ---------------------------------------------
+- name: softdog kernel modülünü yükle
+  community.general.modprobe:
+    name: softdog
+    state: present
+
+- name: softdog — önyükleme kalıcılığı
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/softdog.conf
+    content: "softdog\n"
+    mode: "0644"
+
+# Device node sahipliği reboot'ta sıfırlanır — udev kuralı kalıcılık sağlar
+# (yalnızca çalışan sistemde chown yapılırsa reboot sonrası Patroni
+#  watchdog'a erişemez).
+- name: /dev/watchdog — udev kuralı (reboot kalıcılığı)
+  ansible.builtin.copy:
+    dest: /etc/udev/rules.d/60-watchdog-postgres.rules
+    content: |
+      KERNEL=="watchdog", OWNER="postgres", GROUP="postgres", MODE="0600"
+      KERNEL=="watchdog[0-9]*", OWNER="postgres", GROUP="postgres", MODE="0600"
+    mode: "0644"
+
+- name: /dev/watchdog — postgres kullanıcısına erişim (çalışan sistem)
+  ansible.builtin.file:
+    path: /dev/watchdog
+    owner: postgres
+    group: postgres
+  failed_when: false

@@ -1,0 +1,8 @@
+#%PAM-1.0
+# {{ ansible_managed }}
+# ipa_auth: PostgreSQL için özel PAM servisi (pg_hba pamservice={{ ipa_auth_pam_service_pg }}).
+# password-auth, IPA'ya kayıtlı host'ta pam_sss'i içerir (authselect 'sssd'
+# profili) → doğrulama IdM'de yapılır, SSSD önbelleğiyle offline dayanıklılık.
+# 'account' aşaması IPA HBAC kurallarını uygular (host bazlı erişim denetimi).
+auth       required     pam_sss.so
+account    required     pam_sss.so

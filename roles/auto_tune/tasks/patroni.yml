@@ -1,0 +1,589 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  auto_tune — PostgreSQL node hesaplamalar
+#
+#  Tüm hesaplamalar Ansible fact'lerinden (ansible_memtotal_mb,
+#  ansible_processor_vcpus) türetilir; tek satırlık comment formüller
+#  raporda ve debug çıktısında gösterilir.
+# =====================================================================
+
+# ── 1. Donanım bilgisi ───────────────────────────────────────────────
+
+# KÜME GENELİ DEĞER = EN KÜÇÜK DÜĞÜM. Buradaki hesapların çoğu DCS'e yazılır ve
+# kümenin BÜTÜN üyelerinde aynı değerle geçerlidir (shared_buffers, wal_buffers,
+# effective_cache_size, maintenance_work_mem, işçi sayıları, WAL boyutları).
+# Hesap her düğümde kendi donanımından yapılırsa düğümler özdeş olmadığında
+# sonuç, kümeyi hangi düğümün başlattığına bağlı kalır. Lab vakası (sıfırdan
+# kurulum): düğümler 15732 / 15732 / 16059 MB idi; kümeyi 16059 MB'lik düğüm
+# başlattı ve DCS'e shared_buffers=4014MB yazdı, 10-dcs kuru koşusu ise başka
+# düğümün dosyasıyla (3933MB) karşılaştırıp 4 fark bildirdi. Aynı envanterle
+# önceki kurulumda kümeyi 15732 MB'lik düğüm başlatmış, fark çıkmamıştı.
+# En küçük düğüm esas alınır: değer hiçbir üyede belleği aşmaz ve sonuç
+# kümeyi kimin başlattığından bağımsızdır.
+# Koşu --limit ile daraltılmışsa ölçülmemiş küme üyelerinin donanımı burada
+# okunur (yalnız okur; üye başına bir "setup" çağrısı, hardware alt kümesi:
+# /proc ve bağlama tablosu). Okunamayan üye varsa uyarı yazılır ve eldeki
+# üyelerle hesaplanır.
+# Kapatmak (eski davranış, her düğüm kendi donanımı): auto_tune_kume_en_kucuk: false
+# Liste delegasyondan ÖNCE hesaplanır (tuzak T2: delegate_to görevinde
+# inventory_hostname kullanılmaz).
+- name: Bu koşuda donanımı ölçülmemiş küme üyeleri
+  ansible.builtin.set_fact:
+    _at_olculecek: >-
+      {{ (groups['patroni'] | default([])) | map('extract', hostvars)
+         | selectattr('ansible_memtotal_mb', 'undefined')
+         | map(attribute='inventory_hostname') | list }}
+  run_once: true
+  when: auto_tune_kume_en_kucuk | default(true) | bool
+
+- name: Küme üyelerinin donanım bilgisi (bu koşuda ölçülmemiş olanlar, salt okunur)
+  ansible.builtin.setup:
+    gather_subset: ['!all', '!min', 'hardware']
+  delegate_to: "{{ item }}"
+  delegate_facts: true
+  loop: "{{ _at_olculecek | default([]) }}"
+  run_once: true
+  ignore_unreachable: true
+  failed_when: false
+  when: auto_tune_kume_en_kucuk | default(true) | bool
+
+- name: Donanım bilgisi topla (küme geneli = en küçük düğüm)
+  ansible.builtin.set_fact:
+    _at_ram_dugum_mb: "{{ ansible_memtotal_mb | int }}"
+    _at_vcpus_dugum: "{{ ansible_processor_vcpus | int }}"
+    _at_ram_mb: "{{ ([ansible_memtotal_mb | int] + (_at_uyeler | map(attribute='ansible_memtotal_mb') | map('int') | list)) | min }}"
+    _at_vcpus: "{{ ([ansible_processor_vcpus | int] + (_at_uyeler | map(attribute='ansible_processor_vcpus') | map('int') | list)) | min }}"
+    _at_kume_ozet: >-
+      {{ (_at_uyeler | map(attribute='ansible_memtotal_mb') | map('string') | list) | join(' / ') }}
+    _at_olculemeyen: >-
+      {{ (_at_grup | map('extract', hostvars) | selectattr('ansible_memtotal_mb', 'undefined')
+          | map(attribute='inventory_hostname') | list)
+         if (auto_tune_kume_en_kucuk | default(true) | bool) else [] }}
+  vars:
+    _at_grup: "{{ (groups['patroni'] | default([])) | sort }}"
+    _at_uyeler: >-
+      {{ (_at_grup | map('extract', hostvars) | selectattr('ansible_memtotal_mb', 'defined')
+          | selectattr('ansible_processor_vcpus', 'defined') | list)
+         if (auto_tune_kume_en_kucuk | default(true) | bool) else [] }}
+
+- name: "UYARI — bazı küme üyelerinin donanımı okunamadı (en küçük düğüm hesabı eksik)"
+  ansible.builtin.debug:
+    msg: >-
+      UYARI: {{ _at_olculemeyen | join(', ') }} okunamadı; küme geneli parametreler yalnız okunabilen üyelerin en
+      küçüğüne göre hesaplandı. Okunamayan üye daha küçük donanımlıysa değerler o üyeye fazla gelebilir ve
+      10-dcs kuru koşusu fark gösterebilir.
+  run_once: true
+  when: (_at_olculemeyen | default([])) | length > 0
+
+- name: "BİLGİ — küme üyeleri özdeş değil; parametreler en küçük düğüme göre hesaplandı"
+  ansible.builtin.debug:
+    msg: >-
+      Küme üyelerinin belleği (MB): {{ _at_kume_ozet }}. Küme geneli parametreler en küçük değere göre
+      hesaplandı: {{ _at_ram_mb }} MB, {{ _at_vcpus }} vCPU.
+  run_once: true
+  when:
+    - auto_tune_kume_en_kucuk | default(true) | bool
+    - (_at_ram_mb | int) != (_at_ram_dugum_mb | int) or (_at_vcpus | int) != (_at_vcpus_dugum | int)
+      or ((_at_kume_ozet | default('')).split(' / ') | unique | length) > 1
+
+# ── 1b. Hedef bağlantıdan max_connections (opsiyonel) ────────────────
+# work_mem ve pgbouncer havuz hesapları pg_max_connections'ı kullandığından
+# bu override BELLEK hesaplarından ÖNCE yapılmak zorundadır.
+
+- name: pg_max_connections hesapla (hedef {{ auto_tune_target_conn }} + {{ auto_tune_target_conn_headroom }} pay, 10'a yuvarla) [RESTART]
+  ansible.builtin.set_fact:
+    pg_max_connections: >-
+      {{ (((auto_tune_target_conn | int)
+           + (auto_tune_target_conn_headroom | int) + 9) // 10) * 10 }}
+  when: auto_tune_target_conn | int > 0
+
+# ── 2. Bellek parametreleri ──────────────────────────────────────────
+
+# shared_buffers = min(RAM × oran, tavan). Tavan (64GB varsayılan): çok
+# büyük shared_buffers çift tamponlama + checkpoint fırtınası maliyeti
+# getirir; 1TB RAM'de kontrolsüz %25 = 256GB üretiyordu (büyük-RAM bug'ı).
+- name: shared_buffers hesapla (min(RAM × {{ auto_tune_shared_buffers_ratio }}, {{ auto_tune_shared_buffers_max_mb }}MB tavan))
+  ansible.builtin.set_fact:
+    _at_sb_mb: >-
+      {{ [(_at_ram_mb | int * auto_tune_shared_buffers_ratio) | int,
+          auto_tune_shared_buffers_max_mb | int] | min }}
+
+- name: effective_cache_size hesapla (RAM × {{ auto_tune_effective_cache_ratio }})
+  ansible.builtin.set_fact:
+    _at_ecs_mb: "{{ (_at_ram_mb | int * auto_tune_effective_cache_ratio) | int }}"
+
+# ── work_mem (RAM-bütçeli + iş yükü profilli model) ─────────────────
+# 1) profil çarpanı  2) eşzamanlılık (concurrency)  3) RAM bütçesi  4) clamp
+- name: work_mem profil çarpanını çöz (oltp/mixed/analytics)
+  ansible.builtin.set_fact:
+    _at_wm_profile_mult: "{{ {'oltp': 0.5, 'mixed': 1.0, 'analytics': 2.0}.get(auto_tune_work_mem_profile, 1.0) }}"
+
+- name: work_mem eşzamanlılık (concurrency) hesapla
+  ansible.builtin.set_fact:
+    _at_wm_conc: >-
+      {{ (auto_tune_work_mem_active_conn | int)
+         if (auto_tune_work_mem_active_conn | int) > 0
+         else (([auto_tune_work_mem_min_active | int,
+                 ((pg_max_connections | int) * (auto_tune_work_mem_active_ratio | float)) | int] | max)
+                * (auto_tune_work_mem_sorts_per_query | int)) }}
+
+- name: work_mem RAM bütçesi hesapla (RAM × ram_ratio × profil)
+  ansible.builtin.set_fact:
+    _at_wm_budget_mb: "{{ ((_at_ram_mb | int) * (auto_tune_work_mem_ram_ratio | float) * (_at_wm_profile_mult | float)) | int }}"
+
+- name: work_mem hesapla — budget modeli = clamp(min, budget/concurrency, max)
+  ansible.builtin.set_fact:
+    _at_work_mem_mb: >-
+      {{ [auto_tune_work_mem_min_mb | int,
+          [auto_tune_work_mem_max_mb | int,
+           ((_at_wm_budget_mb | int) // ([_at_wm_conc | int, 1] | max))] | min
+         ] | max }}
+  when: auto_tune_work_mem_model == 'budget'
+
+- name: work_mem hesapla — legacy modeli = shared_buffers/(max_conn × factor)
+  ansible.builtin.set_fact:
+    _at_work_mem_mb: >-
+      {{ [auto_tune_work_mem_min_mb | int, [
+            auto_tune_work_mem_max_mb | int,
+            ((_at_sb_mb | int) / (pg_max_connections | int * auto_tune_work_mem_parallelism_factor | int)) | int
+         ] | min] | max }}
+  when: auto_tune_work_mem_model != 'budget'
+
+# Güvenlik: teorik en kötü durum (tüm bağlantılar aynı anda sort) kullanılabilir
+# RAM'i aşarsa operatörü uyar. PgBouncer pooling bunu pratikte sınırlar, ama
+# pool doygunluğunda OOM riskine karşı şeffaflık sağlar.
+- name: work_mem teorik en kötü durum ve kullanılabilir RAM
+  ansible.builtin.set_fact:
+    _at_wm_worst_mb: "{{ (pg_max_connections | int) * (auto_tune_work_mem_sorts_per_query | int) * (_at_work_mem_mb | int) }}"
+    _at_wm_avail_mb: "{{ (_at_ram_mb | int) - (_at_sb_mb | int) }}"
+
+- name: work_mem UYARI — teorik en kötü durum kullanılabilir RAM'i aşıyor
+  ansible.builtin.debug:
+    msg: >-
+      UYARI [{{ inventory_hostname }}]: work_mem={{ _at_work_mem_mb }}MB için teorik
+      en kötü durum ({{ pg_max_connections }} conn × {{ auto_tune_work_mem_sorts_per_query }}
+      sort × {{ _at_work_mem_mb }}MB = {{ _at_wm_worst_mb }}MB) kullanılabilir RAM'i
+      ({{ _at_wm_avail_mb }}MB = RAM − shared_buffers) aşıyor. PgBouncer pooling bunu
+      pratikte sınırlar; yine de pg_max_connections'ı düşürmeyi veya
+      auto_tune_work_mem_active_conn'ı elle ayarlamayı değerlendirin.
+  when: (_at_wm_worst_mb | int) > (_at_wm_avail_mb | int)
+
+# maintenance_work_mem: RAM × 5%, max 2GB
+- name: maintenance_work_mem hesapla (RAM × {{ auto_tune_maintenance_work_mem_ratio }}, max {{ auto_tune_maintenance_work_mem_max_mb }}MB)
+  ansible.builtin.set_fact:
+    _at_mmwm_mb: >-
+      {{
+        [256, [
+          auto_tune_maintenance_work_mem_max_mb | int,
+          (_at_ram_mb | int * auto_tune_maintenance_work_mem_ratio) | int
+        ] | min] | max
+      }}
+
+# wal_buffers: shared_buffers × 2%, max 128MB. Not: PG auto (-1) değeri 1 WAL
+# segmentiyle (16MB) tavanlıdır — buradaki hesap "auto'dan kaçış" değil,
+# yüksek WAL üretimi için bilinçli yükseltmedir.
+- name: wal_buffers hesapla (shared_buffers × 2%, max {{ auto_tune_wal_buffers_max_mb }}MB)
+  ansible.builtin.set_fact:
+    _at_wal_buffers_mb: >-
+      {{
+        [16, [
+          auto_tune_wal_buffers_max_mb | int,
+          (_at_sb_mb | int * 0.02) | int
+        ] | min] | max
+      }}
+
+# WAL dosya sistemi boyutu — max_wal/wal_keep/slot HESAPLARINDAN ÖNCE
+# tespit edilir; RAM-bazlı değerler diske sığmak zorundadır (aşağıda).
+# WAL fs bulunamazsa (0) fs kapları uygulanmaz, vars.yml fallback'i kalır.
+# Küme geneli = EN KÜÇÜK düğüm kuralı burada da geçerlidir (bölüm 1): WAL boyut
+# parametreleri DCS'e yazılır; üyelerin WAL dosya sistemi farklı boyuttaysa en
+# küçüğü esas alınır. Bu düğümde dosya sistemi yoksa (0) kap uygulanmaz; başka
+# üyede okunamayan (0) değer hesaba katılmaz.
+- name: WAL dosya sistemi boyutunu tespit et (fs kapları + slot tavanı için)
+  ansible.builtin.set_fact:
+    _at_wal_fs_mb: >-
+      {%- set yol = '/var/lib/pgwal' if (separate_wal | bool) else '/var/lib/pgsql' -%}
+      {%- set uyeler = ((groups['patroni'] | default([])) if (auto_tune_kume_en_kucuk | default(true) | bool)
+                        else [inventory_hostname]) -%}
+      {%- set d = [] -%}
+      {%- for h in ([inventory_hostname] + uyeler) | unique -%}
+      {%-   set b = ((hostvars[h].ansible_mounts | default([])) | selectattr('mount', 'equalto', yol)
+                     | map(attribute='size_total') | first | default(0) | int) -%}
+      {%-   if h == inventory_hostname or b > 0 -%}{%- set _ = d.append(b) -%}{%- endif -%}
+      {%- endfor -%}
+      {{ ((d | min) / 1048576) | int }}
+
+# wal_keep_size / min_wal_size: max(512MB, RAM × 1%) — ama WAL fs'in
+# %{{ (auto_tune_wal_keep_fs_ratio * 100) | int }}'ini aşamaz (1TB RAM → 10.5GB isteği küçük diski taşırırdı).
+- name: wal_keep_size / min_wal_size hesapla (fs kaplı)
+  ansible.builtin.set_fact:
+    _at_wal_keep_mb: >-
+      {{ ([ [auto_tune_wal_keep_min_mb | int,
+             (_at_ram_mb | int * auto_tune_wal_keep_ratio) | int] | max,
+            (_at_wal_fs_mb | int * auto_tune_wal_keep_fs_ratio) | int
+          ] | min)
+         if (_at_wal_fs_mb | int) > 0
+         else ([auto_tune_wal_keep_min_mb | int,
+                (_at_ram_mb | int * auto_tune_wal_keep_ratio) | int] | max) }}
+
+# max_wal_size: max(4096MB, RAM × 6.25%) — ama WAL fs'in
+# %{{ (auto_tune_max_wal_fs_ratio * 100) | int }}'ini aşamaz.
+# KRİTİK (büyük-RAM bug düzeltmesi): eski formül yalnız RAM'e bakıyordu;
+# 1TB RAM → 64GB max_wal, disk daha küçükse checkpoint ertelenir, pg_wal
+# dolar → "PANIC: No space left on device" ile primary çöker.
+- name: max_wal_size hesapla (max({{ auto_tune_max_wal_min_mb }}MB, RAM × {{ auto_tune_max_wal_ratio }}), fs kaplı)
+  ansible.builtin.set_fact:
+    _at_max_wal_mb: >-
+      {{ ([ [auto_tune_max_wal_min_mb | int,
+             (_at_ram_mb | int * auto_tune_max_wal_ratio) | int] | max,
+            (_at_wal_fs_mb | int * auto_tune_max_wal_fs_ratio) | int
+          ] | min)
+         if (_at_wal_fs_mb | int) > 0
+         else ([auto_tune_max_wal_min_mb | int,
+                (_at_ram_mb | int * auto_tune_max_wal_ratio) | int] | max) }}
+
+# max_slot_wal_keep_size: WAL_fs − max_wal_size − 3GB rezerv (taban 2GB).
+# KRİTİK: sınırsız (-1) bırakılırsa düşen bir replica'nın slot'u WAL
+# diskini doldurup PRIMARY'yi durdurur (use_slots=true). Rezerv: checkpoint
+# tepesi + işletim payı.
+
+- name: max_slot_wal_keep_size hesapla (WAL_fs − max_wal − 3072MB, taban 2048MB)
+  ansible.builtin.set_fact:
+    _at_slot_wal_mb: >-
+      {{ [2048, (_at_wal_fs_mb | int - _at_max_wal_mb | int - 3072)] | max }}
+  when: _at_wal_fs_mb | int > 0
+
+# ── 3. CPU / Paralellik parametreleri ───────────────────────────────
+
+- name: max_worker_processes (= vCPU)
+  ansible.builtin.set_fact:
+    _at_max_workers: "{{ _at_vcpus | int }}"
+
+- name: max_parallel_workers (= max(2, vCPU / 2))
+  ansible.builtin.set_fact:
+    _at_max_parallel: "{{ [2, (_at_vcpus | int // 2)] | max }}"
+
+# max_parallel_workers_per_gather: max(2, min(8, vCPU / 8))
+- name: max_parallel_workers_per_gather hesapla
+  ansible.builtin.set_fact:
+    _at_mpwpg: "{{ [2, [8, (_at_vcpus | int // 8)] | min] | max }}"
+
+# max_parallel_maintenance_workers: max(2, min(4, vCPU / 8))
+- name: max_parallel_maintenance_workers hesapla
+  ansible.builtin.set_fact:
+    _at_mpmw: "{{ [2, [4, (_at_vcpus | int // 8)] | min] | max }}"
+
+# ── 4. Autovacuum parametreleri ──────────────────────────────────────
+
+# autovacuum_max_workers: max(3, min(8, vCPU / 4)) — NVMe'de daha agresif
+- name: autovacuum_max_workers hesapla (max(3, min(8, vCPU/4)))
+  ansible.builtin.set_fact:
+    _at_avac_workers: "{{ [3, [8, (_at_vcpus | int // 4)] | min] | max }}"
+
+# ── 5. MB → PostgreSQL string formatına çevir ────────────────────────
+#  PostgreSQL "XGB" veya "XMB" formatını destekler.
+#  1024MB'dan büyük değerleri GB olarak göster (okunabilirlik).
+
+- name: Değerleri PostgreSQL string formatına çevir
+  # GB formatı YALNIZCA 1024'ün tam katı olan değerler için kullanılır.
+  # Örnek: 1920MB → 1920 % 1024 = 896 ≠ 0 → "1920MB" (doğru precision)
+  #        65536MB → 65536 % 1024 = 0    → "64GB"  (temiz GB gösterimi)
+  # "1GB" = 1024MB; ama 1920MB'ı "1GB" yazmak hugepages hesabını bozar.
+  ansible.builtin.set_fact:
+    _at_sb_str: >-
+      {{ ((_at_sb_mb | int) // 1024) ~ 'GB'
+         if (_at_sb_mb | int) >= 1024 and (_at_sb_mb | int) % 1024 == 0
+         else (_at_sb_mb | int) ~ 'MB' }}
+    _at_ecs_str: >-
+      {{ ((_at_ecs_mb | int) // 1024) ~ 'GB'
+         if (_at_ecs_mb | int) >= 1024 and (_at_ecs_mb | int) % 1024 == 0
+         else (_at_ecs_mb | int) ~ 'MB' }}
+    _at_mmwm_str: >-
+      {{ ((_at_mmwm_mb | int) // 1024) ~ 'GB'
+         if (_at_mmwm_mb | int) >= 1024 and (_at_mmwm_mb | int) % 1024 == 0
+         else (_at_mmwm_mb | int) ~ 'MB' }}
+    _at_wb_str:   "{{ (_at_wal_buffers_mb | int) ~ 'MB' }}"
+    _at_wk_str: >-
+      {{ ((_at_wal_keep_mb | int) // 1024) ~ 'GB'
+         if (_at_wal_keep_mb | int) >= 1024 and (_at_wal_keep_mb | int) % 1024 == 0
+         else (_at_wal_keep_mb | int) ~ 'MB' }}
+    _at_mwal_str: >-
+      {{ ((_at_max_wal_mb | int) // 1024) ~ 'GB'
+         if (_at_max_wal_mb | int) >= 1024 and (_at_max_wal_mb | int) % 1024 == 0
+         else (_at_max_wal_mb | int) ~ 'MB' }}
+    _at_slot_str: >-
+      {{ (((_at_slot_wal_mb | default(0) | int) // 1024) ~ 'GB'
+          if (_at_slot_wal_mb | default(0) | int) >= 1024 and (_at_slot_wal_mb | default(0) | int) % 1024 == 0
+          else (_at_slot_wal_mb | default(0) | int) ~ 'MB')
+         if _at_slot_wal_mb is defined else pg_max_slot_wal_keep_size }}
+    _at_wm_str:   "{{ (_at_work_mem_mb | int) ~ 'MB' }}"
+
+# ── 6. Huge pages — hesapla ve pg_os_nr_hugepages'e ata ─────────────
+#  _at_sb_mb zaten tam sayı (MB) — string parse gerekmez, doğrudan kullan.
+#  Formül: ceil(shared_buffers_MB × 1024KB / hugepage_2MB) × 1.15 güvenlik marjı
+#  Hugepage boyutu: 2048KB (2MB) — x86_64/aarch64 Linux standardı
+#
+#  pg_os_nr_hugepages > 0 olunca hugepages.yml bu değeri doğrudan kullanır;
+#  string parse adımını (regex_replace) tamamen atlar → parse hatası olmaz.
+#
+#  pg_huge_pages modu (RAM'e göre):
+#    RAM >= 65536MB (64GB): üretim → "on"  (tahsis garantilidir)
+#    RAM  < 65536MB (64GB): test   → "try" (tahsis başarısız olsa PG düşer)
+
+- name: Huge page sayısını hesapla (shared_buffers × %15 güvenlik marjı)
+  ansible.builtin.set_fact:
+    _at_hugepages: "{{ ((_at_sb_mb | int * 1024 / 2048) * 1.15) | int }}"
+    _at_huge_pages_mode: "{{ 'on' if (_at_ram_mb | int) >= 65536 else 'try' }}"
+
+- name: "Huge pages → {{ ((_at_sb_mb | int * 1024 / 2048) * 1.15) | int }} sayfa × 2MB = {{ (((_at_sb_mb | int * 1024 / 2048) * 1.15) | int * 2) }}MB | pg_huge_pages={{ 'on' if (_at_ram_mb | int) >= 65536 else 'try' }}"
+  ansible.builtin.debug:
+    msg:
+      - "shared_buffers   = {{ _at_sb_mb }}MB"
+      - "hugepages_hedef  = {{ _at_hugepages }} × 2MB = {{ (_at_hugepages | int * 2) }}MB"
+      - "pg_huge_pages    = {{ _at_huge_pages_mode }} (RAM={{ _at_ram_mb }}MB, eşik=65536MB)"
+
+# ── 7. PostgreSQL parametrelerini override et ────────────────────────
+#  Bu set_fact değerleri, vars.yml değerlerini geçersiz kılar ve
+#  çalışmanın geri kalanında (pg_tune, patroni rolleri dahil) geçerlidir.
+
+# ── 6b. BELLEK BÜTÇESİ → bağlantı tavanı ────────────────
+#  Proje kuralı: bellek artışı/azalışı yeni kurulumda olumsuz etki
+#  yaratmamalı (lab snapshot 16 GB; sıfırlamada 16 GB'a döner). overcommit=2
+#  altında yoğun yük taahhüdü CommitLimit'i aşarsa yeni bağlantı/fork ENOMEM
+#  ile düşer. Formül:
+#    yoğun = (MC + PW) × WM × (1 + HMM) + MC × 10MB + AV × MWM + 1024MB
+#    CommitLimit = (RAM − HugeTLB havuzu) × overcommit_ratio/100 + swap
+#  (çekirdek vm_commit_limit(); çalışan düğümde doğrulama:
+#   (16444892 − 4438016) × 0,9 + 4194300 = 15000488 kB = CommitLimit AYNEN.
+#   Havuz düşülmez ya da swap sayılmazsa sonuç tutmaz.)
+#  yoğun ≤ CommitLimit × auto_tune_bellek_butce_pct/100 olacak şekilde
+#  max_connections TAVANLANIR (10'a aşağı yuvarlanır, alt sınır
+#  auto_tune_min_conn). Simülasyon (swap 4 GB): 16 GB → tavan 280 (250
+#  değişmez), 8 GB → ~170.
+#  LB tarafı (HAProxy/PgBouncer kotaları) bu değeri CANLI PostgreSQL'den okur
+#  (auto_tune/tasks/haproxy.yml) — iki taraf ayrışmaz.
+- name: Bellek bütçesine göre bağlantı tavanı hesapla
+  ansible.builtin.set_fact:
+    _at_cl_mb: >-
+      {{ (((_at_ram_mb | int) - (_at_hugepages | int) * 2) * (auto_tune_overcommit_ratio | int) / 100
+          + (ansible_swaptotal_mb | default(0) | int)) | int }}
+    _at_conn_tavan: >-
+      {%- set wm = _at_work_mem_mb | int -%}
+      {%- set hmm = auto_tune_hash_mem_multiplier | int -%}
+      {%- set pw = _at_max_parallel | int -%}
+      {%- set cl = ((_at_ram_mb | int) - (_at_hugepages | int) * 2) * (auto_tune_overcommit_ratio | int) / 100
+                   + (ansible_swaptotal_mb | default(0) | int) -%}
+      {%- set hedef = cl * (auto_tune_bellek_butce_pct | int) / 100 -%}
+      {%- set sabit = pw * wm * (1 + hmm) + (_at_avac_workers | int) * (_at_mmwm_mb | int) + 1024 -%}
+      {%- set mc = ((hedef - sabit) / (wm * (1 + hmm) + 10)) | int -%}
+      {{ [((mc // 10) * 10), auto_tune_min_conn | int] | max }}
+
+- name: "SORUN — bellek {{ _at_ram_mb }} MB için max_connections tavanlandı"
+  ansible.builtin.debug:
+    msg: >-
+      SORUN [{{ inventory_hostname }}]: max_connections {{ pg_max_connections }} → {{ _at_conn_tavan }}
+      (RAM {{ _at_ram_mb }} MB, CommitLimit≈{{ _at_cl_mb }} MB, bütçe %{{ auto_tune_bellek_butce_pct }}).
+      Daha fazla bağlantı için belleği artırın. YENİ kurulumda bootstrap'a girer; ÇALIŞAN
+      kümede DCS değeri değişmez → uygulamak için 10-dcs-guncelle.yml -e dcs_apply=true
+      (lider devirli rolling restart), ardından 02-haproxy (LB kotaları canlı değerden).
+  when:
+    - auto_tune_conn_bellek_tavani | bool
+    - (pg_max_connections | int) > (_at_conn_tavan | int)
+
+- name: "SORUN — bellek, alt sınır ({{ auto_tune_min_conn }}) bağlantıyı bile karşılamıyor"
+  ansible.builtin.debug:
+    msg: >-
+      SORUN [{{ inventory_hostname }}]: hesaplanan bağlantı tavanı alt sınırın altında
+      (RAM {{ _at_ram_mb }} MB) — {{ auto_tune_min_conn }} bağlantı uygulanır ama yoğun yükte
+      taahhüt bütçesi AŞILABİLİR. Belleği artırın.
+  when:
+    - auto_tune_conn_bellek_tavani | bool
+    - (_at_conn_tavan | int) <= (auto_tune_min_conn | int)
+
+# Çalışan kümede tavan DCS'e kendiliğinden inmez: canlı değer tavanın
+# üstündeyse açıkça söylenir (yanlış "tavanlandı" güveni verilmez).
+- name: Çalışan PostgreSQL max_connections (salt okunur)
+  ansible.builtin.command: sudo -u postgres psql -XtAc "SHOW max_connections"
+  register: _at_mc_canli_db
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: auto_tune_conn_bellek_tavani | bool
+
+- name: "SORUN — çalışan küme bellek tavanının üstünde (DCS'e uygulanmamış)"
+  ansible.builtin.debug:
+    msg: >-
+      SORUN [{{ inventory_hostname }}]: çalışan PostgreSQL max_connections={{ _at_mc_canli_db.stdout | trim }}
+      > bellek tavanı {{ _at_conn_tavan }} (RAM {{ _at_ram_mb }} MB). Yoğun yükte ENOMEM riski —
+      uygulamak için: ansible-playbook playbooks/10-dcs-guncelle.yml -e dcs_apply=true, sonra 02-haproxy.
+  when:
+    - auto_tune_conn_bellek_tavani | bool
+    - (_at_mc_canli_db.stdout | default('') | trim) is match('^[0-9]+$')
+    - (_at_mc_canli_db.stdout | trim | int) > (_at_conn_tavan | int)
+
+- name: max_connections'ı bellek tavanına indir [RESTART]
+  ansible.builtin.set_fact:
+    pg_max_connections: "{{ _at_conn_tavan }}"
+  when:
+    - auto_tune_conn_bellek_tavani | bool
+    - (pg_max_connections | int) > (_at_conn_tavan | int)
+
+- name: Hesaplanan değerleri PostgreSQL parametrelerine aktar (override)
+  ansible.builtin.set_fact:
+    pg_shared_buffers:                   "{{ _at_sb_str }}"
+    pg_effective_cache_size:             "{{ _at_ecs_str }}"
+    pg_work_mem:                         "{{ _at_wm_str }}"
+    pg_maintenance_work_mem:             "{{ _at_mmwm_str }}"
+    pg_wal_buffers:                      "{{ _at_wb_str }}"
+    pg_wal_keep_size:                    "{{ _at_wk_str }}"
+    pg_min_wal_size:                     "{{ _at_wk_str }}"
+    pg_max_wal_size:                     "{{ _at_mwal_str }}"
+    pg_max_slot_wal_keep_size:           "{{ _at_slot_str }}"
+    pg_max_worker_processes:             "{{ _at_max_workers }}"
+    pg_max_parallel_workers:             "{{ _at_max_parallel }}"
+    pg_max_parallel_workers_per_gather:  "{{ _at_mpwpg }}"
+    pg_max_parallel_maintenance_workers: "{{ _at_mpmw }}"
+    pg_autovacuum_max_workers:           "{{ _at_avac_workers }}"
+    pg_huge_pages:                       "{{ _at_huge_pages_mode }}"
+    # hugepages.yml'nin string parse adımını atlat: pg_os_nr_hugepages > 0 ise
+    # hugepages.yml bu değeri doğrudan kullanır (_sb_mb regex parse etmez)
+    pg_os_nr_hugepages:                  "{{ _at_hugepages }}"
+
+# ── 7. Rapor için özet bilgi hazırla ─────────────────────────────────
+
+- name: Auto-tune rapor özetini hazırla
+  ansible.builtin.set_fact:
+    _auto_tune_report: |
+
+      ── AUTO-TUNE: {{ inventory_hostname }} ──────────────────────────────────────
+      Donanım     : {{ _at_vcpus_dugum }} vCPU | {{ (_at_ram_dugum_mb | int / 1024) | round(1) }} GB RAM ({{ _at_ram_dugum_mb }} MB)
+      Hesap esası : {{ _at_vcpus }} vCPU | {{ _at_ram_mb }} MB (kümenin en küçük düğümü; üyeler: {{ _at_kume_ozet | default('-') }} MB)
+      Hesaplama   : Ansible fact (ansible_memtotal_mb, ansible_processor_vcpus)
+      {% if auto_tune_target_conn | int > 0 %}
+      max_connections = {{ pg_max_connections }}  [RESTART]
+          Formül: hedef {{ auto_tune_target_conn }} + {{ auto_tune_target_conn_headroom }} pay → 10'a yukarı yuvarlama
+          Neden : Hedef eşzamanlı uygulama bağlantısı + patroni/izleme/superuser payı.
+      {% endif %}
+
+      BELLEK PARAMETRELERİ:
+        shared_buffers               = {{ _at_sb_str }}
+          Formül: min({{ _at_ram_mb }} MB × {{ auto_tune_shared_buffers_ratio }}, tavan {{ auto_tune_shared_buffers_max_mb }} MB) = {{ _at_sb_mb }} MB
+          Neden : PostgreSQL buffer cache — RAM'in 1/4'ü standart başlangıç noktası.
+                  OS page cache (effective_cache_size) ile iş paylaşılır.
+                  64GB tavan: çok büyük shared_buffers çift tamponlama +
+                  checkpoint fırtınası getirir (iş yükü testi ile yükseltilebilir:
+                  auto_tune_shared_buffers_max_mb).
+
+        effective_cache_size         = {{ _at_ecs_str }}
+          Formül: {{ _at_ram_mb }} MB × {{ auto_tune_effective_cache_ratio }} = {{ _at_ecs_mb }} MB
+          Neden : Sorgu planlayıcısı tahmini. PostgreSQL bellek AYIRMAZ;
+                  OS page cache'in ne kadarını kullanabileceğini bildirir.
+
+        work_mem                     = {{ _at_wm_str }}   [model={{ auto_tune_work_mem_model }} | profil={{ auto_tune_work_mem_profile }}]
+          Formül: clamp({{ auto_tune_work_mem_min_mb }}MB, bütçe / eşzamanlılık, {{ auto_tune_work_mem_max_mb }}MB)
+                  bütçe       = {{ _at_ram_mb }}MB × {{ auto_tune_work_mem_ram_ratio }} × {{ _at_wm_profile_mult }} (profil) = {{ _at_wm_budget_mb }}MB
+                  eşzamanlılık = {{ _at_wm_conc }}{{ ' (elle)' if (auto_tune_work_mem_active_conn | int) > 0 else ' (oto: max(' ~ auto_tune_work_mem_min_active ~ ', ' ~ pg_max_connections ~ '×' ~ auto_tune_work_mem_active_ratio ~ ') × ' ~ auto_tune_work_mem_sorts_per_query ~ ' sort)' }}
+                  → {{ _at_wm_budget_mb }} / {{ _at_wm_conc }} = {{ ((_at_wm_budget_mb | int) // ([_at_wm_conc | int, 1] | max)) }}MB → clamp = {{ _at_wm_str }}
+          Neden : Sort/hash düğümü başına ayrılır (shared_buffers'tan bağımsız, genel RAM'den).
+                  RAM bütçesi tüm eşzamanlı work_mem'i sınırlar → OOM koruması.
+                  İş yükü profili (oltp/mixed/analytics) work_mem'i yüke göre ölçekler.
+          Beklenen kullanım : {{ _at_wm_conc }} × {{ _at_wm_str }} ≈ {{ _at_wm_budget_mb }}MB (bütçe)
+          Teorik en kötü    : {{ pg_max_connections }} × {{ auto_tune_work_mem_sorts_per_query }} × {{ _at_wm_str }} = {{ _at_wm_worst_mb }}MB (kullanılabilir RAM {{ _at_wm_avail_mb }}MB){{ '  ⚠ RAM AŞIMI' if (_at_wm_worst_mb | int) > (_at_wm_avail_mb | int) else '' }}
+
+        maintenance_work_mem         = {{ _at_mmwm_str }}
+          Formül: min({{ auto_tune_maintenance_work_mem_max_mb }} MB, {{ _at_ram_mb }} MB × {{ auto_tune_maintenance_work_mem_ratio }}) = {{ _at_mmwm_mb }} MB
+          Neden : VACUUM, CREATE INDEX, ALTER TABLE için. Büyük tablolarda daha hızlı.
+                  Max 2GB çünkü tek seferlik işlemde bu yeterli.
+
+        wal_buffers                  = {{ _at_wb_str }}
+          Formül: min({{ auto_tune_wal_buffers_max_mb }} MB, {{ _at_sb_mb }} MB × 0.02) = {{ _at_wal_buffers_mb }} MB
+          Neden : PG otomatik (-1) değeri 16MB'de (1 WAL segmenti) tavanlanır;
+                  yüksek WAL üretimi için bilinçli yükseltme (tavan {{ auto_tune_wal_buffers_max_mb }} MB).
+
+        wal_keep_size / min_wal_size = {{ _at_wk_str }}
+          Formül: min(max({{ auto_tune_wal_keep_min_mb }} MB, RAM × {{ auto_tune_wal_keep_ratio }}), WAL_fs × {{ auto_tune_wal_keep_fs_ratio }}) = {{ _at_wal_keep_mb }} MB
+          Neden : Replica'ların geride kalması durumunda WAL silinmesini engeller.
+                  Büyük RAM → yüksek yazma hızı → daha büyük tampon; ama WAL
+                  diskinin %{{ (auto_tune_wal_keep_fs_ratio * 100) | int }}'ini aşamaz (disk taşırma koruması).
+
+        max_wal_size                 = {{ _at_mwal_str }}
+          Formül: min(max({{ auto_tune_max_wal_min_mb }} MB, RAM × {{ auto_tune_max_wal_ratio }}), WAL_fs × {{ auto_tune_max_wal_fs_ratio }}) = {{ _at_max_wal_mb }} MB
+          Neden : NVMe checkpoint burst kaldırır. Büyük WAL = daha seyrek checkpoint
+                  = daha az I/O spike. WAL diski kapı: RAM-bazlı değer diskten
+                  büyük olursa pg_wal dolar → PANIC (büyük-RAM koruması).
+
+        max_slot_wal_keep_size       = {{ _at_slot_str }}
+          Formül: {% if _at_slot_wal_mb is defined %}WAL_fs({{ _at_wal_fs_mb }} MB) − max_wal({{ _at_max_wal_mb }} MB) − 3072 MB rezerv = {{ _at_slot_wal_mb }} MB{% else %}WAL fs tespit edilemedi → vars.yml fallback{% endif %}
+
+          Neden : KRİTİK — sınırsız (-1) bırakılırsa düşen bir replica'nın slot'u
+                  WAL diskini doldurup PRIMARY'yi durdurur. Tavan aşılırsa slot
+                  'lost' olur; replica reinit edilir (primary kaybından iyidir).
+
+      CPU / PARALELLİK PARAMETRELERİ:
+        max_worker_processes         = {{ _at_max_workers }}
+          Formül: vCPU = {{ _at_vcpus }}
+          Neden : Tüm background worker'lar için havuz (autovacuum, parallel, WAL senders dahil).
+
+        max_parallel_workers         = {{ _at_max_parallel }}
+          Formül: max(2, {{ _at_vcpus }} / 2) = {{ _at_max_parallel }}
+          Neden : Parallel query için toplam worker bütçesi. vCPU/2 dengeli başlangıç.
+
+        max_parallel_workers_per_gather = {{ _at_mpwpg }}
+          Formül: max(2, min(8, {{ _at_vcpus }} / 8)) = {{ _at_mpwpg }}
+          Neden : Tek sorgunun kullanabileceği max parallel worker.
+                  8 üst sınır: diminishing returns ve scheduler overhead.
+
+        max_parallel_maintenance_workers = {{ _at_mpmw }}
+          Formül: max(2, min(4, {{ _at_vcpus }} / 8)) = {{ _at_mpmw }}
+          Neden : CREATE INDEX CONCURRENTLY ve VACUUM için. 4 üst sınır yeterli.
+
+      AUTOVACUUM:
+        autovacuum_max_workers       = {{ _at_avac_workers }}
+          Formül: max(3, min(8, {{ _at_vcpus }} / 4)) = {{ _at_avac_workers }}
+          Neden : Yüksek yazma yükü için daha fazla worker; NVMe I/O bu yükü kaldırır.
+                  8 üst sınır: aşırı worker CPU rekabeti yaratır.
+
+- name: Auto-tune hesaplamalarını özetle
+  ansible.builtin.debug:
+    msg:
+      - "=== AUTO-TUNE: {{ inventory_hostname }} ==="
+      - "Donanım  : {{ _at_vcpus }} vCPU | {{ (_at_ram_mb | int / 1024) | round(1) }} GB RAM"
+      - "shared_buffers         → {{ _at_sb_str }}"
+      - "effective_cache_size   → {{ _at_ecs_str }}"
+      - "work_mem               → {{ _at_wm_str }}"
+      - "maintenance_work_mem   → {{ _at_mmwm_str }}"
+      - "wal_buffers            → {{ _at_wb_str }}"
+      - "wal_keep_size          → {{ _at_wk_str }}"
+      - "max_wal_size           → {{ _at_mwal_str }}"
+      - "max_slot_wal_keep_size → {{ _at_slot_str }}"
+      - "max_worker_processes   → {{ _at_max_workers }}"
+      - "max_parallel_workers   → {{ _at_max_parallel }}"
+      - "autovacuum_max_workers → {{ _at_avac_workers }}"
+
+# ── Ayar anı kaydı ──────────────────────────────────────
+# Bellek kurulumdan sonra playbook koşmadan değişebilir (VM snapshot 16 GB,
+# virtio-balloon). Hesabın hangi bellekle yapıldığı düğüme yazılır; böylece
+# ayar anındaki bellek sonradan şimdiki bellekle karşılaştırılabilir.
+# Zaman damgası YOKTUR (idempotency: değerler aynıysa dosya değişmez).
+- name: auto_tune ayar anı kaydı dizini
+  ansible.builtin.file:
+    path: /etc/patroni-kurulum
+    state: directory
+    mode: "0755"
+
+- name: auto_tune ayar anı kaydı (/etc/patroni-kurulum/auto-tune.json)
+  ansible.builtin.copy:
+    dest: /etc/patroni-kurulum/auto-tune.json
+    mode: "0644"
+    content: "{{ _at_kayit | to_nice_json }}\n"
+  vars:
+    _at_kayit:
+      rol: db
+      ram_mb: "{{ _at_ram_mb | int }}"
+      vcpu: "{{ _at_vcpus | int }}"
+      shared_buffers: "{{ _at_sb_str }}"
+      max_connections: "{{ pg_max_connections | int }}"
+      baglanti_tavani: "{{ _at_conn_tavan | int }}"
+      hugepages: "{{ _at_hugepages | int }}"

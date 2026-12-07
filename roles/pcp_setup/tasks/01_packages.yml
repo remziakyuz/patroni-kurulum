@@ -1,0 +1,63 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# ── Temel PCP paketleri ───────────────────────────────────────────────
+- name: Temel PCP paketlerini kur
+  ansible.builtin.dnf:
+    name:
+      - pcp
+      - pcp-conf
+      - pcp-selinux
+      - pcp-system-tools     # pmrep, pcp-atop, pmstat, pcp-dstat
+      - pcp-zeroconf          # temel pmda seti + varsayılan pmlogger yapılandırması
+      - python3-pcp
+    state: present
+
+# ── PMDA paketleri — YALNIZ istenen kapsam ───────────────
+# Eski yapı ~27 PMDA paketini (+ bcc/bpftrace ile derleyici zinciri,
+# pmda-postfix ile postfix MTA) her düğüme kuruyordu; çoğunun metriği
+# arşive yazılmıyordu. İstenen küme: pcp_pmdas_ortak + grup kümesi
+# (defaults). Kaldırma 03_enable_pmdas.yml'de, KAYIT kaldırıldıktan
+# SONRA yapılır (ters sıra pmcd.conf'ta ikilisi olmayan ajan bırakır).
+# pcp-pmda-dbping BİLİNÇLİ OLARAK YOK (gerekçe: 03_enable_pmdas.yml).
+- name: İstenen PMDA kümesini belirle
+  ansible.builtin.set_fact:
+    _pcp_pmda_istenen: >-
+      {{ (pcp_pmdas_ortak
+          + (pcp_pmdas_db if 'patroni' in group_names else [])
+          + (pcp_pmdas_lb if 'haproxy' in group_names else [])
+          + (['bcc'] if (pcp_bcc_enabled | bool and _pcp_os_major | int >= 9) else [])
+          + (['openmetrics'] if (pcp_openmetrics_targets | length > 0) else []))
+         | unique | list }}
+
+- name: İstenen PMDA paketlerini kur
+  ansible.builtin.dnf:
+    name: "{{ _pcp_pmda_istenen | map('regex_replace', '^', 'pcp-pmda-') | list }}"
+    state: present
+  register: _required_pmdas_install
+  retries: 3
+  delay: 5
+  until: _required_pmdas_install is success
+
+# ── Grafana-PCP (isteğe bağlı) ────────────────────────────────────────
+# Not: ansible_facts.packages grafana'yı görmez (gather_subset'te 'packages' yok).
+# Bunun yerine rpm ile doğrudan sorgula.
+- name: Grafana kurulum durumunu kontrol et
+  ansible.builtin.command: rpm -q grafana
+  register: _grafana_rpm
+  changed_when: false
+  failed_when: false
+
+- name: Grafana-PCP kur (grafana kurulu ve istendiyse)
+  ansible.builtin.dnf:
+    name:
+      - grafana-pcp
+    state: present
+  when:
+    - pcp_install_grafana_pcp | bool
+    - _grafana_rpm.rc == 0
+  ignore_errors: true
+
+# pmproxy 'pcp' paketiyle gelir — pcp zaten ilk görevde kurulu (
+# mükerrer "pcp garanti" görevi kaldırıldı). lm_sensors araçları yukarıdaki
+# tek-işlem opsiyonel listesine taşındı.

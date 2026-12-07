@@ -1,0 +1,466 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# ── PCP dizin izinleri ve SELinux bağlamları ──────────────────────────
+# pmlogger, /var/lib/pcp/tmp/pmlogger/<PID> kontrol dosyası oluşturur.
+# Bu dosyanın oluşturulamaması → rc line 172 "Permission denied"
+#            → sd_notify READY=1 gönderilemiyor → "Failed: protocol"
+
+# 1. /var/lib/pcp/ altı için SELinux fcontext kural teyit et
+#    (pcp-selinux paketi genelde tanımlar; modül ile garanti + idempotent).
+#    sefcontext modülü mevcut kaydı kontrol eder → kayıt varsa 'ok' döner
+#    (eski 'semanage fcontext -a' her çalıştırmada 'changed' raporluyordu).
+- name: /var/lib/pcp SELinux fcontext kaydını teyit et
+  community.general.sefcontext:
+    target: "/var/lib/pcp(/.*)?"
+    setype: pcp_var_lib_t
+    state: present
+
+# 2. Dizinleri pcp:pcp sahipliğiyle oluştur
+- name: PCP geçici dizinleri oluştur (pcp:pcp)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: pcp
+    group: pcp
+    mode: "0775"
+  loop:
+    - /var/lib/pcp/tmp
+    - /var/lib/pcp/tmp/pmlogger
+    - /var/lib/pcp/tmp/pmcd
+    - /var/lib/pcp/tmp/pmie
+
+# 3. Tüm /var/lib/pcp/ SELinux bağlamını düzelt
+#    (fcontext kuralından sonra yapılmalı)
+- name: /var/lib/pcp/ SELinux bağlamını tümüyle düzelt
+  ansible.builtin.command: restorecon -Rv /var/lib/pcp/
+  register: _restorecon_lib
+  changed_when: "'Relabeled' in _restorecon_lib.stdout"
+  ignore_errors: true
+
+- name: /var/tmp SELinux bağlamını doğrula
+  ansible.builtin.command: restorecon -v /var/tmp
+  changed_when: false
+  ignore_errors: true
+
+# 4. Kritik dizin context'ini doğrula
+- name: /var/lib/pcp/tmp/ SELinux context doğrulama
+  ansible.builtin.shell:
+    cmd: ls -laZ /var/lib/pcp/tmp/ 2>/dev/null
+  register: _pcp_tmp_ctx
+  changed_when: false
+
+- name: PCP tmp dizini SELinux context
+  ansible.builtin.debug:
+    msg: "{{ _pcp_tmp_ctx.stdout_lines }}"
+
+# ── pmcd sysconfig — yalnızca loopback'te dinle ──────────────────────
+# Varsayılan: her sunucu PCP metriklerini kendi içinde toplar.
+# pmlogger arşivleri yerel /var/log/pcp/pmlogger/ altında saklanır.
+# infra_health rolü pmrep -a <yerel_arşiv> ile okur, TCP bağlantısı kurmaz.
+# İleride log'ların dış sunucuya gönderilmesi gerekirse pmlogger2collectl
+# veya pmproxy push yöntemi kullanılır — o aşamaya kadar PMCD_LOCAL=1 yeterli.
+# Merkezi pmlogger tanımlıysa (izleme_pmlogger_kaynaklari)
+# pmcd dış arabirimde dinler; erişim merkezi_izleme rolünün kaynak kısıtlı
+# firewall kuralıyla YALNIZ o adreslere açılır. Tanımlı değilse loopback.
+- name: /etc/sysconfig/pmcd — PMCD_LOCAL (merkez yoksa yalnızca loopback)
+  ansible.builtin.lineinfile:
+    path: /etc/sysconfig/pmcd
+    regexp: '^#?\s*PMCD_LOCAL='
+    line: "PMCD_LOCAL={{ '0' if (izleme_pmlogger_kaynaklari | default([]) | length > 0) else '1' }}"
+    backup: false
+  notify: restart pmcd
+
+# ── Firewall — PCP portları kapalı ────────────────────────────────────
+# pmcd 127.0.0.1:44321 dinlediğinden dış erişim zaten mümkün değil.
+# Önceki kurulumda açılmış olabilecek kuralları da kaldır.
+- name: Firewall — PCP portlarını kapat (44321/tcp pmcd, 44322/tcp pmproxy)
+  ansible.posix.firewalld:
+    port: "{{ item }}"
+    permanent: true
+    immediate: true
+    state: disabled
+  loop:
+    - "44321/tcp"
+    - "44322/tcp"
+  failed_when: false
+
+# ── Servisleri etkinleştir ve başlat ──────────────────────────────────
+- name: pmcd servisini etkinleştir ve başlat
+  ansible.builtin.service:
+    name: pmcd
+    state: started
+    enabled: true
+
+- name: pmlogger servisini etkinleştir ve başlat
+  ansible.builtin.service:
+    name: pmlogger
+    state: started
+    enabled: true
+  register: _pmlogger_start
+  ignore_errors: true
+
+# ── Handler'ları şimdi uygula ─────────────────────────────────────────
+# 04_pmlogger_config.yml'deki config değişiklikleri "notify: restart pmlogger"
+# tetikledi. Bunu play sonu yerine BURADA flush ediyoruz:
+#   - Handler'ın restart seq'i controlled ortamda çalışır
+#   - Hemen ardından gelen doğrulama görevleri gerçek durumu yansıtır
+- name: Bekleyen handler'ları uygula (pmlogger config değişikliği)
+  ansible.builtin.meta: flush_handlers
+
+# ── pmlogger durumu doğrula ve gerekirse kurtar ───────────────────────
+- name: pmlogger active durumunu kontrol et
+  ansible.builtin.command: systemctl is-active pmlogger
+  register: _pmlogger_active_check
+  changed_when: false
+  failed_when: false
+
+- name: pmlogger failed — orphan temizlik + reset + yeniden başlat
+  ansible.builtin.shell: |
+    echo "=== pmlogger kurtarma ==="
+    systemctl stop pmlogger 2>/dev/null || true
+    sleep 2
+    pkill -9 -x pmlogger 2>/dev/null || true
+    pkill -9 -f 'bin/pmlogger_check' 2>/dev/null || true
+    find /var/lib/pcp/tmp/pmlogger/ -maxdepth 1 -type f -delete 2>/dev/null || true
+    # STALE LOCK: yarıda kesilen
+    # pmlogger_check arşiv dizininde 'lock' bırakır; sonraki HER başlatma
+    # denemesi buna takılıp Type=notify zaman aşımına düşer ('protocol'
+    # hatasıyla sonsuz restart döngüsü). Kurtarmada temizlenmesi ŞARTTIR.
+    rm -f /var/log/pcp/pmlogger/$(hostname)/lock 2>/dev/null || true
+    # Çekirdek PMDA kaybı kontrolü (aynı bulgu): pmcd.conf'ta 'linux'
+    # PMDA'sı yoksa pmlogger hiç başlayamaz — teşhise net iz bırak.
+    grep -qE '^linux[[:space:]]' /etc/pcp/pmcd/pmcd.conf \
+      || echo "UYARI: pmcd.conf'ta 'linux' PMDA satırı YOK — dosya bozuk olabilir (sağlıklı düğümden kopyalayın + systemctl restart pmcd)"
+    systemctl reset-failed pmlogger 2>/dev/null || true
+    systemctl start pmlogger 2>&1
+    sleep 8
+    systemctl is-active pmlogger && echo "RECOVERED" || echo "STILL_FAILED"
+  register: _pmlogger_recovery
+  when: _pmlogger_active_check.stdout != 'active'
+  ignore_errors: true
+
+- name: pmlogger başlatma hatası teşhisi
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      echo "=== journalctl son 30 satır ==="
+      journalctl -u pmlogger --no-pager -n 30 2>/dev/null
+
+      echo ""
+      echo "=== systemctl status ==="
+      systemctl status pmlogger --no-pager 2>/dev/null | head -20
+
+      echo ""
+      echo "=== /var/lib/pcp/tmp/pmlogger/ içeriği ve context ==="
+      ls -laZ /var/lib/pcp/tmp/pmlogger/ 2>/dev/null || echo "(dizin boş veya yok)"
+
+      echo ""
+      echo "=== AVC redleri (son 60sn) ==="
+      ausearch -m avc -ts recent 2>/dev/null | grep -E 'pcp|pmlog' | tail -20 || \
+        journalctl -k --no-pager -n 50 2>/dev/null | grep 'avc.*denied' | grep -E 'pcp|pmlog' | tail -10 || \
+        echo "(ausearch yok veya AVC yok)"
+  register: _pmlogger_diag
+  changed_when: false
+  when: _pmlogger_active_check.stdout != 'active'
+
+- name: pmlogger hata detayı
+  ansible.builtin.debug:
+    msg: "{{ _pmlogger_diag.stdout_lines }}"
+  when: _pmlogger_active_check.stdout != 'active'
+
+- name: pmlogger başlatılamadı — playbook durdurulmuyor (ignore_errors)
+  ansible.builtin.fail:
+    msg: >
+      pmlogger başlatılamadı (kurtarma girişimi de başarısız).
+      Teşhis çıktısını inceleyin.
+      Manuel test: systemctl reset-failed pmlogger && systemctl start pmlogger && journalctl -u pmlogger -f
+  when:
+    - _pmlogger_active_check.stdout != 'active'
+    - _pmlogger_recovery is defined
+    - "'STILL_FAILED' in (_pmlogger_recovery.stdout | default(''))"
+  ignore_errors: true
+
+- name: pmproxy servisini etkinleştir ve başlat (REST API)
+  ansible.builtin.service:
+    name: pmproxy
+    state: started
+    enabled: true
+  ignore_errors: true   # eski RHEL'lerde olmayabilir
+
+# ── Doğrulama ────────────────────────────────────────────────────────
+- name: PCP servis durumları
+  ansible.builtin.shell: |
+    for svc in pmcd pmlogger pmproxy; do
+      state=$(systemctl is-active $svc 2>/dev/null || echo "not-found")
+      enabled=$(systemctl is-enabled $svc 2>/dev/null || echo "not-found")
+      echo "$svc: state=$state enabled=$enabled"
+    done
+  register: _pcp_svc_status
+  changed_when: false
+
+- name: PCP servis durumları
+  ansible.builtin.debug:
+    msg: "{{ _pcp_svc_status.stdout_lines }}"
+
+- name: pmcd'nin metrik toplayıp toplamadığını doğrula
+  ansible.builtin.shell: |
+    # Temel kernel metriği okunabiliyor mu?
+    pmval -s 1 kernel.all.load 2>/dev/null \
+      && echo "pmcd_ok" \
+      || echo "pmcd_error"
+  register: _pmcd_check
+  changed_when: false
+  ignore_errors: true
+
+- name: pmlogger arşiv dizinini listele
+  ansible.builtin.shell: |
+    set -o pipefail
+    hostname=$(hostname)
+    dir="{{ pcp_log_dir }}/${hostname}"
+    if [ -d "$dir" ]; then
+      echo "=== pmlogger arşiv dizini: $dir ==="
+      ls -lh "$dir" | tail -10
+      echo ""
+      total=$(du -sh "$dir" 2>/dev/null | cut -f1)
+      echo "Toplam boyut: ${total}"
+    else
+      echo "Dizin henüz oluşturulmadı: $dir"
+      echo "(pmlogger başladıktan birkaç dakika sonra oluşur)"
+    fi
+  register: _pmlogger_dir
+  changed_when: false
+
+- name: pmlogger arşiv dizini
+  ansible.builtin.debug:
+    msg: "{{ _pmlogger_dir.stdout_lines }}"
+
+- name: Etkin PMDA metrikleri örneği
+  ansible.builtin.shell: |
+    set -o pipefail
+    echo "=== Kullanılabilir metrik namespace (ilk 30) ==="
+    pminfo 2>/dev/null | head -30
+    echo ""
+    echo "=== Toplam metrik sayısı ==="
+    pminfo 2>/dev/null | wc -l
+  register: _metric_sample
+  changed_when: false
+
+- name: Metrik özeti
+  ansible.builtin.debug:
+    msg: "{{ _metric_sample.stdout_lines }}"
+
+- name: PCP log dizini mevcut boyutu
+  ansible.builtin.shell: |
+    du -sh "{{ pcp_log_dir }}" 2>/dev/null \
+      || echo "Dizin yok veya erişilemiyor"
+  register: _log_size
+  changed_when: false
+
+- name: PCP log dizini boyutu
+  ansible.builtin.debug:
+    msg: "{{ _log_size.stdout }}"
+
+# ── postgresql PMDA fail-loud doğrulama (yalnız PG düğümleri) ─────────
+# Install başarısızlığı ignore_errors ile sessizce
+# yutuluyordu; kurulum "başarılı" görünürken postgresql.* metrikleri yoktu.
+# Bu assert, PMDA metrik sunmuyorsa koşuyu AÇIKÇA düşürür.
+- name: postgresql PMDA metrik sayısı
+  ansible.builtin.shell: |
+    pminfo postgresql 2>/dev/null | wc -l
+  register: _pg_metric_count
+  changed_when: false
+  check_mode: false   # salt okunur yoklama (--check'te de koşar)
+  retries: 5
+  delay: 5
+  until: (_pg_metric_count.stdout | int) > 0
+  ignore_errors: true
+  when: "'patroni' in group_names"
+
+- name: postgresql PMDA metrikleri mevcut mu? (fail-fast)
+  ansible.builtin.assert:
+    that: (_pg_metric_count.stdout | default('0') | int) > 0
+    fail_msg: >-
+      postgresql PMDA metrik SUNMUYOR. Kontrol: grep postgresql
+      /etc/pcp/pmcd/pmcd.conf; tail /var/log/pcp/pmcd/postgresql.log;
+      pcp_monitor rolü + pg_hba 'local all pcp_monitor scram' satırı.
+    success_msg: "postgresql PMDA aktif: {{ _pg_metric_count.stdout }} metrik"
+  when: "'patroni' in group_names"
+
+# ── pmlogger açılış yarışı düzeltici ──────────────────────
+# Uygulama PMDA'sı pmlogger'dan geç hazır olursa metrik bir sonraki gece
+# yeniden başlangıcına dek arşivlenmez; bu servis bunu yakalar (bkz. şablon).
+- name: pmlogger-ad-yakala betiği
+  ansible.builtin.template:
+    src: pmlogger-ad-yakala.sh.j2
+    dest: /usr/local/bin/pmlogger-ad-yakala
+    mode: "0755"
+  notify: restart pmlogger-ad-yakala
+
+- name: pmlogger-ad-yakala servisi
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/pmlogger-ad-yakala.service
+    mode: "0644"
+    content: |
+      # Ansible yönetimli (pcp_setup)
+      [Unit]
+      Description=pmlogger acilis yarisi duzeltici (bulunamayan metrik cozulunce pmlogger yeniden baslatir)
+      After=pmlogger.service pmcd.service
+      [Service]
+      Type=simple
+      ExecStart=/usr/local/bin/pmlogger-ad-yakala
+      Restart=on-failure
+      RestartSec=60
+      Nice=19
+      [Install]
+      WantedBy=multi-user.target
+  register: _ad_yakala_birim
+  notify: restart pmlogger-ad-yakala
+
+- name: pmlogger-ad-yakala etkin ve çalışıyor
+  ansible.builtin.systemd:
+    name: pmlogger-ad-yakala.service
+    enabled: true
+    state: started
+    daemon_reload: "{{ _ad_yakala_birim is changed }}"
+  # --check'te birim dosyası yazılmaz; ilk dağıtımda systemd birimi bulamaz.
+  when: not (ansible_check_mode and (_ad_yakala_birim is changed))
+
+# ── ARŞİV METRİK KAPISI ───────────────────────────────────
+# pmlogger bilinmeyen adı açılışta bir kez uyarır ve o metriği HİÇ
+# yazmaz; türetilmiş metrik (PMID 511.*) ise 6.3.7'de her örneklemede
+# check_inst + tam döküm basar. Eski şablonda ~119 ölü ad vardı ve kimse
+# fark etmedi (ignore/advisory). Kapı: yapılandırmadaki HER ad var olmalı,
+# türetilmiş olmamalı, izlenen uygulama sürümünce desteklenmelidir.
+- name: Arşiv metrik kapısı — adları doğrula (salt okunur)
+  ansible.builtin.shell: |
+    set -o pipefail
+    C=/etc/pcp/pmlogger/config.patroni-ha
+    # Dosya yoksa (sıfır düğümde --check) ad listesi boş kalır; boş $M ile
+    # pminfo TÜM ad alanını çekerdi — ölçülecek bir şey yok, çık.
+    [ -s "$C" ] || { echo "sayi=0|yok=|turev=|desteksiz="; exit 0; }
+    M=$(awk '/^[[:space:]]*log .*\{/{b=1;next} /^[[:space:]]*\}/{b=0;next} b && $1 ~ /^[a-z][a-z0-9_]*\.[A-Za-z0-9_.]+$/ {print $1}' "$C" | sort -u)
+    [ -n "$M" ] || { echo "sayi=0|yok=|turev=|desteksiz="; exit 0; }
+    YOK=$(pminfo -m $M 2>&1 >/dev/null | sed -n 's/^.*[Ee]rror: *\([^:]*\): Unknown metric name.*$/\1/p; s/^\([^ :]*\): Unknown metric name.*$/\1/p' | sort -u | tr '\n' ' ')
+    TUREV=$(pminfo -m $M 2>/dev/null | awk '$2 == "PMID:" && $3 ~ /^511\./ {print $1}' | sort -u | tr '\n' ' ')
+    DESTEK=$(pminfo -f $M 2>&1 | awk '/^[a-z][a-z0-9_]*\./{m=$1} /not supported by this version/{print m}' | sort -u | tr '\n' ' ')
+    echo "sayi=$(echo $M | wc -w)|yok=${YOK}|turev=${TUREV}|desteksiz=${DESTEK}"
+  register: _pcp_kapi
+  changed_when: false
+  check_mode: false
+
+- name: "Arşiv metrik kapısı (fail-loud)"
+  ansible.builtin.assert:
+    that:
+      - (_pcp_kapi.stdout.split('|')[1] | regex_replace('^yok=', '') | trim) == ''
+      - (_pcp_kapi.stdout.split('|')[2] | regex_replace('^turev=', '') | trim) == ''
+      - (_pcp_kapi.stdout.split('|')[3] | regex_replace('^desteksiz=', '') | trim) == ''
+    fail_msg: >-
+      pmlogger yapılandırmasında yazılamayacak metrik var — {{ _pcp_kapi.stdout }}.
+      Şablon: roles/pcp_setup/templates/pmlogger.conf.j2 (kurallar başlıkta).
+    success_msg: "Arşiv metrik kapısı: {{ _pcp_kapi.stdout.split('|')[0] }} ad, hepsi geçerli"
+  when: not ansible_check_mode
+
+# PMDA'nın AD sunması yetmez (eski assert yalnız ad sayıyordu): bağlanıp
+# DEĞER üretmeli ve doğru kullanıcıyla bağlanmalı. Örnek: paket yaması
+# yapılandırmayı sıfırlar, PMDA 'postgres' süper kullanıcısıyla bağlanır.
+- name: Uygulama PMDA değer ve kimlik yoklaması (salt okunur)
+  ansible.builtin.shell: |
+    set -o pipefail
+    S=""
+    {% if 'postgresql' in _pcp_pmda_istenen %}
+    PGV=$(pminfo -f postgresql.stat.database.numbackends 2>&1 | grep -c ' value ' || true)
+    PGU=$(grep -o "as user '[^']*'" /var/log/pcp/pmcd/postgresql.log 2>/dev/null | tail -1 | cut -d"'" -f2)
+    S="$S|pg_deger=${PGV}|pg_kullanici=${PGU:-bilinmiyor}"
+    {% endif %}
+    {% if 'haproxy' in _pcp_pmda_istenen %}
+    HAV=$(pminfo -f haproxy.info.currconns haproxy.stat.status 2>&1 | grep -c ' value ' || true)
+    S="$S|haproxy_deger=${HAV}"
+    {% endif %}
+    echo "${S#|}"
+  register: _pcp_pmda_deger
+  changed_when: false
+  check_mode: false
+  retries: 6
+  delay: 10
+  until: >-
+    ('pg_deger=0' not in _pcp_pmda_deger.stdout)
+    and ('haproxy_deger=0' not in _pcp_pmda_deger.stdout)
+    and (('postgresql' not in _pcp_pmda_istenen) or ('pg_kullanici=' ~ pcp_pg_user) in _pcp_pmda_deger.stdout)
+  failed_when: false
+  when:
+    - _pcp_pmda_istenen | intersect(['postgresql', 'haproxy']) | length > 0
+    - not ansible_check_mode   # --check'te PMDA kurulmamış olabilir; 6×10 sn boşa bekleme
+
+- name: "Uygulama PMDA değer üretiyor mu? (fail-loud)"
+  ansible.builtin.assert:
+    that:
+      - "'pg_deger=0' not in _pcp_pmda_deger.stdout"
+      - "'haproxy_deger=0' not in _pcp_pmda_deger.stdout"
+      - ('postgresql' not in _pcp_pmda_istenen) or (('pg_kullanici=' ~ pcp_pg_user) in _pcp_pmda_deger.stdout)
+    fail_msg: >-
+      Uygulama PMDA'sı değer üretmiyor ya da yanlış kimlikle bağlı: {{ _pcp_pmda_deger.stdout }}
+      (beklenen PG kullanıcısı {{ pcp_pg_user }}). Kontrol: /etc/pcp/<pmda>/ yapılandırması,
+      /var/lib/pcp/pmdas/<pmda>/ sembolik bağı, /var/log/pcp/pmcd/<pmda>.log.
+    success_msg: "Uygulama PMDA: {{ _pcp_pmda_deger.stdout }}"
+  when:
+    - _pcp_pmda_istenen | intersect(['postgresql', 'haproxy']) | length > 0
+    - not ansible_check_mode
+
+# ── Kesme kapatan kayıt grupları arşivde OLMAMALI ────────
+# mem.zoneinfo.* / mem.buddyinfo.* her örnekte /proc/zoneinfo ve
+# /proc/buddyinfo okur; çekirdek bu okumada bölge kilidini kesmeler kapalı
+# (irqsave) tutar, süre çekirdek × bölge sayısıyla büyür. Birincil
+# pmlogger'ımız YALNIZ config.patroni-ha'yı yazar (control.d/local -c);
+# pmlogconf'un ürettiği config.default (zoneinfo/buddyinfo içerir —
+# örnek: 49 satır) hiçbir pmlogger tarafından KULLANILMAZ. Bu yüzden
+# pmlogconf grup dosyalarına dokunulmaz (paket dosyası; ek yazar = ek
+# sapma); kapı, gerçekten kullanılan yapılandırmayı ve çalışan pmlogger'ın
+# -c argümanını denetler.
+- name: pmlogger kayıt yapılandırması — zoneinfo/buddyinfo yok mu? (salt okunur)
+  ansible.builtin.shell: |
+    set -o pipefail
+    F=/etc/pcp/pmlogger/config.patroni-ha
+    [ -r "$F" ] || { echo "satir=DOSYA_YOK kullanilan=?"; exit 0; }
+    # mem.zoneinfo/buddyinfo adları ya da tüm 'mem' alt ağacı (tek başına ya da { mem } içinde)
+    C=$(grep -cE 'mem\.(zoneinfo|buddyinfo)|(^|[[:space:]{])mem([[:space:]}]|$)' "$F" || true)
+    YAPI=$(ps -o args= -C pmlogger 2>/dev/null | grep -oE -- '-c [^ ]+' | awk '{print $2}' | sort -u | tr '\n' ' ')
+    echo "satir=${C:-0} kullanilan=${YAPI:-yok}"
+  register: _pcp_kesme_grup
+  changed_when: false
+  check_mode: false
+
+- name: "Kesme kapatan kayıt grubu arşivde değil (fail-loud)"
+  ansible.builtin.assert:
+    that:
+      - "'satir=0 ' in _pcp_kesme_grup.stdout"
+      - "(_pcp_kesme_grup.stdout.split('kullanilan=')[1] | trim) in ['/etc/pcp/pmlogger/config.patroni-ha', 'yok']"
+    fail_msg: >-
+      zoneinfo/buddyinfo kaydı ya da beklenmeyen pmlogger yapılandırması: {{ _pcp_kesme_grup.stdout }}
+      (beklenen: satir=0, kullanilan=/etc/pcp/pmlogger/config.patroni-ha)
+    success_msg: "Kayıt yapılandırması temiz: {{ _pcp_kesme_grup.stdout }}"
+  when: not ansible_check_mode
+
+# ── pmlogger_daily son gece sonucu ───────────────────────
+# pmlogger_daily'yi elle BAŞLATMAYIN (ağır iş: birleştirme + sıkıştırma
+# + rapor; gece işini gündüze taşır). Yalnız son sonucu okunur. Düzeltme
+# sonrası ilk doğrulama ERTESİ GECEDEN sonra anlamlıdır; bu yüzden uyarı
+# verir, kurulumu durdurmaz.
+- name: pmlogger_daily son sonucu (salt okunur)
+  ansible.builtin.shell: |
+    set -o pipefail
+    R=$(systemctl show -p Result --value pmlogger_daily.service 2>/dev/null)
+    T=$(systemctl show -p ExecMainExitTimestamp --value pmlogger_daily.service 2>/dev/null)
+    H=$(journalctl -u pmlogger_daily --since -2d --no-pager -q 2>/dev/null | grep -m1 -oE 'Error: .*' || true)
+    echo "sonuc=${R:-bilinmiyor} zaman=${T:-hic_calismadi} hata=${H:-yok}"
+  register: _pcp_daily_son
+  changed_when: false
+  check_mode: false
+
+- name: "UYARI — pmlogger_daily son gece başarısız (arşiv sıkıştırma/silme çalışmıyor)"
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: {{ _pcp_daily_son.stdout }} — parametre bu koşuda düzeltildiyse
+      sonuç ERTESİ GECE {{ _pcp_takvim.pmlogger_daily | default('00:10') }} sonrası denetlenir
+      (systemctl show -p Result pmlogger_daily.service). Elle 'systemctl start pmlogger_daily' YAPMAYIN (ağır iş).
+  when: "'sonuc=success' not in _pcp_daily_son.stdout"

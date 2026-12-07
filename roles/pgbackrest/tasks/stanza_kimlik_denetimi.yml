@@ -1,0 +1,91 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  stanza_kimlik_denetimi.yml - stanza kimliği ön denetimi
+#
+#  Çağıran: playbooks/08-backup.yml, patroni.yml yazılmadan ve arşiv
+#  açılmadan önce (PG düğümlerinde, run_once). Kümenin system-id değeri ile yedek
+#  sunucusundaki aynı adlı stanzanın system-id değerini karşılaştırır;
+#  uyuşmazlıkta açık mesajla DURUR.
+#  DİKKAT: sıfır kurulumda bu kapı GEÇ kalır - küme 01 adımında
+#  arşiv açık başlar ve stanza oluşana dek archive-push başarısızdır; kapı
+#  durursa stanza hiç oluşmaz, başarısızlık kalıcı olur. Yeni
+#  kurulum için asıl koruma 01-patroni içindeki stanza_erken_denetim.yml'dir;
+#  bu kapı kurulu kümede (yeniden kurulum dışı uyuşmazlıklar) geçerlidir.
+#
+#  Yük: yalnız okur. Düğümde tek pg_control_system() sorgusu; yedek
+#  sunucusunda 'pgbackrest info' bu stanzanın bilgi dosyalarını okur ve
+#  arşiv dizinini listeler (yedek verisi okunmaz). Küme başına bir kez;
+#  ölçüm (lab): iki okuma görevi toplam 0,9 - 2,0 sn.
+# =====================================================================
+# Hiçbir şey silinmez ya da taşınmaz - eski stanzanın akıbeti DB ekibinin
+# kararıdır. Kapatma (bilinçli): -e pgbackrest_stanza_kimlik_denetimi=false
+- name: "Stanza kimliği: kümenin system-id değerini oku"
+  ansible.builtin.command: >-
+    su -s /bin/bash -c
+    "psql -tAc 'SELECT system_identifier FROM pg_control_system();'"
+    postgres
+  register: _kume_sysid
+  changed_when: false
+  run_once: true
+
+# Çıktı: en yeni db kaydının system-id'si | YOK (stanza yok/boş).
+# rc != 0 -> okunamadı (aşağıda uyarı; koşu durdurulmaz).
+# Sınır: stanza dizini var ama bilgi dosyası yok/bozuksa db listesi boş
+# gelir ve "YOK" sayılır (sınanmadı); o durumda stanza-create düşebilir.
+# Hedef 'backup' grubundan alınır ('backup_active' --limit ile localhost
+# dışlanınca oluşmaz).
+- name: "Stanza kimliği: yedek sunucusundaki stanzanın system-id değerini oku"
+  ansible.builtin.shell: |
+    set -o pipefail
+    sudo -u {{ pgbackrest_repo_user }} pgbackrest --stanza={{ pgbackrest_stanza }} info --output=json | \
+      python3 -c 'import sys,json; d=json.load(sys.stdin); db=(d[0].get("db") or []) if d else []; print(max(db, key=lambda x: x["id"])["system-id"] if db else "YOK")'
+  args:
+    executable: /bin/bash
+  delegate_to: "{{ groups['backup'][0] }}"
+  register: _stanza_sysid
+  changed_when: false
+  failed_when: false
+  run_once: true
+
+- name: "Stanza kimliği okunamadı - denetim yapılamadı (uyarı)"
+  ansible.builtin.debug:
+    msg: >-
+      UYARI: yedek sunucusunda '{{ pgbackrest_stanza }}' stanzasının
+      kimliği okunamadı (rc={{ _stanza_sysid.rc | default('?') }}):
+      {{ (_stanza_sysid.stderr | default('')) | truncate(300) }}
+      Kimlik ön denetimi YAPILAMADI; koşu sürüyor. Uyuşmazlık varsa
+      stanza-create adımı düşer.
+  run_once: true
+  when:
+    - not ansible_check_mode
+    - (_stanza_sysid.rc | default(1)) != 0
+
+- name: "KAPI: stanza bu kümeye mi ait?"
+  ansible.builtin.assert:
+    that:
+      - (_kume_sysid.stdout | trim) is match('^[0-9]+$')
+      - >-
+        (_stanza_sysid.stdout | trim) == 'YOK'
+        or (_stanza_sysid.stdout | trim) == (_kume_sysid.stdout | trim)
+    fail_msg: >-
+      DURDURULDU (patroni.yml ve DCS bu adımda değiştirilmedi; küme arşiv
+      AÇIK kurulduysa archive-push başarısızdır ve WAL BİRİKİR - pg_wal
+      doluluğunu izleyin, kararı geciktirmeyin): yedek sunucusundaki '{{ pgbackrest_stanza }}' stanzası başka bir
+      veritabanı kimliğine ait. Küme system-id:
+      {{ _kume_sysid.stdout | trim }}; stanza system-id:
+      {{ _stanza_sysid.stdout | trim }}. Olası nedenler: (1) küme
+      sıfırdan yeniden kuruldu, yedek sunucusunda eski kümenin
+      stanzası kaldı; (2) aynı stanza adını başka bir küme kullanıyor;
+      (3) ana sürüm yükseltmesi yapıldı (stanza-upgrade gerekir).
+      Eski stanzanın saklanması, kenara alınması ya da silinmesi DB
+      ekibinin kararıdır; otomasyon dokunmaz. Yönerge:
+      docs/tr/yedekleme-pgbackrest-plani.md (Stanza kimliği ön denetimi bölümü).
+    success_msg: >-
+      Stanza kimliği uygun ({{ 'stanza henüz yok'
+      if (_stanza_sysid.stdout | trim) == 'YOK' else 'system-id eşleşiyor' }}).
+  run_once: true
+  when:
+    - not ansible_check_mode
+    - (_stanza_sysid.rc | default(1)) == 0

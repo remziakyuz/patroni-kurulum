@@ -1,0 +1,25 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# ENTERPRISE DAVRANIŞ: pgbouncer.ini / userlist.txt
+# değişikliği artık RESTART DEĞİL RELOAD (SIGHUP) alır — mevcut istemci
+# bağlantıları DÜŞMEZ (pgbouncer'ın belgelenmiş online reload yolu).
+# 'try-reload-or-restart': servis çalışmıyorsa NO-OP (ilk kurulumda
+# başlatma start görevlerine bırakılır).
+# UYARI: listen_addr / listen_port / unix_socket_dir değişiklikleri
+# reload ile UYGULANMAZ — bu nadir değişikliklerde bakım penceresinde
+# 'systemctl restart pgbouncer{,-ro}' çalıştırın.
+- name: reload pgbouncer
+  ansible.builtin.command: systemctl try-reload-or-restart pgbouncer
+  changed_when: true
+
+- name: reload pgbouncer-ro
+  ansible.builtin.command: systemctl try-reload-or-restart pgbouncer-ro
+  changed_when: true
+
+# Systemd BİRİM dosyası değişimi reload ile uygulanamaz → gerçek restart.
+# (pgbouncer-ro özel unit'imizdir; birim içeriği değişirse tetiklenir.)
+- name: restart pgbouncer-ro
+  ansible.builtin.service:
+    name: pgbouncer-ro
+    state: restarted

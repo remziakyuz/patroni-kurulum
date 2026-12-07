@@ -1,0 +1,118 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  00-preflight.yml — kurulum ÖNCESİ doğrulamalar
+#
+#  TÜM preflight mantığı roles/preflight içindedir: satır-içi görev
+#  yoktur, her kontrol tek bir rolde ve tek bir yerde bakımı yapılır.
+#
+#    roles/preflight/tasks/main.yml        → controller ön koşulu +
+#                                            yapılandırma asert'leri
+#                                            (nodes, parolalar, VIP/VRID/
+#                                            port, yedekleme, LB grubu)
+#    roles/preflight/tasks/paket_depo.yml  → depo erişimi + paket ANA
+#                                            SÜRÜM teyidi (sabitlemeli)
+#    roles/preflight/tasks/lb_ag.yml       → VIP çakışması + LB→patroni
+#                                            ağ erişimi
+#
+#  Kullanım:
+#    ansible-playbook playbooks/00-preflight.yml
+#    ansible-playbook playbooks/00-preflight.yml -e preflight_enabled=false
+#  Atlama anahtarları: preflight_repo_check, preflight_pkg_version_check,
+#                      preflight_vip_check, preflight_lb_reach_check,
+#                      preflight_saat_check
+# =====================================================================
+
+- name: Preflight — yapılandırma doğrulama (controller)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tags: [always, preflight]
+  roles:
+    - preflight
+
+# KAPI: yeni kurulacak küme için yedek sunucusunda aynı adlı ESKİ stanza varsa
+# zincir burada, HİÇBİR değişiklik yapılmadan durur (00b işletim sistemi güncellemesinden de önce).
+# Aynı denetim 01-patroni.yml başında da vardır (01 tek başına koşulursa). Yalnız okur; ayrıntı ve
+# sınırlar roles/pgbackrest/tasks/stanza_erken_denetim.yml başlığında.
+- name: Preflight - yeni küme için eski stanza denetimi
+  hosts: patroni
+  gather_facts: false
+  tags: [always, preflight]
+  tasks:
+    - name: "KAPI: erken stanza denetimi"
+      ansible.builtin.include_role:
+        name: pgbackrest
+        tasks_from: stanza_erken_denetim
+      when:
+        - backup_enabled | bool
+        - (groups['backup'] | default([])) | length > 0
+        - pgbackrest_stanza_kimlik_denetimi | default(true) | bool
+
+- name: Preflight — paket deposu erişimi ve sürüm teyidi (hedef sunucular)
+  hosts: all:!localhost
+  gather_facts: false
+  tags: [always, preflight]
+  tasks:
+    - name: Depo ve paket sürüm kontrolleri
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: paket_depo
+
+    # Zaman, kurulumun sessiz kırılma noktalarından biridir (etcd drift,
+    # Patroni ttl/gözcü penceresi, TLS notBefore) — ÖNCE ölçülür.
+    - name: Zaman kontrolleri (saat farkı + tek düzenleyici)
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: zaman
+
+    - name: Başka proje önlem izleri (uyarı)
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: yabanci_iz
+
+- name: Preflight — gözcü (watchdog) kullanılabilirliği
+  hosts: patroni
+  gather_facts: false
+  tags: [always, preflight]
+  tasks:
+    - name: Gözcü kapısı
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: gozcu
+
+- name: Preflight — DB düğümleri donanım özdeşliği
+  hosts: patroni
+  gather_facts: false
+  tags: [always, preflight]
+  tasks:
+    - name: Donanım özdeşliği kapısı
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: donanim_ozdes
+      when: preflight_hw_enabled | default(true) | bool
+
+# serial 1: düğümler TEK TEK ölçülür — eşzamanlı ölçüm ortak depolamayı
+# şişirip sonucu kirletir (etcd_disk.yml başlığı).
+- name: Preflight — etcd disk gecikmesi (fdatasync)
+  hosts: patroni
+  serial: 1
+  gather_facts: false
+  tags: [always, preflight]
+  tasks:
+    - name: etcd disk kapısı
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: etcd_disk
+      when: preflight_etcd_disk_enabled | default(true) | bool
+
+- name: Preflight — LB ağ kontrolleri (VIP çakışması + patroni erişimi)
+  hosts: haproxy
+  gather_facts: false
+  tags: [always, preflight]
+  tasks:
+    - name: LB ağ kontrolleri
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: lb_ag

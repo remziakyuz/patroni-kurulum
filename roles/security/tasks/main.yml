@@ -1,0 +1,100 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  security role — görev orkestrasyon  — v1.0
+#  Tüm task dosyaları tags ile çalıştırılabilir.
+# =====================================================================
+
+# ── KORUMA: security rolü Ansible controller'a UYGULANMAZ ────────────
+# (Derinlemesine savunma.) Play düzeyinde localhost
+# zaten hariç tutulur (03-security.yml: hosts: all:!localhost); bu blok,
+# rol başka bir play/playbook'tan yanlışlıkla localhost'a veya
+# connection=local bir host'a uygulanırsa sessizce ve GÜVENLE atlar.
+- name: "Controller koruması — bu host'ta security rolü atlanıyor"
+  ansible.builtin.debug:
+    msg: >-
+      '{{ inventory_hostname }}' controller/local bağlantıdır — güvenlik
+      sertleştirmesi UYGULANMAZ (kural: localhost'ta hiçbir değişiklik
+      yapılmaz). Hedef sunucular için envanterdeki SSH host'larını kullanın.
+  when: >-
+    inventory_hostname == 'localhost'
+    or ansible_connection | default('ssh') == 'local'
+  tags: [always]
+
+- name: Controller'da rolü sonlandır
+  ansible.builtin.meta: end_host
+  when: >-
+    inventory_hostname == 'localhost'
+    or ansible_connection | default('ssh') == 'local'
+  tags: [always]
+
+# Servis varlığı tespiti — diğer tüm task'lar buna dayanır
+- name: Servis bilgilerini topla
+  ansible.builtin.service_facts:
+  tags: [always]
+
+- name: PAM kaynak limitleri (fork bomb + proses koruması)
+  ansible.builtin.import_tasks: pam_limits.yml
+  tags: [security, pam, fork_bomb]
+
+- name: Per-user systemd slice izolasyonu (root erişimini koru)
+  ansible.builtin.import_tasks: user_limits.yml
+  tags: [security, pam, fork_bomb, user_limits]
+
+# sysctl/audit görevlerinden ÖNCE: yabancı dosyalar kaldırılır, sonra
+# bizim değerlerimiz yeniden uygulanır (dokunulmaz küme).
+- name: Başka otomasyon izlerini temizle (önlem playbook kalıntıları)
+  ansible.builtin.import_tasks: yabanci_iz_temizle.yml
+  tags: [security, yabanci_iz]
+
+- name: Kernel / sysctl güvenlik parametreleri
+  ansible.builtin.import_tasks: sysctl.yml
+  tags: [security, sysctl, kernel]
+
+- name: Systemd servis sertleştirme (drop-in dosyaları)
+  ansible.builtin.import_tasks: systemd_hardening.yml
+  tags: [security, systemd, services]
+
+- name: Dosya sistemi sertleştirme (/tmp, core dump)
+  ansible.builtin.import_tasks: filesystem.yml
+  tags: [security, filesystem, tmp]
+
+- name: SSH sertleştirme
+  ansible.builtin.import_tasks: ssh.yml
+  tags: [security, ssh]
+
+- name: Ağ hız sınırlama (firewalld)
+  ansible.builtin.import_tasks: network.yml
+  tags: [security, network, firewall]
+
+- name: Audit loglama (auditd)
+  ansible.builtin.import_tasks: audit.yml
+  tags: [security, audit]
+
+- name: SELinux yerel politika modülleri (NoNewPrivileges uyumu)
+  ansible.builtin.import_tasks: selinux_modules.yml
+  tags: [security, selinux, selinux_modules]
+
+# Servis yüzeyi daraltma: mimarinin gerektirmediği
+# birimler kapatılır + zorunlu servislerin aktifliği doğrulanır
+- name: Servis yüzeyi daraltma (gereksiz servisleri kapat)
+  ansible.builtin.import_tasks: service_surface.yml
+  tags: [security, services, service_surface]
+
+# Opsiyonel modüller (vars.yml BÖLÜM D — varsayılan kapalı):
+# AIDE dosya bütünlüğü + fail2ban brute-force koruması
+- name: AIDE dosya bütünlüğü izleme (sec_aide_enabled)
+  ansible.builtin.import_tasks: aide.yml
+  tags: [security, aide]
+
+- name: fail2ban SSH brute-force koruması (sec_fail2ban_enabled)
+  ansible.builtin.import_tasks: fail2ban.yml
+  tags: [security, fail2ban]
+
+# Reboot karar verisi — HİÇBİR değişiklik yapmaz (salt okuma).
+# AŞAMA 3 (03-security.yml) _sec_first_hardening ve _sec_reboot_reasons
+# fact'lerine göre reboot / rolling-restart / hiçbir-şey kararı verir.
+- name: Reboot gereklilik kontrolü (canlı durum ↔ istenen durum)
+  ansible.builtin.import_tasks: reboot_check.yml
+  tags: [always]

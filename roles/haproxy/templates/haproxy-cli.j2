@@ -1,0 +1,40 @@
+#!/bin/bash
+# =====================================================================
+#  haproxy-cli — HAProxy çalışma zamanı komutunu GÜNCEL worker'a gönder
+#  (Ansible yönetir: roles/haproxy — elle düzenlemeyin)
+#
+#  NEDEN: hitless reload sonrası ESKİ worker'lar açık
+#  oturumları bitene dek (günlerce) yaşar ve /run/haproxy/admin.sock'a
+#  HEPSİ yanıt verir (ölçüm: 3 worker, 12 sorguda 3/5/4 dağılım).
+#  Admin soketine yazılan 'set server … state drain' rastgele bir worker'a
+#  gider — yeni bağlantıları alan güncel worker'a ulaşmayabilir; okunan
+#  durum da rastgele bir worker'ın (eski yapılandırmalı) görüşüdür.
+#  Master CLI ('-S', haproxy.service drop-in 20-master-cli.conf) '@1' ile
+#  yalnız GÜNCEL worker'ı hedefler. Soket yoksa (restart bekleniyor)
+#  admin.sock'a düşülür ve stderr'e uyarı yazılır.
+#
+#  Kullanım: haproxy-cli show servers state
+#            echo "show stat" | haproxy-cli
+# =====================================================================
+set -o pipefail
+MASTER=/run/haproxy/master.cli
+ADMIN=/run/haproxy/admin.sock
+if [ "$#" -gt 0 ]; then KOMUT="$*"; else KOMUT=$(cat); fi
+# HAProxy hata metni döndürse de socat 0 çıkar: bilinen hata
+# kalıplarında 1 dönülür → ha-drain/lag-guard başarısızlığı görür.
+cevap() {
+  local out; out=$(cat)
+  printf '%s\n' "$out"
+  if printf '%s' "$out" | grep -qiE '^(No such (server|backend)|Unknown command|Require .* level|Permission denied|.*: not found)'; then
+    return 1
+  fi
+}
+if [ -S "$MASTER" ]; then
+  printf '@1 %s\n' "$KOMUT" | socat -t 5 stdio UNIX-CONNECT:"$MASTER" | cevap
+elif [ -S "$ADMIN" ]; then
+  echo "haproxy-cli: UYARI master CLI yok — admin.sock (worker belirsiz)" >&2
+  printf '%s\n' "$KOMUT" | socat -t 5 stdio UNIX-CONNECT:"$ADMIN" | cevap
+else
+  echo "haproxy-cli: HAProxy soketi yok" >&2
+  exit 2
+fi

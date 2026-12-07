@@ -1,0 +1,21 @@
+#pmdahotproc
+Version 1.0
+
+# =====================================================================
+#  hotproc predicate — /var/lib/pcp/pmdas/proc/hotproc.conf
+#  Ansible tarafından yönetilir (pcp_setup rolü) — elle düzenlemeyin.
+#
+#  Gramer ve birimler pmdaproc(1) man sayfasından doğrulandı (PCP 6.3.7):
+#    cpuburn      : proses CPU kullanımı (1.0 = 1 çekirdek)
+#    residentsize : RSS, Kbyte
+#    iowait       : I/O beklemede geçen sn/sn (refresh aralığında)
+#    iodemand     : okuma+yazma Kbyte/s (refresh aralığında)
+#  Değişiklik pmcd restart gerektirmez:
+#    pmstore hotproc.control.reload_config 1
+# =====================================================================
+
+cpuburn > {{ pcp_hotproc_cpu_cores }} ||
+residentsize > {{ (pcp_hotproc_rss_mb | int) * 1024 }} ||
+iowait > {{ pcp_hotproc_iowait }} ||
+iodemand > {{ (pcp_hotproc_iodemand_mbs | int) * 1024 }}{% for p in pcp_hotproc_always_track %} ||
+fname == "{{ p }}"{% endfor %}

@@ -1,0 +1,93 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  I/O Scheduler Optimizasyonu
+#
+#  Sanal disk (virtio vd* / SCSI sd*): mq-deadline + readahead (128-256KB)
+#    - Deadline: throughput/latency dengesi, starvation engeller
+#    - sd* kurallarındaki rotational=="0" şartı KALDIRILDI —
+#      sanal diskler rotational=1 bildirir,
+#      şart yüzünden udev kuralı hiç tetiklenmiyor ve ayar reboot'ta uçuyordu.
+#
+#  NVMe: none + readahead 0 (kendi iç kuyruğunu yönetir) — per-device istisna
+#
+#  LVM (dm-*): PG I/O'su LV üzerinden akar; dm katmanının KENDİ read_ahead_kb
+#  değeri geçerlidir → dm-* aygıtlarına da readahead uygulanır.
+# =====================================================================
+
+- name: Blok aygıtlarını tespit et (vd*, sd*, nvme*, dm-*)
+  ansible.builtin.shell: |
+    set -o pipefail
+    lsblk -d -o KNAME,TYPE 2>/dev/null | awk '$2=="disk" || $2=="lvm" {print $1}'
+  register: _block_devices
+  changed_when: false
+  failed_when: false
+
+- name: I/O Scheduler ve readahead udev kuralı yaz
+  ansible.builtin.copy:
+    dest: /etc/udev/rules.d/60-postgresql-io.rules
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # PostgreSQL I/O optimizasyonu — ansible tarafından yönetilir
+      # Sanal disk (virtio-blk): mq-deadline scheduler
+      ACTION=="add|change", KERNEL=="vd[a-z]", ATTR{queue/scheduler}="{{ pg_io_scheduler }}"
+      ACTION=="add|change", KERNEL=="vd[a-z]", ATTR{queue/read_ahead_kb}="{{ pg_io_readahead_kb }}"
+      # SCSI/SATA (sanal diskler rotational=1 bildirir — şart konmaz)
+      ACTION=="add|change", KERNEL=="sd[a-z]", ATTR{queue/scheduler}="{{ pg_io_scheduler }}"
+      ACTION=="add|change", KERNEL=="sd[a-z]", ATTR{queue/read_ahead_kb}="{{ pg_io_readahead_kb }}"
+      # LVM dm katmanı: PG I/O'su buradan akar — readahead LV'de de geçerli olmalı
+      ACTION=="add|change", KERNEL=="dm-[0-9]*", ATTR{queue/read_ahead_kb}="{{ pg_io_readahead_kb }}"
+      # NVMe: no-op scheduler (per-device istisna)
+      ACTION=="add|change", KERNEL=="nvme[0-9]n[0-9]", ATTR{queue/scheduler}="none"
+      ACTION=="add|change", KERNEL=="nvme[0-9]n[0-9]", ATTR{queue/read_ahead_kb}="0"
+
+# IDEMPOTENT: mevcut değer istenenle aynıysa YAZILMAZ ve
+# changed raporlanmaz (eski sürüm changed_when: true ile her koşuda
+# "changed" üretiyordu).
+- name: I/O Scheduler runtime uygula
+  ansible.builtin.shell: |
+    set -o pipefail
+    changed=0
+    for dev in {{ _block_devices.stdout_lines | join(' ') }}; do
+      sched_path="/sys/block/$dev/queue/scheduler"
+      ra_path="/sys/block/$dev/queue/read_ahead_kb"
+      [[ -f "$sched_path" ]] || continue
+      # NVMe: none/0 · dm-* (LVM): scheduler yok, yalniz readahead · digerleri: pg_io_scheduler
+      if echo "$dev" | grep -q "^nvme"; then
+        want_sched="none"; want_ra="0"
+      elif echo "$dev" | grep -q "^dm-"; then
+        want_sched="none"; want_ra="{{ pg_io_readahead_kb }}"
+      else
+        want_sched="{{ pg_io_scheduler }}"; want_ra="{{ pg_io_readahead_kb }}"
+      fi
+      cur_sched=$(sed -n 's/.*\[\(.*\)\].*/\1/p' "$sched_path")
+      cur_ra=$(cat "$ra_path" 2>/dev/null || echo "")
+      if [ "$cur_sched" != "$want_sched" ]; then
+        echo "$want_sched" > "$sched_path" 2>/dev/null && changed=1 || true
+      fi
+      if [ "$cur_ra" != "$want_ra" ]; then
+        echo "$want_ra" > "$ra_path" 2>/dev/null && changed=1 || true
+      fi
+    done
+    echo "IO_CHANGED=$changed"
+  register: _io_apply
+  changed_when: "'IO_CHANGED=1' in _io_apply.stdout"
+  when: _block_devices.stdout_lines | length > 0
+
+- name: I/O Scheduler doğrula
+  ansible.builtin.shell: |
+    for dev in {{ _block_devices.stdout_lines | join(' ') }}; do
+      sched=$(cat /sys/block/$dev/queue/scheduler 2>/dev/null || echo "N/A")
+      ra=$(cat /sys/block/$dev/queue/read_ahead_kb 2>/dev/null || echo "N/A")
+      echo "$dev: scheduler=$sched readahead=${ra}KB"
+    done
+  register: _io_verify
+  changed_when: false
+  failed_when: false
+
+- name: I/O ayarları
+  ansible.builtin.debug:
+    msg: "{{ _io_verify.stdout_lines }}"

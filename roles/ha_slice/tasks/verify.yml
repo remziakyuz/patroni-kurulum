@@ -1,0 +1,54 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  verify.yml — AŞAMA 4: durum doğrulaması (salt okuma)
+#  Playbook verify play'lerinden çağrılır; rapor için fact üretir.
+#  Üretim düğümünde OOM ÜRETİLMEZ; yalnız sınırın uygulandığı ölçülür.
+# =====================================================================
+
+- name: Bellek boyutlarını hesapla
+  ansible.builtin.include_tasks: sizes.yml
+
+- name: Gerçek cgroup durumu
+  ansible.builtin.include_tasks: cgstate.yml
+
+- name: cgroup dosyaları ve olay sayaçları
+  ansible.builtin.shell: |
+    set -o pipefail
+    echo "slice_min=$(cat /sys/fs/cgroup/{{ ha_slice_name }}/memory.min 2>/dev/null || echo YOK)"
+    echo "slice_low=$(cat /sys/fs/cgroup/{{ ha_slice_name }}/memory.low 2>/dev/null || echo YOK)"
+    echo "slice_peak=$(cat /sys/fs/cgroup/{{ ha_slice_name }}/memory.peak 2>/dev/null || echo YOK)"
+    echo "sys_high=$(cat /sys/fs/cgroup/system.slice/memory.high)"
+    echo "sys_max=$(cat /sys/fs/cgroup/system.slice/memory.max)"
+    echo "sys_peak=$(cat /sys/fs/cgroup/system.slice/memory.peak)"
+    echo "sys_anon=$(awk '/^anon /{print $2}' /sys/fs/cgroup/system.slice/memory.stat)"
+    echo "sys_events=$(tr '\n' ' ' < /sys/fs/cgroup/system.slice/memory.events)"
+  register: _ha_verify_raw
+  changed_when: false
+
+- name: Doğrulama fact'i
+  ansible.builtin.set_fact:
+    ha_slice_verify: >-
+      {{ dict(_ha_verify_raw.stdout_lines | map('regex_replace', '^([^=]+)=(.*)$', '\1') | list
+              | zip(_ha_verify_raw.stdout_lines | map('regex_replace', '^([^=]+)=(.*)$', '\2') | list))
+         | combine({'cgroups': _ha_cg, 'misplaced': _ha_misplaced}) }}
+
+- name: "Slice yalıtımı doğrulaması ({{ ha_slice_name }} + system.slice)"
+  ansible.builtin.assert:
+    that:
+      - _ha_misplaced | length == 0
+      - ha_slice_verify.slice_min == _ha_mem_min_b | string
+      - ha_slice_verify.slice_low == _ha_mem_low_b | string
+      - not (system_slice_cap_enabled | bool) or ha_slice_verify.sys_max == _sys_mem_max_b | string
+      - not (system_slice_cap_enabled | bool) or ha_slice_verify.sys_high == _sys_mem_high_b | string
+    fail_msg: "Slice yalıtımı beklenen durumda değil: {{ ha_slice_verify }}"
+  when: ha_slice_enabled | bool
+
+- name: Slice yalıtımı özeti
+  ansible.builtin.debug:
+    msg: >-
+      {{ ha_slice_name }} min/low/peak = {{ ha_slice_verify.slice_min }}/{{ ha_slice_verify.slice_low }}/{{ ha_slice_verify.slice_peak }}
+      · system.slice high/max/peak = {{ ha_slice_verify.sys_high }}/{{ ha_slice_verify.sys_max }}/{{ ha_slice_verify.sys_peak }}
+      · anon={{ ha_slice_verify.sys_anon }} · events: {{ ha_slice_verify.sys_events }}
+      · cgroups: {{ _ha_cg }}

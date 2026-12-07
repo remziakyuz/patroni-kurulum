@@ -1,0 +1,27 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  ortak/aide-onay-baslangic.yml - AIDE onaylı değişiklik aralığının başı
+#
+#  Sistemi değiştiren playbook'un İLK play'i olarak içe alınır; son play
+#  ortak/aide-onay-isareti.yml'dir. Bu play yalnız denetleyicide bir
+#  değişken tanımlar (zaman damgası); hiçbir sistemde değişiklik yapmaz,
+#  sunucuya bağlanmaz. Zincirde (patroni-infra-kur) ilk playbook'un
+#  değeri korunur.
+#
+#  Neden: gece taraması bir dosyayı yalnız ctime'ı bir playbook koşusunun
+#  [başlangıç, bitiş] aralığındaysa tabana alır. Aralık olmasaydı işaret,
+#  son tabandan beri olan HER değişikliği (elle yapılmış ve alarm vermiş
+#  olanlar dahil) aklardı (Yüksek).
+# =====================================================================
+- name: AIDE onaylı değişiklik aralığı başlangıcı
+  hosts: localhost
+  gather_facts: false
+  become: false
+  tags: [always]
+  tasks:
+    - name: Başlangıç zamanı (yalnız denetleyicide değişken)
+      ansible.builtin.set_fact:
+        aide_onay_baslangic: "{{ lookup('ansible.builtin.pipe', 'date +%s') }}"
+      when: aide_onay_baslangic is not defined

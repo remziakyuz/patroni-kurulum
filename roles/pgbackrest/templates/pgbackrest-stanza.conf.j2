@@ -1,0 +1,41 @@
+# {{ pgbackrest_repo_conf_d }}/{{ pgbackrest_stanza }}.conf - YEDEK SUNUCUSU, {{ pgbackrest_stanza }} kümesi
+# ansible tarafından yönetilir (pgbackrest rolü) - elle düzenlemeyin.
+#
+# Depo seçeneklerinin HEPSİ burada, stanza bölümünde açıkça yazılır: ana
+# dosyada başka bir kümenin (eski düzen) [global] değerleri bulunsa bile bu
+# kümeye sızmaz (stanza bölümü [global]'i ezer; sınandı).
+
+[{{ pgbackrest_stanza }}]
+repo1-path={{ pgbackrest_repo_path }}
+# Saklama: {{ pgbackrest_retention_full }} full = PITR zaman aralığı; full süresi dolunca
+# bağlı diff/incr ve WAL otomatik expire olur.
+repo1-retention-full={{ pgbackrest_retention_full }}
+# Bundle: küçük dosyalar paketlenir (az inode, hızlı yedek/restore)
+repo1-bundle={{ pgbackrest_repo_bundle }}
+# Blok-artımlı: değişen bloklar saklanır -> küçük diff/incr, hızlı delta restore
+repo1-block={{ pgbackrest_repo_block }}
+# Depo şifreleme - parola vault'ta (vault_pgbackrest_cipher_pass); stanza başına
+repo1-cipher-type=aes-256-cbc
+repo1-cipher-pass={{ pgbackrest_cipher_pass }}
+
+compress-type={{ pgbackrest_compress_type }}
+compress-level={{ pgbackrest_compress_level }}
+process-max={{ pgbackrest_process_max_repo }}
+# start-fast: checkpoint beklemeden yedek başlar
+start-fast=y
+# Yedek REPLİKADAN alınır - primary'ye yedek I/O yükü binmez
+backup-standby=y
+# separate_wal: pg_wal symlink'i restore'da korunur
+link-all={{ pgbackrest_link_all }}
+
+# Düğümler (yedek sunucusu düğümlerin TLS sunucusuna bu kümenin CA'sının
+# verdiği sertifikayla bağlanır)
+{% for h in groups['patroni'] %}
+pg{{ loop.index }}-host={{ hostvars[h].node_public_ip }}
+pg{{ loop.index }}-host-type=tls
+pg{{ loop.index }}-host-port={{ pgbackrest_tls_port }}
+pg{{ loop.index }}-host-ca-file={{ pgbackrest_repo_tls_dir }}/ca.crt
+pg{{ loop.index }}-host-cert-file={{ pgbackrest_repo_tls_dir }}/server.crt
+pg{{ loop.index }}-host-key-file={{ pgbackrest_repo_tls_dir }}/server.key
+pg{{ loop.index }}-path=/var/lib/pgsql/{{ postgres_version }}/data
+{% endfor %}

@@ -1,0 +1,650 @@
+#!/usr/bin/env bash
+{% set _is_patroni = 'patroni' in group_names %}
+{% set _is_haproxy = 'haproxy' in group_names %}
+{% set _is_admin = not (_is_patroni or _is_haproxy) %}
+{% set _mode = 'patroni' if _is_patroni else ('haproxy' if _is_haproxy else 'admin') %}
+{% set _first_node_ip = patroni_nodes[0].ip %}
+{% set _node_ips = patroni_nodes | map(attribute='ip') | join(' ') %}
+{% set _lb_ips = groups['haproxy'] | default([]) | map('extract', hostvars, 'ansible_host') | join(' ') %}
+{% if _is_patroni %}{% set _ctx_ca = tls_dir_patroni ~ '/ca.crt' %}{% elif _is_haproxy %}{% set _ctx_ca = tls_dir_haproxy ~ '/ca.crt' %}{% else %}{% set _ctx_ca = tls_local_dir ~ '/ca.crt' %}{% endif %}
+# =============================================================================
+#  Patroni HA Altyapı Yönetim Alias'ları
+#  Ansible tarafından oluşturuldu (admin_aliases rolü — tarih yok:
+#  şablona gömülü koşu tarihi her gün sahte-changed üretir)
+#  Düğüm: {{ inventory_hostname }} | MOD: {{ _mode | upper }}
+#
+#  ÜÇ BAĞLAM (aynı komutlar her yerde çalışır):
+#    patroni : PG doğrudan bu düğümün IP'sine; patronictl/etcd yerel
+#    haproxy : PG VIP üzerinden ({{ haproxy_vip }}); pt-* REST, etcd-* ssh ile
+#    admin   : mimari DIŞI yönetim sunucusu; PG VIP, pt-* REST, yönetim ssh ile
+#
+#  GİZLİ VERİ: Bu dosya sır İÇERMEZ (herkes okuyabilir). Kimlik bilgileri:
+#    ~/.pgpass                    → psql parolası (0600, Ansible root'a yazar)
+#    ~/.patroni-aliases-secrets   → HAPROXY_STATS_AUTH vb. (0600)
+#
+#  Aktif etmek: source /etc/profile.d/99-patroni-aliases.sh   |  Yardım: infra-help
+# =============================================================================
+
+# Sadece interaktif shell'de yükle
+[[ $- != *i* ]] && return
+
+# Kullanıcıya özel sırlar (varsa) — HAPROXY_STATS_AUTH="kullanici:parola"
+[[ -r "$HOME/.patroni-aliases-secrets" ]] && source "$HOME/.patroni-aliases-secrets"
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  RENK TANIMLARI
+# ─────────────────────────────────────────────────────────────────────────────
+_C_RESET='\033[0m'; _C_BOLD='\033[1m'
+_C_GREEN='\033[0;32m'; _C_YELLOW='\033[0;33m'; _C_RED='\033[0;31m'; _C_CYAN='\033[0;36m'
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  ORTAM — bağlama göre bağlantı hedefleri
+# ─────────────────────────────────────────────────────────────────────────────
+_PA_MODE="{{ _mode }}"
+_PA_VIP="{{ haproxy_vip }}"
+_PA_NODES="{{ _node_ips }}"
+
+# psql/pgbench: PGDG-18 varsa onu, yoksa PATH'teki istemciyi kullan
+if [[ -x /usr/pgsql-{{ postgres_version }}/bin/psql ]]; then
+    PSQL_BIN=/usr/pgsql-{{ postgres_version }}/bin/psql
+    PGBENCH_BIN=/usr/pgsql-{{ postgres_version }}/bin/pgbench
+else
+    PSQL_BIN=$(command -v psql 2>/dev/null || echo psql)
+    PGBENCH_BIN=$(command -v pgbench 2>/dev/null || echo pgbench)
+fi
+export PSQL_BIN PGBENCH_BIN PGUSER=postgres
+# Parola ~/.pgpass'tan gelir (PGPASSWORD export edilmez — sır hijyeni).
+
+{% if infra_tls_enabled | bool %}
+# TLS etkin (infra_ssl_tls=enable) — psql sunucu sertifikasını CA ile doğrular
+export PGSSLMODE=verify-ca
+export PGSSLROOTCERT={{ _ctx_ca }}
+_PA_REST_SCHEME="https"
+_PA_REST_CURL="curl -s --cacert {{ _ctx_ca }}"
+_PA_STATS_SCHEME="https"
+{% else %}
+_PA_REST_SCHEME="http"
+_PA_REST_CURL="curl -s"
+_PA_STATS_SCHEME="http"
+{% endif %}
+
+{% if _is_patroni %}
+# PATRONI DÜĞÜMÜ: PostgreSQL bu düğümün kendi IP'sinde dinler
+# (listen: cluster_ip + public_ip — 127.0.0.1 DEĞİL)
+_PG_HOST="{{ node_public_ip }}"
+_PG_PORT="5432"
+export PATRONI_CONFIG=/etc/patroni/patroni.yml
+export ETCD_ENDPOINTS="{% for n in nodes %}{{ etcd_scheme }}://{{ n.cluster_ip }}:2379{% if not loop.last %},{% endif %}{% endfor %}"
+{% if infra_tls_enabled | bool %}
+export ETCDCTL_CACERT={{ tls_dir_etcd }}/ca.crt
+export ETCDCTL_CERT={{ tls_dir_etcd }}/server.crt
+export ETCDCTL_KEY={{ tls_dir_etcd }}/server.key
+{% endif %}
+_PA_REST="${_PA_REST_SCHEME}://{{ node_public_ip }}:{{ patroni_rest_port }}"
+{% else %}
+# {{ _mode | upper }} BAĞLAMI: PostgreSQL'e VIP üzerinden (HAProxy → primary)
+_PG_HOST="{{ haproxy_vip }}"
+_PG_PORT="{{ haproxy_write_port }}"
+{% endif %}
+
+# Yönetim bağlantıları (yazma=primary; okuma=replikalar; pgbouncer havuzları)
+_PSQL="$PSQL_BIN -h $_PG_HOST -p $_PG_PORT -U postgres"
+_PSQL_RO="$PSQL_BIN -h {{ haproxy_vip }} -p {{ haproxy_read_port }} -U postgres"
+_PSQL_PB="$PSQL_BIN -h {{ haproxy_vip }} -p {{ pgbouncer_write_port }} -U postgres"
+_PSQL_PBRO="$PSQL_BIN -h {{ haproxy_vip }} -p {{ pgbouncer_read_port }} -U postgres"
+{% if _is_haproxy %}
+_PA_STATS="${_PA_STATS_SCHEME}://127.0.0.1:{{ haproxy_stats_port }}"
+{% else %}
+_PA_STATS="${_PA_STATS_SCHEME}://{{ haproxy_vip }}:{{ haproxy_stats_port }}"
+{% endif %}
+
+# Uzak yönetim (patroni dışı bağlamlarda pt-/etcd- yönetim komutları için)
+_PA_SSH="ssh root@{{ _first_node_ip }}"
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  YARDIMCI FONKSİYONLAR
+# ─────────────────────────────────────────────────────────────────────────────
+_pa_header() { echo -e "${_C_BOLD}${_C_CYAN}━━━ $* ━━━${_C_RESET}"; }
+_pa_ok()     { echo -e "${_C_GREEN}✔  $*${_C_RESET}"; }
+_pa_warn()   { echo -e "${_C_YELLOW}⚠  $*${_C_RESET}"; }
+_pa_err()    { echo -e "${_C_RED}✖  $*${_C_RESET}"; }
+
+# HAProxy stats kimlik bilgisi: root ise haproxy.cfg'den oku; değilse
+# $HAPROXY_STATS_AUTH ("kullanici:parola") beklenir.
+_pa_stats_auth() {
+    if [[ -n "$HAPROXY_STATS_AUTH" ]]; then echo "$HAPROXY_STATS_AUTH"; return; fi
+    if [[ -r /etc/haproxy/haproxy.cfg ]]; then
+        awk '/stats auth/{print $3; exit}' /etc/haproxy/haproxy.cfg; return
+    fi
+    return 1
+}
+
+# Yanıt veren ilk Patroni REST endpoint'ini bul (küme-geneli sorgular için)
+_pa_rest_any() {
+    local ip
+    for ip in $_PA_NODES; do
+        if $_PA_REST_CURL -o /dev/null --max-time 3 \
+            "${_PA_REST_SCHEME}://${ip}:{{ patroni_rest_port }}/cluster" 2>/dev/null; then
+            echo "${_PA_REST_SCHEME}://${ip}:{{ patroni_rest_port }}"; return 0
+        fi
+    done
+    return 1
+}
+
+# Tüm alias gruplarını listele
+infra-help() {
+    _pa_header "Patroni HA Yönetim Alias'ları — MOD: ${_PA_MODE^^}"
+    echo -e "${_C_BOLD}GRUP       PREFIX   AÇIKLAMA${_C_RESET}"
+    echo "─────────────────────────────────────────────────────"
+    echo "Patroni    pt-      Küme durumu{{ '' if _is_patroni else ' (REST)' }}, switchover{{ '' if _is_patroni else ' (ssh)' }}, config"
+    echo "PostgreSQL pg-      Sorgu, replikasyon, performans, bakım"
+    echo "etcd       etcd-    DCS sağlık, üye, anahtarlar{{ '' if _is_patroni else ' (ssh üzerinden)' }}"
+{% if _is_haproxy %}
+    echo "HAProxy    ha-      Yük dengeleyici yönetimi (yerel socket)"
+    echo "Keepalived kl-      VIP/VRRP yönetimi"
+    echo "PgBouncer  pb-      Bağlantı havuzu yönetimi (yerel konsol)"
+{% else %}
+    echo "HAProxy    ha-      Backend durumu (stats), VIP bağlantı testleri"
+    echo "PgBouncer  pb-      Havuz testleri (VIP üzerinden)"
+{% endif %}
+    echo "Altyapı    infra-   Küme özeti, sertifikalar, kaynaklar, tanı"
+    echo ""
+    echo "PG hedefi : $_PG_HOST:$_PG_PORT{{ ' (yerel düğüm)' if _is_patroni else ' (VIP→primary)' }}   Okuma: {{ haproxy_vip }}:{{ haproxy_read_port }}"
+    echo "Parola    : ~/.pgpass (yoksa psql parola sorar)"
+{% if not _is_patroni %}
+    echo "Yönetim   : pt-switchover/pt-reinit vb. ssh ile {{ _first_node_ip }} üzerinde çalışır"
+{% endif %}
+    echo -e "${_C_YELLOW}Tümü: alias | grep -E '^(pt|pg|etcd|ha|kl|pb|infra)-'  +  declare -F | grep -E ' (pt|pg|etcd|ha|kl|pb|infra)-'${_C_RESET}"
+}
+
+# =============================================================================
+#  PATRONİ YÖNETİMİ  (pt-)
+# =============================================================================
+{% if _is_patroni %}
+# ── Küme Durumu (yerel patronictl) ───────────────────────────────────────────
+alias pt-list='patronictl -c $PATRONI_CONFIG list'
+alias pt-topology='patronictl -c $PATRONI_CONFIG topology'
+alias pt-history='patronictl -c $PATRONI_CONFIG history'
+alias pt-watch='watch -n2 "patronictl -c $PATRONI_CONFIG list"'
+
+# ── Yapılandırma ─────────────────────────────────────────────────────────────
+alias pt-config-show='patronictl -c $PATRONI_CONFIG show-config'
+alias pt-config-edit='patronictl -c $PATRONI_CONFIG edit-config'
+alias pt-config-file='cat /etc/patroni/patroni.yml'
+
+# ── Leader / Switchover / Bakım ──────────────────────────────────────────────
+alias pt-switchover='patronictl -c $PATRONI_CONFIG switchover'
+alias pt-failover='patronictl -c $PATRONI_CONFIG failover'
+alias pt-reinit='patronictl -c $PATRONI_CONFIG reinit {{ patroni_scope }}'
+alias pt-restart='patronictl -c $PATRONI_CONFIG restart {{ patroni_scope }}'
+alias pt-reload='patronictl -c $PATRONI_CONFIG reload {{ patroni_scope }}'
+alias pt-pause='patronictl -c $PATRONI_CONFIG pause'
+alias pt-resume='patronictl -c $PATRONI_CONFIG resume'
+
+# ── Servis Yönetimi (yerel) ──────────────────────────────────────────────────
+alias pt-svc-status='systemctl status patroni'
+alias pt-svc-start='systemctl start patroni'
+alias pt-svc-stop='systemctl stop patroni'
+alias pt-svc-restart='systemctl restart patroni'
+alias pt-svc-enable='systemctl enable patroni'
+
+# ── Log (yerel) ──────────────────────────────────────────────────────────────
+alias pt-log='journalctl -u patroni -f'
+alias pt-log-100='journalctl -u patroni -n 100 --no-pager'
+alias pt-log-err='journalctl -u patroni -p err -n 50 --no-pager'
+alias pt-log-since='journalctl -u patroni --since "1 hour ago" --no-pager'
+
+# ── Watchdog ─────────────────────────────────────────────────────────────────
+alias pt-watchdog='ls -la /dev/watchdog && stat /dev/watchdog'
+{% else %}
+# ── Küme Durumu (REST üzerinden — patronictl bu makinede yok/gerekmez) ──────
+pt-list() {
+    local base out
+    base=$(_pa_rest_any) || { _pa_err "Hiçbir Patroni REST API'ye ulaşılamadı ($_PA_NODES)"; return 1; }
+    out=$($_PA_REST_CURL --max-time 5 "$base/cluster" 2>/dev/null) || { _pa_err "REST yanıt vermedi"; return 1; }
+    echo "$out" | python3 -c '
+import sys, json
+d = json.load(sys.stdin)
+rows = [(m.get("name","?"), m.get("host","?"), m.get("role","?"),
+         m.get("state","?"), str(m.get("timeline","-")), str(m.get("lag","")))
+        for m in d.get("members",[])]
+w = [max(len(r[i]) for r in rows+[("Üye","Host","Rol","Durum","TL","Lag")]) for i in range(6)]
+hdr = ("Üye","Host","Rol","Durum","TL","Lag")
+line = "+-" + "-+-".join("-"*x for x in w) + "-+"
+print(line); print("| " + " | ".join(h.ljust(w[i]) for i,h in enumerate(hdr)) + " |"); print(line)
+for r in rows: print("| " + " | ".join(str(c).ljust(w[i]) for i,c in enumerate(r)) + " |")
+print(line)'
+}
+alias pt-topology='pt-list'
+alias pt-watch='watch -n2 "bash -ic pt-list 2>/dev/null"'
+alias pt-config-show='_b=$(_pa_rest_any) && $_PA_REST_CURL "$_b/config" | python3 -m json.tool'
+alias pt-history='_b=$(_pa_rest_any) && $_PA_REST_CURL "$_b/history" | python3 -m json.tool'
+
+# ── Yönetim komutları (ssh ile {{ _first_node_ip }} üzerinde patronictl) ─────
+# Not: parola sorulmaması için ssh anahtarı önerilir (ssh-copy-id root@node)
+alias pt-switchover='$_PA_SSH "patronictl -c /etc/patroni/patroni.yml switchover"'
+alias pt-failover='$_PA_SSH "patronictl -c /etc/patroni/patroni.yml failover"'
+alias pt-restart='$_PA_SSH "patronictl -c /etc/patroni/patroni.yml restart {{ patroni_scope }}"'
+alias pt-reload='$_PA_SSH "patronictl -c /etc/patroni/patroni.yml reload {{ patroni_scope }}"'
+alias pt-pause='$_PA_SSH "patronictl -c /etc/patroni/patroni.yml pause"'
+alias pt-resume='$_PA_SSH "patronictl -c /etc/patroni/patroni.yml resume"'
+alias pt-config-edit='$_PA_SSH -t "patronictl -c /etc/patroni/patroni.yml edit-config"'
+{% endif %}
+
+# ── REST API (her bağlamda) ──────────────────────────────────────────────────
+{% if _is_patroni %}
+alias pt-api-health='$_PA_REST_CURL $_PA_REST/health | python3 -m json.tool 2>/dev/null || $_PA_REST_CURL $_PA_REST/health'
+alias pt-api-patroni='$_PA_REST_CURL $_PA_REST/patroni | python3 -m json.tool 2>/dev/null'
+alias pt-api-cluster='$_PA_REST_CURL $_PA_REST/cluster | python3 -m json.tool 2>/dev/null'
+alias pt-api-config='$_PA_REST_CURL $_PA_REST/config | python3 -m json.tool 2>/dev/null'
+{% else %}
+alias pt-api-health='_b=$(_pa_rest_any) && $_PA_REST_CURL "$_b/health" | python3 -m json.tool'
+alias pt-api-cluster='_b=$(_pa_rest_any) && $_PA_REST_CURL "$_b/cluster" | python3 -m json.tool'
+alias pt-api-config='_b=$(_pa_rest_any) && $_PA_REST_CURL "$_b/config" | python3 -m json.tool'
+{% endif %}
+# Tüm düğümlerin rolleri (her bağlamda çalışır)
+pt-roles() {
+    local ip out
+    for ip in $_PA_NODES; do
+        out=$($_PA_REST_CURL --max-time 3 "${_PA_REST_SCHEME}://${ip}:{{ patroni_rest_port }}/patroni" 2>/dev/null)
+        if [[ -n "$out" ]]; then
+            echo "$out" | python3 -c "import sys,json;d=json.load(sys.stdin);print(f\"$ip  {d.get('role','?').upper():8} state={d.get('state','?')} tl={d.get('timeline','?')}\")"
+        else
+            _pa_err "$ip  ERİŞİLEMİYOR"
+        fi
+    done
+}
+
+# =============================================================================
+#  POSTGRESQL YÖNETİMİ  (pg-)  — hedef: $_PG_HOST:$_PG_PORT
+#  patroni düğümünde: doğrudan yerel PG | diğer bağlamlarda: VIP → primary
+# =============================================================================
+
+# ── Bağlantı ─────────────────────────────────────────────────────────────────
+alias pg-connect='$_PSQL postgres'
+alias pg-connect-ro='$_PSQL_RO postgres'
+# Doküman uyumu: el kitaplarındaki pg-primary/pg-replica adları.
+# pg-primary HER modda VIP yazma portuna gider (yerel düğüm replika olabilir);
+# pg-replica VIP okuma portuna (pg-connect-ro ile aynı hedef).
+alias pg-primary='$PSQL_BIN -h {{ haproxy_vip }} -p {{ haproxy_write_port }} -U postgres postgres'
+alias pg-replica='pg-connect-ro'
+alias pg-version='$_PSQL -tAc "SELECT version();" postgres'
+alias pg-uptime='$_PSQL -tAc "SELECT now()-pg_postmaster_start_time() AS uptime;" postgres'
+alias pg-role='$_PSQL -tAc "SELECT inet_server_addr()||'"'"' → '"'"'||CASE WHEN pg_is_in_recovery() THEN '"'"'REPLICA'"'"' ELSE '"'"'PRIMARY'"'"' END;" postgres'
+alias pg-ssl-status='$_PSQL -c "SELECT s.pid, s.usename, s.client_addr, ssl.ssl, ssl.version, ssl.cipher FROM pg_stat_activity s LEFT JOIN pg_stat_ssl ssl ON ssl.pid=s.pid WHERE s.client_addr IS NOT NULL ORDER BY s.backend_start DESC LIMIT 15;" postgres'
+
+# ── Replikasyon ──────────────────────────────────────────────────────────────
+alias pg-repl-status='$_PSQL -c "SELECT application_name, client_addr, state, write_lag, flush_lag, replay_lag, sync_state FROM pg_stat_replication ORDER BY application_name;" postgres'
+alias pg-repl-lag='$_PSQL -c "SELECT application_name, COALESCE(write_lag::text,'"'"'0'"'"') AS write_lag, COALESCE(replay_lag::text,'"'"'0'"'"') AS replay_lag, sync_state FROM pg_stat_replication;" postgres'
+alias pg-repl-slots='$_PSQL -c "SELECT slot_name, slot_type, active, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained_wal FROM pg_replication_slots;" postgres'
+alias pg-wal-receiver='$_PSQL -c "SELECT status, receive_start_lsn, written_lsn, flushed_lsn, last_msg_send_time FROM pg_stat_wal_receiver;" postgres'
+alias pg-wal-size='$_PSQL -tAc "SELECT pg_size_pretty(sum(size)) AS wal_size FROM pg_ls_waldir();" postgres'
+alias pg-watch-repl='watch -n2 "$_PSQL -c \"SELECT application_name, state, replay_lag, sync_state FROM pg_stat_replication;\" postgres"'
+
+# ── Bağlantılar ──────────────────────────────────────────────────────────────
+alias pg-connections='$_PSQL -c "SELECT count(*) AS total, state, wait_event_type, wait_event FROM pg_stat_activity GROUP BY state,wait_event_type,wait_event ORDER BY total DESC;" postgres'
+alias pg-conn-detail='$_PSQL -c "SELECT pid, usename, application_name, client_addr, state, wait_event, left(query,80) AS query, now()-query_start AS duration FROM pg_stat_activity WHERE state != '"'"'idle'"'"' ORDER BY duration DESC NULLS LAST LIMIT 20;" postgres'
+alias pg-max-conn='$_PSQL -c "SELECT setting::int AS max_conn, count(*) AS current, round(count(*)*100.0/setting::int,1) AS pct FROM pg_settings, pg_stat_activity WHERE name='"'"'max_connections'"'"' GROUP BY setting;" postgres'
+alias pg-conn-kill-idle='$_PSQL -c "SELECT pg_terminate_backend(pid), usename, application_name FROM pg_stat_activity WHERE state='"'"'idle'"'"' AND now()-state_change > interval '"'"'1 hour'"'"';" postgres'
+
+# ── Yavaş Sorgular / pg_stat_statements ──────────────────────────────────────
+alias pg-slow='$_PSQL -c "SELECT pid, usename, now()-query_start AS duration, left(query,100) AS query, state, wait_event FROM pg_stat_activity WHERE state != '"'"'idle'"'"' AND now()-query_start > interval '"'"'5 seconds'"'"' ORDER BY duration DESC;" postgres'
+alias pg-top-sql='$_PSQL -c "SELECT round(total_exec_time::numeric,1) AS total_ms, calls, round(mean_exec_time::numeric,2) AS mean_ms, rows, left(query,90) AS query FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 15;" postgres'
+alias pg-top-io='$_PSQL -c "SELECT round((shared_blks_read+shared_blks_written)*8/1024.0,1) AS io_mb, calls, left(query,90) AS query FROM pg_stat_statements ORDER BY shared_blks_read+shared_blks_written DESC LIMIT 15;" postgres'
+alias pg-stat-reset='$_PSQL -tAc "SELECT pg_stat_statements_reset();" postgres && _pa_ok "pg_stat_statements sıfırlandı"'
+
+# ── Kilitler ─────────────────────────────────────────────────────────────────
+alias pg-locks='$_PSQL -c "SELECT l.pid, mode, granted, relation::regclass AS table, left(a.query,80) AS query FROM pg_locks l JOIN pg_stat_activity a USING(pid) WHERE relation IS NOT NULL ORDER BY granted, pid;" postgres'
+alias pg-blocking='$_PSQL -c "SELECT blocked.pid, blocked.usename, left(blocked.query,60) AS blocked_query, blocking.pid AS blocking_pid, left(blocking.query,60) AS blocking_query FROM pg_stat_activity blocked JOIN pg_stat_activity blocking ON blocking.pid = ANY(pg_blocking_pids(blocked.pid)) WHERE cardinality(pg_blocking_pids(blocked.pid)) > 0;" postgres'
+alias pg-lock-kill='$_PSQL -c "SELECT pg_cancel_backend(pid), usename, query FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0;" postgres'
+
+# ── Boyutlar ─────────────────────────────────────────────────────────────────
+alias pg-db-size='$_PSQL -c "SELECT datname, pg_size_pretty(pg_database_size(datname)) AS size FROM pg_database ORDER BY pg_database_size(datname) DESC;" postgres'
+alias pg-table-size='$_PSQL -c "SELECT schemaname||'"'"'.'"'"'||tablename AS table, pg_size_pretty(pg_total_relation_size(schemaname||'"'"'.'"'"'||tablename)) AS total, pg_size_pretty(pg_relation_size(schemaname||'"'"'.'"'"'||tablename)) AS data FROM pg_tables ORDER BY pg_total_relation_size(schemaname||'"'"'.'"'"'||tablename) DESC LIMIT 20;" postgres'
+
+# ── Cache / Performans ───────────────────────────────────────────────────────
+alias pg-cache-hit='$_PSQL -c "SELECT datname, round(100*blks_hit/NULLIF(blks_hit+blks_read,0),2) AS cache_hit_pct, blks_hit, blks_read FROM pg_stat_database WHERE datname NOT LIKE '"'"'template%'"'"' ORDER BY cache_hit_pct;" postgres'
+alias pg-temp-files='$_PSQL -c "SELECT datname, temp_files, pg_size_pretty(temp_bytes) AS temp_size FROM pg_stat_database WHERE temp_files > 0 ORDER BY temp_bytes DESC;" postgres'
+alias pg-index-usage='$_PSQL -c "SELECT schemaname, relname, indexrelname, idx_scan FROM pg_stat_user_indexes ORDER BY idx_scan DESC LIMIT 20;" postgres'
+alias pg-unused-idx='$_PSQL -c "SELECT schemaname, relname, indexrelname, pg_size_pretty(pg_relation_size(indexrelid)) AS idx_size FROM pg_stat_user_indexes WHERE idx_scan = 0 ORDER BY pg_relation_size(indexrelid) DESC LIMIT 20;" postgres'
+alias pg-seq-scans='$_PSQL -c "SELECT schemaname, relname, seq_scan, idx_scan, n_live_tup FROM pg_stat_user_tables WHERE seq_scan > 0 ORDER BY seq_scan DESC LIMIT 20;" postgres'
+
+# ── Bakım: Bloat / Vacuum / Wraparound ───────────────────────────────────────
+alias pg-bloat='$_PSQL -c "SELECT schemaname, relname, n_dead_tup, n_live_tup, round(n_dead_tup*100.0/NULLIF(n_live_tup+n_dead_tup,0),1) AS dead_pct, last_autovacuum FROM pg_stat_user_tables WHERE n_dead_tup > 1000 ORDER BY n_dead_tup DESC LIMIT 20;" postgres'
+alias pg-vacuum-stat='$_PSQL -c "SELECT schemaname, relname, n_dead_tup, last_vacuum, last_autovacuum, last_analyze FROM pg_stat_user_tables ORDER BY n_dead_tup DESC LIMIT 20;" postgres'
+alias pg-vacuum-running='$_PSQL -c "SELECT p.pid, p.datname, p.relid::regclass AS table, p.phase, round(100.0*p.heap_blks_vacuumed/NULLIF(p.heap_blks_total,0),1) AS pct FROM pg_stat_progress_vacuum p;" postgres'
+alias pg-vacuum-now='$_PSQL -c "VACUUM ANALYZE;" postgres'
+alias pg-txid-age='$_PSQL -c "SELECT datname, age(datfrozenxid) AS xid_age, round(age(datfrozenxid)*100.0/2000000000,1) AS wraparound_pct FROM pg_database ORDER BY age(datfrozenxid) DESC;" postgres'
+
+# ── Checkpoint / Ayarlar ─────────────────────────────────────────────────────
+alias pg-checkpoint='$_PSQL -c "SELECT * FROM pg_stat_checkpointer;" postgres 2>/dev/null || $_PSQL -c "SELECT checkpoints_timed, checkpoints_req, buffers_checkpoint FROM pg_stat_bgwriter;" postgres'
+alias pg-settings='$_PSQL -c "SELECT name, setting, unit FROM pg_settings WHERE source != '"'"'default'"'"' ORDER BY name;" postgres'
+
+{% if _is_patroni %}
+# ── Log (yalnızca patroni düğümünde — journal yerel) ─────────────────────────
+alias pg-log='journalctl -u patroni -f | grep -i "postgres\|FATAL\|ERROR\|PANIC"'
+alias pg-log-err='journalctl -u patroni -p err -n 50 --no-pager | grep -i postgres'
+{% endif %}
+
+# ── Aksaklık Tespiti ─────────────────────────────────────────────────────────
+pg-diagnose() {
+    _pa_header "PostgreSQL Aksaklık Tespiti — hedef: $_PG_HOST:$_PG_PORT"
+    echo ""
+    _pa_header "1. Bağlantı ve Rol"
+    $_PSQL -tAc "SELECT 'OK: '||inet_server_addr()||' — '||CASE WHEN pg_is_in_recovery() THEN 'REPLICA' ELSE 'PRIMARY' END;" postgres 2>/dev/null \
+        && _pa_ok "PostgreSQL erişilebilir" || _pa_err "PostgreSQL'e bağlanılamadı ($_PG_HOST:$_PG_PORT)"
+    echo ""
+    _pa_header "2. Bağlantı Sayıları"
+    $_PSQL -c "SELECT count(*) total, state FROM pg_stat_activity GROUP BY state ORDER BY total DESC;" postgres 2>/dev/null
+    echo ""
+    _pa_header "3. Replikasyon"
+    $_PSQL -c "SELECT application_name, state, replay_lag, sync_state FROM pg_stat_replication;" postgres 2>/dev/null
+    echo ""
+    _pa_header "4. Yavaş Sorgular (>5s)"
+    $_PSQL -c "SELECT pid, usename, now()-query_start AS dur, left(query,80) FROM pg_stat_activity WHERE state!='idle' AND now()-query_start>interval'5 seconds' ORDER BY dur DESC;" postgres 2>/dev/null
+    echo ""
+    _pa_header "5. Bekleyen Kilitler"
+    $_PSQL -c "SELECT count(*) AS bekleyen FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid))>0;" postgres 2>/dev/null
+}
+
+# =============================================================================
+#  ETCD YÖNETİMİ  (etcd-)
+# =============================================================================
+{% if _is_patroni %}
+alias etcd-health='etcdctl --endpoints="$ETCD_ENDPOINTS" endpoint health --write-out=table'
+alias etcd-status='etcdctl --endpoints="$ETCD_ENDPOINTS" endpoint status --write-out=table'
+alias etcd-members='etcdctl --endpoints="$ETCD_ENDPOINTS" member list --write-out=table'
+alias etcd-leader='etcdctl --endpoints="$ETCD_ENDPOINTS" endpoint status --write-out=table | grep -i true'
+alias etcd-keys='etcdctl --endpoints="$ETCD_ENDPOINTS" get /service/ --prefix --keys-only'
+alias etcd-patroni='etcdctl --endpoints="$ETCD_ENDPOINTS" get /service/{{ patroni_scope }}/ --prefix'
+alias etcd-leader-key='etcdctl --endpoints="$ETCD_ENDPOINTS" get /service/{{ patroni_scope }}/leader'
+# Dosya adi bir kez uretilir (date iki kez cagrilirsa dakika degisiminde yazdirilan ad
+# kaydedilen dosyadan farkli olur). Alt kabuk: degisken oturuma sizmaz.
+# snapshot save TEK uc nokta ister; bu dugumun kendi uc noktasi kullanilir
+# (tum uc noktalar verilirse "snapshot must be requested to one selected node" hatasi).
+alias etcd-snapshot='(f=/backup/etcd-manual-$(date +%F-%H%M%S).db; etcdctl --endpoints={{ etcd_scheme }}://{{ node_cluster_ip }}:2379 snapshot save "$f" && echo "Snapshot: $f")'
+alias etcd-snapshot-list='ls -lh /backup/etcd-*.db 2>/dev/null || echo "Snapshot bulunamadı"'
+alias etcd-svc-status='systemctl status etcd'
+alias etcd-svc-restart='systemctl restart etcd'
+alias etcd-log='journalctl -u etcd -f'
+alias etcd-log-err='journalctl -u etcd -p err -n 50 --no-pager'
+{% else %}
+# etcd yalnızca izole cluster ağında (10.20.0.x) dinler — bu makineden
+# doğrudan erişilemez; komutlar ssh ile {{ _first_node_ip }} üzerinde çalışır.
+_ETCD_REMOTE='etcdctl --endpoints={{ etcd_client_endpoints }} {{ etcdctl_tls_flags }}'
+alias etcd-health='$_PA_SSH "$_ETCD_REMOTE endpoint health --write-out=table"'
+alias etcd-status='$_PA_SSH "$_ETCD_REMOTE endpoint status --write-out=table"'
+alias etcd-members='$_PA_SSH "$_ETCD_REMOTE member list --write-out=table"'
+alias etcd-leader-key='$_PA_SSH "$_ETCD_REMOTE get /service/{{ patroni_scope }}/leader"'
+alias etcd-snapshot-list='$_PA_SSH "ls -lh /backup/etcd-*.db 2>/dev/null"'
+{% endif %}
+
+{% if _is_haproxy %}
+# =============================================================================
+#  HAPROXY YÖNETİMİ  (ha-)  — yerel socket + servis
+# =============================================================================
+# haproxy-cli: GÜNCEL worker'ı hedefler (master CLI '@1'); admin.sock'a eski
+# worker'lar da yanıt verdiğinden doğrudan socat tutarsız sonuç verirdi.
+_HA_CLI=/usr/local/sbin/haproxy-cli
+
+alias ha-info='$_HA_CLI show info 2>/dev/null || _pa_err "HAProxy socket bulunamadı"'
+alias ha-stat='$_HA_CLI show stat 2>/dev/null | column -t -s,'
+alias ha-servers='$_HA_CLI show servers state 2>/dev/null | column -t'
+alias ha-proc='echo "show proc" | socat stdio /run/haproxy/master.cli 2>/dev/null || _pa_err "master CLI yok"'
+ha-backends() {
+    $_HA_CLI show stat 2>/dev/null | \
+      awk -F, '/^pg_(primary|replicas),/ {printf "  %-13s %-11s %s\n",$1,$2,$18}'
+}
+
+alias ha-status='systemctl status haproxy'
+alias ha-start='systemctl start haproxy'
+alias ha-stop='systemctl stop haproxy'
+alias ha-restart='systemctl restart haproxy'
+alias ha-reload='systemctl reload haproxy'
+alias ha-config-check='haproxy -c -f /etc/haproxy/haproxy.cfg && _pa_ok "Config geçerli"'
+alias ha-config-show='cat /etc/haproxy/haproxy.cfg'
+
+alias ha-log='journalctl -u haproxy -f'
+alias ha-log-100='journalctl -u haproxy -n 100 --no-pager'
+alias ha-log-err='journalctl -u haproxy -p err -n 50 --no-pager'
+
+# Bakım: sunucuyu trafikten al / geri ver (kullanım: ha-drain pg_replicas patroni02)
+ha-drain() {
+    local backend="${1:?backend (pg_primary|pg_replicas)}" server="${2:?sunucu (örn patroni01)}"
+    $_HA_CLI "set server $backend/$server state drain" 2>/dev/null \
+        && _pa_warn "$backend/$server DRAIN (yeni bağlantı almaz)" || _pa_err "Hata"
+}
+ha-ready() {
+    local backend="${1:?backend}" server="${2:?sunucu}"
+    $_HA_CLI "set server $backend/$server state ready" 2>/dev/null \
+        && _pa_ok "$backend/$server READY" || _pa_err "Hata"
+}
+alias ha-enable-server='ha-ready'
+alias ha-disable-server='ha-drain'
+{% else %}
+# =============================================================================
+#  HAPROXY GÖRÜNÜMÜ  (ha-)  — stats endpoint üzerinden (uzak)
+# =============================================================================
+ha-backends() {
+    local auth; auth=$(_pa_stats_auth) || { _pa_err "Stats kimliği yok — export HAPROXY_STATS_AUTH='kullanici:parola' (bkz ~/.patroni-aliases-secrets)"; return 1; }
+    # Kimlik stdin'den (-K -): 'curl -u "$auth"' parolayı argv'ye koyardı.
+    printf 'user = "%s"\n' "${auth//\"/\\\"}" | $_PA_REST_CURL -K - "$_PA_STATS/;csv" --max-time 5 2>/dev/null | \
+      awk -F, '/^pg_(primary|replicas),/ {printf "  %-13s %-11s %s\n",$1,$2,$18}'
+}
+alias ha-stat='ha-backends'
+{% endif %}
+# VIP bağlantı testleri (her bağlamda)
+alias ha-test-write='$PSQL_BIN -h {{ haproxy_vip }} -p {{ haproxy_write_port }} -U postgres -tAc "SELECT '"'"'WRITE '"'"'||inet_server_addr()||'"'"' → '"'"'||CASE WHEN pg_is_in_recovery() THEN '"'"'REPLICA(!)'"'"' ELSE '"'"'PRIMARY'"'"' END;" postgres'
+alias ha-test-read='$PSQL_BIN -h {{ haproxy_vip }} -p {{ haproxy_read_port }} -U postgres -tAc "SELECT '"'"'READ  '"'"'||inet_server_addr()||'"'"' → '"'"'||CASE WHEN pg_is_in_recovery() THEN '"'"'REPLICA'"'"' ELSE '"'"'PRIMARY(!)'"'"' END;" postgres'
+alias ha-stats-url='echo "$_PA_STATS/  (kimlik: haproxy.cfg stats auth veya \$HAPROXY_STATS_AUTH)"'
+
+{% if _is_haproxy %}
+# =============================================================================
+#  KEEPALIVED YÖNETİMİ  (kl-)
+# =============================================================================
+alias kl-vip='ip addr | grep -q "{{ haproxy_vip }}" && _pa_ok "VIP {{ haproxy_vip }} bu düğümde AKTİF (MASTER)" || _pa_warn "VIP bu düğümde YOK (BACKUP)"'
+alias kl-state='grep -E "state|priority" /etc/keepalived/keepalived.conf'
+alias kl-status='systemctl status keepalived'
+alias kl-start='systemctl start keepalived'
+alias kl-stop='systemctl stop keepalived'
+alias kl-restart='systemctl restart keepalived'
+alias kl-config-show='cat /etc/keepalived/keepalived.conf'
+alias kl-log='journalctl -u keepalived -f'
+alias kl-log-vrrp='journalctl -u keepalived -n 50 --no-pager | grep -iE "VRRP|master|backup|priority"'
+
+# =============================================================================
+#  PGBOUNCER YÖNETİMİ  (pb-)  — yerel admin konsolu (unix socket)
+# =============================================================================
+_PB_ADMIN="$PSQL_BIN -h /var/run/pgbouncer -p {{ pgbouncer_write_port }} -U postgres pgbouncer"
+_PB_RO_ADMIN="$PSQL_BIN -h /var/run/pgbouncer -p {{ pgbouncer_read_port }} -U postgres pgbouncer"
+
+alias pb-pools='$_PB_ADMIN -c "SHOW POOLS;" 2>/dev/null'
+alias pb-clients='$_PB_ADMIN -c "SHOW CLIENTS;" 2>/dev/null'
+alias pb-servers='$_PB_ADMIN -c "SHOW SERVERS;" 2>/dev/null'
+alias pb-stats='$_PB_ADMIN -c "SHOW STATS;" 2>/dev/null'
+alias pb-lists='$_PB_ADMIN -c "SHOW LISTS;" 2>/dev/null'
+alias pb-ro-pools='$_PB_RO_ADMIN -c "SHOW POOLS;" 2>/dev/null'
+alias pb-ro-stats='$_PB_RO_ADMIN -c "SHOW STATS;" 2>/dev/null'
+
+alias pb-status='systemctl status pgbouncer pgbouncer-ro'
+alias pb-start='systemctl start pgbouncer pgbouncer-ro'
+alias pb-stop='systemctl stop pgbouncer pgbouncer-ro'
+alias pb-restart='systemctl restart pgbouncer pgbouncer-ro'
+alias pb-reload='$_PB_ADMIN -c "RELOAD;" 2>/dev/null && $_PB_RO_ADMIN -c "RELOAD;" 2>/dev/null && _pa_ok "Her iki havuz yeniden yüklendi"'
+alias pb-pause='$_PB_ADMIN -c "PAUSE;" 2>/dev/null && _pa_warn "Yazma havuzu duraklatıldı (pb-resume ile devam)"'
+alias pb-resume='$_PB_ADMIN -c "RESUME;" 2>/dev/null && _pa_ok "Yazma havuzu devam ediyor"'
+alias pb-log='journalctl -u pgbouncer -u pgbouncer-ro -f'
+alias pb-log-err='journalctl -u pgbouncer -u pgbouncer-ro -p err -n 50 --no-pager'
+{% else %}
+# =============================================================================
+#  KEEPALIVED GÖRÜNÜMÜ (kl-) — LB DIŞI bağlam (patroni/admin)
+#  VIP sahibini L2'den saptar: VIP'in ARP MAC'i hangi LB'nin MAC'iyle
+#  eşleşiyorsa MASTER odur (aynı /24 public ağda çalışır).
+# =============================================================================
+kl-vip() {
+    local vip="{{ haproxy_vip }}" vmac lbmac h
+    ping -c1 -W1 "$vip" >/dev/null 2>&1 || { _pa_err "VIP $vip yanıt vermiyor"; return 1; }
+    vmac=$(ip neigh show "$vip" | awk '{print $5}' | head -1)
+    [ -n "$vmac" ] || { _pa_warn "VIP $vip yanıtlıyor ama MAC çözülemedi"; return 1; }
+    for h in {{ _lb_ips }}; do
+        ping -c1 -W1 "$h" >/dev/null 2>&1
+        lbmac=$(ip neigh show "$h" | awk '{print $5}' | head -1)
+        [ -n "$lbmac" ] && [ "$vmac" = "$lbmac" ] && { _pa_ok "VIP $vip → $h (MASTER)"; return 0; }
+    done
+    _pa_warn "VIP $vip yanıtlıyor; sahibi LB listesinden saptanamadı (MAC: $vmac)"
+}
+{% endif %}
+# PgBouncer VIP testleri (her bağlamda)
+alias pb-test-write='$_PSQL_PB -tAc "SELECT '"'"'PgBouncer WRITE OK — '"'"'||inet_server_addr()||'"'"' '"'"'||now()::timestamp(0);" postgres'
+alias pb-test-read='$_PSQL_PBRO -tAc "SELECT '"'"'PgBouncer READ  OK — '"'"'||inet_server_addr()||'"'"' '"'"'||now()::timestamp(0);" postgres'
+
+# =============================================================================
+#  GENEL ALTYAPI  (infra-)
+# =============================================================================
+
+{% if not _is_admin %}
+# ── Yerel Servisler ──────────────────────────────────────────────────────────
+infra-status() {
+    _pa_header "Servis Durumu — $(hostname)"
+    for svc in {% if _is_patroni %}etcd patroni{% else %}haproxy keepalived pgbouncer pgbouncer-ro{% endif %}; do
+        systemctl is-active "$svc" &>/dev/null && _pa_ok "$svc: aktif" || _pa_err "$svc: ÇALIŞMIYOR"
+    done
+}
+# Doküman uyumu: el kitaplarındaki infra-services adı
+alias infra-services='infra-status'
+
+# ── Sistem Kaynakları (yerel) ────────────────────────────────────────────────
+alias infra-cpu='top -bn1 | head -5'
+alias infra-mem='free -h'
+alias infra-disk='df -hT | grep -E "Filesystem|xfs|ext4|/dev/"'
+alias infra-load='uptime'
+alias infra-io='iostat -xz 1 3 2>/dev/null || sar -d 1 3 2>/dev/null'
+alias infra-net='ss -tnp | grep -E "LISTEN|5432|{{ patroni_rest_port }}|2379|2380|{{ haproxy_read_port }}|{{ pgbouncer_write_port }}|{{ pgbouncer_read_port }}"'
+alias infra-ports='ss -tlnp'
+alias infra-cgroup='systemctl status user-$(id -u).slice --no-pager 2>/dev/null | head -12'
+
+# ── Güvenlik (yerel) ─────────────────────────────────────────────────────────
+alias infra-fw-ports='firewall-cmd --list-ports'
+alias infra-selinux='getenforce && sestatus | grep -E "SELinux|mode"'
+alias infra-selinux-denials='ausearch -m avc -ts recent 2>/dev/null | tail -30'
+alias infra-log-err='journalctl -p err --since "1 hour ago" --no-pager -n 50'
+alias infra-oom-check='journalctl -k --no-pager | grep -i "oom\|out of memory" | tail -10'
+{% endif %}
+
+# ── Küme Genel Görünümü (HER BAĞLAMDA — admin sunucusunun ana komutu) ────────
+infra-cluster() {
+    _pa_header "KÜME GENEL GÖRÜNÜMÜ — $(date '+%F %T') — mod: ${_PA_MODE}"
+    echo ""
+    _pa_header "1. Patroni Üyeleri (REST)"
+    pt-roles
+    echo ""
+    _pa_header "2. VIP Port Erişimi ({{ haproxy_vip }})"
+    local p
+    for p in {{ haproxy_write_port }} {{ haproxy_read_port }} {{ pgbouncer_write_port }} {{ pgbouncer_read_port }} {{ haproxy_stats_port }}; do
+        (echo > "/dev/tcp/{{ haproxy_vip }}/$p") 2>/dev/null \
+            && _pa_ok "VIP:$p açık" || _pa_err "VIP:$p KAPALI"
+    done
+    echo ""
+    _pa_header "3. Uçtan Uca SQL (VIP üzerinden)"
+    ha-test-write 2>/dev/null || _pa_err "Yazma testi başarısız"
+    ha-test-read  2>/dev/null || _pa_err "Okuma testi başarısız"
+    pb-test-write 2>/dev/null || _pa_err "PgBouncer yazma testi başarısız"
+    echo ""
+    _pa_header "4. HAProxy Backend Durumu"
+    ha-backends 2>/dev/null || true
+    echo ""
+    _pa_header "5. Replikasyon Gecikmesi"
+    $_PSQL -c "SELECT application_name, state, COALESCE(replay_lag::text,'0') AS replay_lag, sync_state FROM pg_stat_replication;" postgres 2>/dev/null \
+        || _pa_warn "Replikasyon görünümü alınamadı (primary'e ulaşılamadı mı?)"
+}
+
+# ── TLS Sertifika Ömrü (her bağlamda) ────────────────────────────────────────
+infra-certs() {
+{% if infra_tls_enabled | bool %}
+    _pa_header "TLS Sertifika Durumu — {{ 'düğüm sertifikaları' if not _is_admin else 'controller PKI (' ~ tls_local_dir ~ ')' }}"
+    local c end days
+    for c in {% if _is_patroni %}{{ tls_dir_etcd }}/server.crt {{ tls_dir_patroni }}/server.crt {{ tls_dir_patroni }}/ca.crt{% elif _is_haproxy %}{{ tls_dir_haproxy }}/server.crt {{ tls_dir_pgbouncer }}/server.crt {{ tls_dir_haproxy }}/ca.crt{% else %}{{ tls_local_dir }}/*.crt{% endif %}; do
+        [[ -r "$c" ]] || continue
+        end=$(openssl x509 -enddate -noout -in "$c" 2>/dev/null | cut -d= -f2)
+        days=$(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
+        if   (( days < 30 )); then _pa_err  "$c → $days gün kaldı ($end)"
+        elif (( days < 90 )); then _pa_warn "$c → $days gün kaldı"
+        else                        _pa_ok   "$c → $days gün"
+        fi
+    done
+    echo "Yenileme: ansible-playbook playbooks/0{1,2}-*.yml --tags tls  → sıralı restart (bkz README.md)"
+{% else %}
+    _pa_warn "TLS kapalı (infra_ssl_tls=disable) — sertifika yok"
+{% endif %}
+}
+
+# ── Sürümler ─────────────────────────────────────────────────────────────────
+infra-versions() {
+    _pa_header "Bileşen Sürümleri"
+{% if _is_patroni %}
+    echo "PostgreSQL : $($_PSQL -tAc 'SHOW server_version;' postgres 2>/dev/null || echo '?')"
+    echo "Patroni    : $(patronictl version 2>/dev/null | head -1 || echo '?')"
+    echo "etcd       : $(etcd --version 2>/dev/null | head -1 || echo '?')"
+{% elif _is_haproxy %}
+    echo "HAProxy    : $(haproxy -v 2>/dev/null | head -1 || echo '?')"
+    echo "Keepalived : $(keepalived --version 2>&1 | head -1 || echo '?')"
+    echo "PgBouncer  : $(pgbouncer --version 2>/dev/null || echo '?')"
+{% else %}
+    echo "psql (istemci): $($PSQL_BIN --version 2>/dev/null || echo 'YOK — dnf install postgresql')"
+    echo "PostgreSQL (sunucu, VIP): $($_PSQL -tAc 'SHOW server_version;' postgres 2>/dev/null || echo '?')"
+{% endif %}
+}
+
+# ── Tam Tanı ─────────────────────────────────────────────────────────────────
+infra-diagnose() {
+    _pa_header "TAM ALTYAPI TANISI — $(hostname) [${_PA_MODE}] — $(date)"
+{% if not _is_admin %}
+    infra-status
+    echo ""
+    _pa_header "Sistem Kaynakları"
+    uptime; free -h | head -2
+{% endif %}
+    echo ""
+    infra-cluster
+    echo ""
+    pg-diagnose
+{% if _is_patroni %}
+    echo ""
+    _pa_header "etcd Sağlık"
+    etcdctl --endpoints="$ETCD_ENDPOINTS" endpoint health --write-out=table 2>/dev/null || _pa_err "etcd ulaşılamıyor"
+    echo ""
+    _pa_header "Son Hatalar (patroni+etcd, 1 saat)"
+    journalctl -u patroni -u etcd -p err --since "1 hour ago" --no-pager -n 20 2>/dev/null
+{% endif %}
+{% if _is_haproxy %}
+    echo ""
+    kl-vip
+    echo ""
+    _pa_header "PgBouncer Havuzları"
+    pb-pools
+    echo ""
+    _pa_header "Son Hatalar (haproxy+keepalived+pgbouncer, 1 saat)"
+    journalctl -u haproxy -u keepalived -u pgbouncer -u pgbouncer-ro -p err --since "1 hour ago" --no-pager -n 20 2>/dev/null
+{% endif %}
+}
+
+# ── Bağlantı Noktaları Tablosu ───────────────────────────────────────────────
+infra-ports-info() {
+    _pa_header "Bağlantı Noktaları — Patroni HA ({{ 'TLS ETKİN' if infra_tls_enabled | bool else 'TLS kapalı' }})"
+    printf "%-11s %-7s %-9s %s\n" "SERVİS" "PORT" "PROTOKOL" "AÇIKLAMA"
+    echo "───────────────────────────────────────────────────────────────"
+    printf "%-11s %-7s %-9s %s\n" "PostgreSQL" "5432"  "TCP{{ '+TLS' if infra_tls_enabled | bool else '' }}" "Düğüm IP'lerinde (cluster+public NIC)"
+    printf "%-11s %-7s %-9s %s\n" "Patroni"   "{{ patroni_rest_port }}"  "{{ 'HTTPS' if infra_tls_enabled | bool else 'HTTP' }}" "REST API (public NIC)"
+    printf "%-11s %-7s %-9s %s\n" "etcd"      "2379/80" "{{ 'mTLS' if infra_tls_enabled | bool else 'TCP' }}" "Client/Peer (izole cluster ağı)"
+    printf "%-11s %-7s %-9s %s\n" "HAProxy"   "{{ haproxy_write_port }}" "TCP{{ '+TLS' if infra_tls_enabled | bool else '' }}" "VIP yazma → primary (pass-through)"
+    printf "%-11s %-7s %-9s %s\n" "HAProxy"   "{{ haproxy_read_port }}" "TCP{{ '+TLS' if infra_tls_enabled | bool else '' }}" "VIP okuma → replikalar"
+    printf "%-11s %-7s %-9s %s\n" "Stats"     "{{ haproxy_stats_port }}" "{{ 'HTTPS' if infra_tls_enabled | bool else 'HTTP' }}" "HAProxy istatistik paneli (Basic auth)"
+    printf "%-11s %-7s %-9s %s\n" "PgBouncer" "{{ pgbouncer_write_port }}" "TCP{{ '+TLS' if infra_tls_enabled | bool else '' }}" "Uygulama yazma havuzu"
+    printf "%-11s %-7s %-9s %s\n" "PgBouncer" "{{ pgbouncer_read_port }}" "TCP{{ '+TLS' if infra_tls_enabled | bool else '' }}" "Uygulama okuma havuzu"
+    printf "%-11s %-7s %-9s %s\n" "VIP"       "—"     "VRRP"    "{{ haproxy_vip }} (Keepalived)"
+}
+
+# =============================================================================
+#  YÜKLEME MESAJI
+# =============================================================================
+echo -e "${_C_BOLD}${_C_GREEN}Patroni HA alias'ları yüklendi${_C_RESET} [mod: ${_PA_MODE}] — Komutlar: ${_C_CYAN}infra-help${_C_RESET}  Küme: ${_C_CYAN}infra-cluster${_C_RESET}"

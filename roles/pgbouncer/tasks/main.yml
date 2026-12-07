@@ -1,0 +1,219 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  pgbouncer  —  bağlantı havuzu  — v1.0
+#
+#  Paket PGDG deposundan gelir. Bu rol çalışmadan önce PGDG deposunun
+#  kurulu olması gerekir (ya mevcut sistem ya da aşağıda kuruluyor).
+# =====================================================================
+
+# --- PGDG deposu (pgbouncer paketi için) — yalnız gerekiyorsa --------
+# setup_repos: auto → pgbouncer mevcut depolardan (ör. Satellite)
+# sağlanabiliyorsa harici depo kurulmaz.
+- name: PGDG deposunu gerekiyorsa kur (repo_setup)
+  ansible.builtin.include_role:
+    name: repo_setup
+  vars:
+    repo_setup_pgdg: true
+    repo_setup_epel: false
+    repo_probe_packages:
+      - pgbouncer
+
+- name: Builtin postgresql modülünü kapat
+  ansible.builtin.command: dnf -qy module disable postgresql
+  changed_when: false
+  failed_when: false
+
+# --- pgbouncer kurulumu ---------------------------------------------
+- name: pgbouncer kur
+  ansible.builtin.dnf:
+    name: "{{ (pkg_spec | default({})).pgbouncer | default('pgbouncer') }}"
+    state: present
+
+# --- Dizinler --------------------------------------------------------
+# tmpfiles.d override: paketin /usr/lib/tmpfiles.d/pgbouncer.conf dosyası
+# /run/pgbouncer'ı 0700 oluşturur; rol 0750 ister. Aynı DOSYA ADIYLA
+# /etc altına yazılan override paketinkini tamamen ezer → boot sonrası
+# ilk koşuda sahte-changed oluşmaz.
+- name: pgbouncer tmpfiles.d override (boot kalıcılığı, 0750)
+  ansible.builtin.copy:
+    dest: /etc/tmpfiles.d/pgbouncer.conf
+    mode: "0644"
+    content: |
+      # Ansible yönetir — paketin 0700 değerini 0750 ile ezer
+      d /run/pgbouncer 0750 pgbouncer pgbouncer -
+      d /home/pgbouncer 0700 pgbouncer pgbouncer -
+
+- name: pgbouncer log ve run dizinleri
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: pgbouncer
+    group: pgbouncer
+    mode: "0750"
+  loop:
+    - /var/log/pgbouncer
+    - /var/run/pgbouncer
+
+# --- Yapılandırma ---------------------------------------------------
+# İKİ YAZAR TUZAĞI: ipa_auth (09) bu ini dosyalarını
+# auth_type=hba + auth_hba_file ile yamalar. Şablon bunu bilmediğinden
+# 02-haproxy'nin her yeniden koşusu auth_type'ı scram'a SESSİZCE geri
+# alıyor, IPA/LDAP girişi 09 tekrar koşulana dek kırılıyordu. Artık şablon
+# IPA durumunu kendisi yazar: ipa_auth_enabled + HBA dosyası düğümde varsa
+# (09 en az bir kez koşmuş) hba; satırlar ini_file biçimiyle birebir aynı
+# üretilir → iki rol birbirini geri almaz (ping-pong yok).
+- name: IPA PgBouncer HBA dosyası var mı (ipa_auth koşmuş mu)
+  ansible.builtin.stat:
+    path: "{{ ipa_auth_pgbouncer_hba_file }}"
+  register: _pgb_hba_stat
+
+- name: PgBouncer kimlik doğrulama kipi
+  ansible.builtin.set_fact:
+    _pgb_auth_hba: "{{ (ipa_auth_enabled | default(false) | bool) and _pgb_hba_stat.stat.exists }}"
+
+- name: pgbouncer.ini dağıt
+  ansible.builtin.template:
+    src: pgbouncer.ini.j2
+    dest: /etc/pgbouncer/pgbouncer.ini
+    owner: pgbouncer
+    group: pgbouncer
+    mode: "0640"
+  # reload (SIGHUP): istemci bağlantıları düşmez — restart DEĞİL.
+  notify: reload pgbouncer
+
+# Replikasyon kullanıcısı userlist'ten ÇIKARILDI:
+# PgBouncer üzerinden replikasyon yapılmıyor, hiçbir tüketici yok.
+#
+# DENENDİ VE GERİ ALINDI — süper kullanıcıyı SCRAM doğrulayıcısıyla tutmak:
+# PgBouncer 1.25'te admin konsoluna (db=pgbouncer) aynı kullanıcıyla ÖNCE
+# giriş yapılırsa, o kullanıcının gerçek veritabanı havuzu SCRAM anahtarsız
+# kalır → "server login failed: wrong password type" (sıra bağımlı;
+# A/B sınamasıyla kanıtlandı). Sağlık denetimleri admin konsoluna postgres
+# ile girdiğinden bu kırılgandı. Ayrıca LB'deki /root/.pgpass (admin_aliases)
+# süper kullanıcı parolasını zaten düz metin tutuyor. Doğru çözüm: yalnız
+# PgBouncer'da tanımlı ayrı yönetim/istatistik hesabı + userlist'te süper
+# kullanıcı hiç olmaması (ayrı tasarım işi).
+- name: userlist.txt dağıt (PostgreSQL kimlik bilgileri)
+  ansible.builtin.template:
+    src: userlist.txt.j2
+    dest: /etc/pgbouncer/userlist.txt
+    owner: pgbouncer
+    group: pgbouncer
+    mode: "0600"
+  # userlist her İKİ havuz tarafından paylaşılır → ikisi de reload alır.
+  notify:
+    - reload pgbouncer
+    - reload pgbouncer-ro
+  no_log: true          # parola içerir — --diff/-vv ile sızmasın
+
+# --- Okuma havuzu için ikinci pgbouncer.ini -------------------------
+- name: pgbouncer-ro.ini dağıt (okuma havuzu — HAProxy read portu)
+  ansible.builtin.template:
+    src: pgbouncer.ini.j2
+    dest: /etc/pgbouncer/pgbouncer-ro.ini
+    owner: pgbouncer
+    group: pgbouncer
+    mode: "0640"
+  vars:
+    pgbouncer_write_port: "{{ pgbouncer_read_port }}"      # listen port override
+    pgbouncer_backend_port: "{{ haproxy_pgb_read_port }}"   # yerel okuma ön ucu
+  # reload (SIGHUP): istemci bağlantıları düşmez — restart DEĞİL.
+  notify: reload pgbouncer-ro
+
+- name: pgbouncer-ro systemd unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/pgbouncer-ro.service
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=PgBouncer read-only pool
+      After=network.target
+
+      [Service]
+      Type=simple
+      User=pgbouncer
+      ExecStart=/usr/bin/pgbouncer /etc/pgbouncer/pgbouncer-ro.ini
+      ExecReload=/bin/kill -HUP $MAINPID
+      Restart=on-failure
+      RestartSec=5
+
+      [Install]
+      WantedBy=multi-user.target
+  register: _pgbouncer_ro_unit
+  notify: restart pgbouncer-ro
+
+# Handler DEĞİL bilinçli: reload, hemen altındaki service start'tan ÖNCE
+# çalışmak zorunda (handler flush play sonunda olurdu → eski unit'le start).
+- name: systemd daemon-reload (pgbouncer-ro unit değişti)  # noqa: no-handler
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: _pgbouncer_ro_unit is changed
+
+# --- Servis ----------------------------------------------------------
+- name: pgbouncer (yazma) başlat ve etkinleştir
+  ansible.builtin.service:
+    name: pgbouncer
+    state: started
+    enabled: true
+
+- name: pgbouncer-ro (okuma) başlat ve etkinleştir
+  ansible.builtin.service:
+    name: pgbouncer-ro
+    state: started
+    enabled: true
+
+# --- Paket değişti ama süreç eski ikiliyle çalışıyor mu ----------------
+# Ayrıntı, yük ve etki uyarısı görev dosyasının başlığındadır.
+- name: Eski ikiliyle çalışan PgBouncer birimi denetimi
+  ansible.builtin.import_tasks: eski_ikili.yml
+
+# --- Firewall --------------------------------------------------------
+- name: Firewall — PgBouncer portlarını aç
+  ansible.posix.firewalld:
+    port: "{{ item }}"
+    permanent: true
+    immediate: true
+    state: enabled
+  loop:
+    - "{{ pgbouncer_write_port }}/tcp"
+    - "{{ pgbouncer_read_port }}/tcp"
+
+# --- Yeniden başlatma gerektiren parametre sapması ------------------
+# Handler'lar RELOAD (SIGHUP) yapar — istemci bağlantıları düşmesin diye.
+# Ancak bazı parametreler (ör. track_extra_parameters, listen_*) reload ile
+# UYGULANMAZ: dosya doğru, etkin değer eski kalır (laboratuvar bulgusu:
+# search_path takibi reload sonrası etkin değildi). SHOW CONFIG'in
+# 'reloadable=no' satırlarında dosya (ini) ile etkin değer karşılaştırılır;
+# sapma varsa UYARI verilir — restart OTOMATİK yapılmaz (VIP sahibinde
+# istemci bağlantılarını keser): bakım penceresinde, VIP'siz LB'de önce.
+- name: Etkin olmayan (restart bekleyen) PgBouncer parametreleri
+  ansible.builtin.shell: |
+    set -o pipefail
+    for p in {{ pgbouncer_write_port }} {{ pgbouncer_read_port }}; do
+      # Konsola erişilemiyorsa (ör. sıfır kurulumda /root/.pgpass henüz yok)
+      # "sapma yok" DENMEZ — denetlenemedi uyarısı.
+      psql -h /var/run/pgbouncer -p "$p" -U postgres pgbouncer -XAtc 'show version' >/dev/null 2>&1 \
+        || { echo "$p:DENETLENEMEDI yonetim konsoluna baglanilamadi"; continue; }
+      ini=/etc/pgbouncer/pgbouncer.ini
+      [ "$p" = "{{ pgbouncer_read_port }}" ] && ini=/etc/pgbouncer/pgbouncer-ro.ini
+      psql -h /var/run/pgbouncer -p "$p" -U postgres pgbouncer -XAtF'|' -c 'show config' 2>/dev/null \
+        | awk -F'|' '$4=="no"{print $1"|"$2}' | while IFS='|' read -r ad etkin; do
+          dosya=$(sed -nE "s/^[[:space:]]*${ad}[[:space:]]*=[[:space:]]*(.*)$/\1/p" "$ini" | tail -1)
+          [ -n "$dosya" ] && [ "$dosya" != "$etkin" ] && echo "$p:$ad dosya='$dosya' etkin='$etkin'"
+        done
+    done
+    exit 0
+  register: _pgb_restart_bekleyen
+  changed_when: false
+  check_mode: false
+
+- name: "UYARI — PgBouncer restart bekleyen parametreler"
+  ansible.builtin.debug:
+    msg: >-
+      Bu parametreler reload ile uygulanmadı, RESTART gerekiyor (istemci
+      bağlantıları düşer — önce VIP'siz LB, sonra VIP sahibi) ya da
+      DENETLENEMEDİ (yönetim konsoluna erişim yok):
+      {{ _pgb_restart_bekleyen.stdout_lines | join('; ') }}
+  when: _pgb_restart_bekleyen.stdout_lines | length > 0

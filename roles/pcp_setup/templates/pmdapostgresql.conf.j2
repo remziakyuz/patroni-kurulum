@@ -1,0 +1,18 @@
+# PostgreSQL PMDA konfigürasyonu
+# /etc/pcp/postgresql/pmdapostgresql.conf (%config; /var/lib yolu buna bağdır)
+
+# Bağlantı: UNIX socket + pcp_monitor rolü (pg_monitor) + scram parolası.
+# pg_hba: 'local all {{ pcp_pg_user }} scram-sha-256' (patroni rolü yönetir).
+# DİKKAT: Bu PMDA sürümü (pcp 6.3.7) bölüm adı olarak [authentication] bekler
+# ve host/port/dbname/user/password anahtarlarının TÜMÜ zorunludur
+# (eksik anahtar → Install "Section/KeyError" ile düşer).
+[authentication]
+host     = {{ pcp_pg_host }}
+port     = {{ pcp_pg_port }}
+dbname   = {{ pcp_pg_dbname }}
+user     = {{ pcp_pg_user }}
+password = {{ pcp_pg_password }}
+
+# Yenileme aralığı (saniye)
+[pmda]
+refresh  = 60

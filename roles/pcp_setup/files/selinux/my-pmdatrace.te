@@ -1,0 +1,9 @@
+module my-pmdatrace 1.0;
+
+require {
+    type unreserved_port_t;
+    type pcp_pmcd_t;
+    class tcp_socket name_bind;
+}
+
+allow pcp_pmcd_t unreserved_port_t:tcp_socket name_bind;

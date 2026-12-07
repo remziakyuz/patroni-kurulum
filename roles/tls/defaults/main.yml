@@ -1,0 +1,25 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  tls — varsayılanlar
+#  Kurumsal değerler: inventory/group_vars/all/vars.yml
+# =====================================================================
+
+# CA'nın vault'ta (kalıcı) olması ZORUNLU mu?
+# true → CA vault'ta değilken kurulum DURUR. Kurumsal ortamlarda önerilir:
+# önce tek seferlik 'ansible-playbook playbooks/15-pki-kalici.yml' koşulur,
+# vault.yml commit edilir; böylece CLI ve AWX aynı CA'yı kullanır.
+# false → yalnız yüksek sesli SORUN uyarısı verilir (geçiş dönemi).
+tls_ca_kalici_zorunlu: false
+
+# Düğümdeki sertifikanın kalan ömrü bu değerin altındaysa yenilenir (gün).
+tls_yenileme_esigi_gun: 30
+# Bilinçli sertifika yenileme. false: düğümdeki geçerli sertifika KORUNUR
+# (kaynak düğümdür → CLI/AWX dönüşümlü koşulsa bile sertifika boş yere yeniden üretilmez).
+# true: düğümdeki sertifika yok sayılır, yenisi üretilip dağıtılır.
+tls_yenile: false
+
+# İstemci yetkisi (clientAuth EKU) VERİLMEYEN grup: sertifikası yalnız
+# sunucu olarak kullanılır. Yük dengeleyiciler.
+tls_yalniz_sunucu_grubu: haproxy

@@ -1,0 +1,28 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  ipa_auth — handler'lar (hepsi RELOAD; restart YOK → bağlantılar düşmez)
+# =====================================================================
+
+# pg_hba.conf değişince PostgreSQL'e SIGHUP (pg_reload_conf). Restart
+# GEREKMEZ; pg_hba runtime'da yeniden okunur, mevcut oturumlar korunur.
+# Peer auth ile postgres olarak yerel socket üzerinden çalışır.
+- name: reload postgresql hba
+  ansible.builtin.command:
+    cmd: >-
+      runuser -u postgres -- psql -h {{ ipa_auth_pg_socket_dir }}
+      -v ON_ERROR_STOP=1 -tAc "SELECT pg_reload_conf();"
+  changed_when: true
+
+# PgBouncer online reload (SIGHUP) — mevcut istemci bağlantıları düşmez.
+# try-reload-or-restart: servis çalışmıyorsa NO-OP.
+- name: reload pgbouncer
+  ansible.builtin.command:
+    cmd: systemctl try-reload-or-restart pgbouncer
+  changed_when: true
+
+- name: reload pgbouncer-ro
+  ansible.builtin.command:
+    cmd: systemctl try-reload-or-restart pgbouncer-ro
+  changed_when: true

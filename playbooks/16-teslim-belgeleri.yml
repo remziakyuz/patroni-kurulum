@@ -1,0 +1,320 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  16-teslim-belgeleri.yml — Kurulum sonu raporu + teslim raporu (ODT/A4)
+#
+#  Neden: HTML raporlar ekranda iyi, ama paylaşmak ve yazıcıdan çıktı
+#  almak için uygun değil. Bu playbook AYNI verilerden ODT/A4 belge
+#  üretir; HTML/TXT raporlar OLDUĞU GİBİ KALIR (silinmez, değişmez).
+#
+#  Üretilenler (reports/odt/):
+#    kurulum-sonu-raporu-<damga>.odt   yöneticiye/dosyaya giden özet
+#    teslim-raporu-<damga>.odt         imzalı teslim ve kabul formu
+#
+#  Kullanım:
+#    ansible-playbook playbooks/16-teslim-belgeleri.yml
+#
+#  Kurum/ortam bilgisi: KALICI olarak inventory/group_vars/all/vars.yml
+#  içindeki teslim_* değişkenlerine yazılır (önerilen yol).
+#  Tek seferlik geçmek gerekirse ÇOK KELİMELİ değerler JSON ile verilir —
+#  `-e teslim_kurum="ABC Kurumu"` YANLIŞTIR: ansible `-e` içeriğini
+#  BOŞLUKTAN böler ve yalnız "ABC" yazılır:
+#    ... -e '{"teslim_kurum":"ABC Kurumu","teslim_ortam":"Üretim"}'
+#
+#  BAĞIMLILIK YOK: ODT, `tools/odt-uret.py` ile YALNIZ Python standart
+#  kitaplığıyla üretilir (ODT = ZIP + XML). pandoc RHEL 9 temel
+#  depolarında yoktur (EPEL) ve AWX yürütme ortamı imajlarında da
+#  bulunmaz; bu yüzden harici dönüştürücüye bağlanılmadı. Böylece
+#  komut satırı ve AWX AYNI çıktıyı verir, minimal RHEL 9'da ek paket
+#  gerekmez. Sunuculara hiçbir şey yüklenmez/değiştirilmez.
+# =====================================================================
+
+- name: Teslim belgeleri — veri toplama
+  hosts: localhost
+  # DİKKAT: burada 'connection: local' YAZILMAZ — play düzeyinde ayarlanırsa
+  # delegate_to'yu EZER ve düğüme gitmesi gereken görevler sessizce
+  # controller'da çalışır (rapor boş/yanlış veriyle üretildi).
+  # localhost zaten yerel bağlanır; envanterdeki tanımı yeterlidir.
+  gather_facts: true
+  tags: [teslim, odt]
+  vars:
+    _ilk_dugum: "{{ (groups['patroni'] | sort) | first }}"
+    _rapor_dizin: "{{ playbook_dir }}/../reports/odt"
+    # Teslim belgelerinde gösterilecek bileşenler (sırası belgede korunur)
+    teslim_bilesenler:
+      - postgresql18-server
+      - patroni
+      - etcd
+      - pgbackrest
+      - haproxy
+      - keepalived
+      - pgbouncer
+      - kernel
+      - systemd
+      - chrony
+  tasks:
+    # Tek ön koşul: depo içindeki üretici ve A4 referansı. Harici paket yok.
+    - name: "Ön koşul: ODT üreticisi ve A4 referans belgesi"
+      ansible.builtin.assert:
+        that:
+          - (playbook_dir + '/../tools/odt-uret.py') is exists
+          - (playbook_dir + '/../templates/referans-a4.odt') is exists
+        fail_msg: >-
+          tools/odt-uret.py ve templates/referans-a4.odt depoda bulunmalıdır
+          (ODT üretimi yalnız Python standart kitaplığını kullanır; pandoc
+          veya LibreOffice GEREKMEZ).
+        success_msg: "ODT üreticisi hazır (harici bağımlılık yok)"
+
+    - name: Çıktı dizini
+      ansible.builtin.file:
+        path: "{{ _rapor_dizin }}"
+        state: directory
+        mode: "0750"
+
+    - name: Küme durumu (lider üzerinden)
+      ansible.builtin.shell: |
+        set -o pipefail
+        patronictl -c /etc/patroni/patroni.yml list -f json 2>/dev/null
+      args:
+        executable: /bin/bash
+      delegate_to: "{{ _ilk_dugum }}"
+      register: _kume_json
+      changed_when: false
+      failed_when: false
+
+    - name: Kalıcı rapor dizinindeki dosyalar ve as-built manifest
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "###DOSYALAR"
+        ls -1 /var/log/patroni-kurulum/ 2>/dev/null
+        echo "###MANIFEST"
+        M=$(ls -1t /var/log/patroni-kurulum/stack-*.json 2>/dev/null | head -1)
+        [ -n "$M" ] && cat "$M"
+        echo "###SAGLIK"
+        S=$(ls -1t /var/log/patroni-kurulum/infra-health-*.txt 2>/dev/null | head -1)
+        [ -n "$S" ] && grep -E "Paket seri|Bellek \(MEM|Olay imzası|Saat düzenleyici|Saat sıçraması|chrony " "$S" | head -120
+      args:
+        executable: /bin/bash
+      delegate_to: "{{ _ilk_dugum }}"
+      register: _dugum_veri
+      changed_when: false
+      failed_when: false
+
+    # NOT: bu görev delegate_to ile her düğümde koşar; bu durumda
+    # `inventory_hostname` DELEGE EDİLEN düğüm değil ÇAĞIRAN host'tur
+    # (localhost). Düğüm adı için `item` kullanılır (yoksa
+    # rapora her düğüm için "localhost" yazılır).
+    # KÜME KORUMASI (gözcü/fencing) — teslim belgesinde kanıtlanması gereken
+    # en kritik başlıklardan biri: lider takıldığında split-brain'i önleyen
+    # mekanizma budur. "Kurduk" demek yetmez; hangi cihaz, hangi kip, kaç
+    # saniye ve hangi panik sysctl katmanı etkin, BELGEDE görünmelidir.
+    - name: Küme koruması — gözcü (watchdog) ve fencing durumu
+      ansible.builtin.shell: |
+        set -o pipefail
+        CIHAZ=$(ls /dev/watchdog 2>/dev/null || echo yok)
+        SURUCU=$(cat /sys/class/watchdog/watchdog0/identity 2>/dev/null || echo bilinmiyor)
+        KIP=$(awk '/^watchdog:/{f=1;next} f&&/^[a-z]/{f=0} f&&/mode:/{print $2}' /etc/patroni/patroni.yml 2>/dev/null)
+        MARJ=$(awk '/^watchdog:/{f=1;next} f&&/^[a-z]/{f=0} f&&/safety_margin:/{print $2}' /etc/patroni/patroni.yml 2>/dev/null)
+        TTL=$(awk '/^ *ttl:/{print $2; exit}' /etc/patroni/patroni.yml 2>/dev/null)
+        PID1=$(systemctl show -p RuntimeWatchdogUSec --value 2>/dev/null)
+        PANIK=$(sysctl -n vm.panic_on_oom kernel.hung_task_panic kernel.softlockup_panic kernel.panic 2>/dev/null | tr '\n' '/')
+        ROL=$(patronictl -c /etc/patroni/patroni.yml list -f tsv 2>/dev/null \
+              | awk -F'\t' -v h="{{ item }}" 'NR>1 && $2==h {print tolower($4)}' | head -1)
+        echo "dugum={{ item }}|cihaz=${CIHAZ}|surucu=${SURUCU}|kip=${KIP:-?}|marj=${MARJ:-?}|ttl=${TTL:-?}|pid1=${PID1:-0}|panik=${PANIK}|rol=${ROL:-?}"
+      register: _gozcu
+      changed_when: false
+      failed_when: false
+      delegate_to: "{{ item }}"
+      loop: "{{ groups['patroni'] | sort }}"
+      loop_control:
+        label: "{{ item }}"
+
+    # Kurulum raporunda bildirim: AIDE dosya
+    # bütünlüğü ve kurulum anı OS güncellemesi, TÜM düğümler için.
+    - name: AIDE ve kurulum anı güncelleme durumu (tüm düğümler — salt okunur)
+      ansible.builtin.shell: |
+        set -o pipefail
+        A=$(rpm -q aide >/dev/null 2>&1 && echo kurulu || echo YOK)
+        D=$([ -f /var/lib/aide/aide.db.gz ] && echo var || echo YOK)
+        T=$(systemctl is-enabled aidecheck.timer 2>/dev/null || echo YOK)
+        R=$(systemctl show aidecheck.service -p Result --value 2>/dev/null)
+        N=$(systemctl show aidecheck.timer -p NextElapseUSecRealtime --value 2>/dev/null)
+        G=$(tr -d '\n' < /etc/patroni-kurulum/os-guncelleme.json 2>/dev/null)
+        echo "dugum={{ item }}|aide=$A|db=$D|timer=$T|son=${R:-?}|sonraki=${N:-?}"
+        echo "os=${G:-kayit-yok}"
+      register: _aide_os
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      delegate_to: "{{ item }}"
+      loop: "{{ (groups['patroni'] | default([])) + (groups['haproxy'] | default([])) + (groups['backup'] | default([])) }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Envanter özeti (grup/ip/işletim sistemi)
+      ansible.builtin.setup:
+        gather_subset: ["!all", "!min", "distribution", "default_ipv4"]
+      delegate_to: "{{ item }}"
+      delegate_facts: true
+      loop: "{{ (groups['patroni'] | default([])) + (groups['haproxy'] | default([])) + (groups['backup'] | default([])) }}"
+      register: _envanter
+      changed_when: false
+
+    - name: Veri kümesini derle
+      ansible.builtin.set_fact:
+        _damga: "{{ ansible_date_time.date }}-{{ ansible_date_time.hour }}{{ ansible_date_time.minute }}"
+        _kume: "{{ (_kume_json.stdout | default('[]')) | from_json if (_kume_json.stdout | default('')) | trim | length > 0 else [] }}"
+        _dosyalar: "{{ (_dugum_veri.stdout | default('')).split('###MANIFEST')[0] | replace('###DOSYALAR', '') | trim }}"
+        _manifest: "{{ ((_dugum_veri.stdout | default('')).split('###MANIFEST')[1] | default('')).split('###SAGLIK')[0] | trim }}"
+        _saglik: "{{ ((_dugum_veri.stdout | default('')).split('###SAGLIK')[1] | default('')) | trim }}"
+        _gozcu_satirlari: >-
+          {{ _gozcu.results | default([]) | map(attribute='stdout') | map('default', '', true)
+             | select('search', 'dugum=') | list }}
+
+    - name: Manifest ve küme özetini türet
+      ansible.builtin.set_fact:
+        # NOT: JSON metni Jinja yerel tip dönüşümüyle zaten sözlüğe dönmüş
+        # olabilir (from_json ikinci kez uygulanırsa tip hatası verir).
+        _manifest_veri: >-
+          {{ _manifest if (_manifest is mapping)
+             else ((_manifest | from_json) if ((_manifest | string) | trim | length > 0) else {}) }}
+        _lider_var: "{{ (_kume | selectattr('Role', 'equalto', 'Leader') | list | length) == 1 }}"
+        _streaming_tam: >-
+          {{ (_kume | rejectattr('Role', 'equalto', 'Leader')
+                    | selectattr('State', 'equalto', 'streaming') | list | length)
+             == (_kume | rejectattr('Role', 'equalto', 'Leader') | list | length) }}
+
+    # Teslim formu için tek satırlık hüküm: gözcü tüm düğümlerde var mı,
+    # kip nedir, zaman aşımı ttl kuralına uyuyor mu (ttl - marj).
+    - name: Gözcü hükmü (teslim formu satırı)
+      ansible.builtin.set_fact:
+        _gozcu_ozet: >-
+          {%- set g = [] -%}
+          {%- for satir in (_gozcu_satirlari | default([])) -%}
+          {%-   set d = dict(satir.split('|') | map('split', '=') | map('map', 'trim')) -%}
+          {%-   set _ = g.append(d) -%}
+          {%- endfor -%}
+          {%- if g | length == 0 -%}
+          İNCELE (veri yok)
+          {%- elif (g | selectattr('cihaz', 'equalto', 'yok') | list | length) > 0 -%}
+          İNCELE — gözcü cihazı olmayan düğüm var
+          {%- else -%}
+          GEÇTİ — {{ g | length }}/{{ g | length }} düğümde gözcü ({{ g[0].surucu }},
+          kip {{ g[0].kip }}, zaman aşımı {{ (g[0].ttl | int) - (g[0].marj | int) }} sn)
+          {%- endif -%}
+
+    - name: Seri sapması toplamı ve düğüm paket listeleri
+      ansible.builtin.set_fact:
+        _manifest_sapma: >-
+          {{ _manifest_veri.dugumler | default({}) | dict2items
+             | map(attribute='value.seri_sapmalari') | map('default', [], true)
+             | map('length') | sum }}
+        _tum_paketler: >-
+          {{ _manifest_veri.dugumler | default({}) | dict2items
+             | map(attribute='value.kurulu_paketler') | map('default', {}, true) | list }}
+
+    # Her bileşen için: beyan edilen seri + ortamda kurulu ilk gerçek sürüm.
+    # (Bileşen bazı düğümlerde bulunmaz — 'yok' değerleri elenir.)
+    - name: Bileşen sürüm özeti
+      ansible.builtin.set_fact:
+        _manifest_ozet: >-
+          {{ _manifest_ozet | default({}) | combine({
+               item: {
+                 'seri': (pkg_version_pins | default({})).get(
+                            item,
+                            ('18 (paket adında)' if item.startswith('postgresql') else '—')),
+                 'surum': ((_tum_paketler | map(attribute=item, default='yok') | list
+                            | reject('equalto', 'yok') | list | first) | default('kurulu değil'))
+               }
+             }) }}
+      loop: "{{ teslim_bilesenler }}"
+      loop_control:
+        label: "{{ item }}"
+
+    # Hüküm kuralı: bir kontrol ancak İLGİLİ TÜM SATIRLAR temizse GEÇTİ olur.
+    # (Metin içinde tek bir 'durum=temiz' aramak, başka bir düğüm sorunluyken
+    # bile GEÇTİ yazardı — yanlış gerekçe sınıfı. Ayrıca hiç satır yoksa
+    # GEÇTİ denmez: kanıt yokluğu kanıt değildir.)
+    - name: Sağlık özetinden kontrol hükümleri
+      ansible.builtin.set_fact:
+        _ok_time03: >-
+          {{ (_satirlar | select('search', 'Saat düzenleyici') | list | length) > 0
+             and (_satirlar | select('search', 'Saat düzenleyici')
+                            | select('search', 'durum=temiz') | list | length)
+                 == (_satirlar | select('search', 'Saat düzenleyici') | list | length) }}
+        _ok_imza: >-
+          {{ (_satirlar | select('search', 'Olay imzası') | list | length) > 0
+             and (_satirlar | select('search', 'Olay imzası')
+                            | select('search', 'IMZA=temiz') | list | length)
+                 == (_satirlar | select('search', 'Olay imzası') | list | length) }}
+        _ok_mem: >-
+          {{ (_satirlar | select('search', 'Bellek \(MEM') | list | length) > 0
+             and (_satirlar | select('search', 'Bellek \(MEM')
+                            | select('search', 'durum=temiz') | list | length)
+                 == (_satirlar | select('search', 'Bellek \(MEM') | list | length) }}
+        _ok_pkg: >-
+          {{ (_satirlar | select('search', 'Paket seri') | list | length) > 0
+             and (_satirlar | select('search', 'Paket seri')
+                            | select('search', 'durum=temiz') | list | length)
+                 == (_satirlar | select('search', 'Paket seri') | list | length) }}
+      vars:
+        _satirlar: "{{ (_saglik | default('')).split('\n') }}"
+
+    - name: Kurulum sonu raporu — markdown
+      ansible.builtin.template:
+        src: templates/kurulum-sonu-raporu.md.j2
+        dest: "{{ _rapor_dizin }}/.kurulum-sonu-raporu-{{ _damga }}.md"
+        mode: "0640"
+
+    - name: Teslim raporu — markdown
+      ansible.builtin.template:
+        src: templates/teslim-raporu.md.j2
+        dest: "{{ _rapor_dizin }}/.teslim-raporu-{{ _damga }}.md"
+        mode: "0640"
+
+    - name: ODT/A4 üret ve sayfa boyutunu doğrula
+      ansible.builtin.shell: |
+        set -o pipefail
+        cd "{{ _rapor_dizin }}"
+        URETILEN=""
+        for ad in kurulum-sonu-raporu teslim-raporu; do
+          python3 "{{ playbook_dir }}/../tools/odt-uret.py" \
+            ".${ad}-{{ _damga }}.md" "${ad}-{{ _damga }}.odt" \
+            --referans "{{ playbook_dir }}/../templates/referans-a4.odt" || exit 1
+          URETILEN="$URETILEN ${ad}-{{ _damga }}.odt"
+        done
+        # Sayfa boyutu SAYISAL doğrulanır — "A4 istedim" demek yetmez.
+        python3 "{{ playbook_dir }}/../tools/odt-a4-dogrula.py" $URETILEN || exit 2
+        # Kalıcı kural: rapor md + ODT birlikte tutulur.
+        for ad in kurulum-sonu-raporu teslim-raporu; do mv -f ".${ad}-{{ _damga }}.md" "${ad}-{{ _damga }}.md"; done
+      args:
+        executable: /bin/bash
+      register: _odt
+      changed_when: true
+
+    - name: Üretilen ODT dosyalarının yolları (kalıcı yayın için)
+      ansible.builtin.set_fact:
+        _odt_dosyalar:
+          - "{{ _rapor_dizin }}/kurulum-sonu-raporu-{{ _damga }}.odt"
+          - "{{ _rapor_dizin }}/teslim-raporu-{{ _damga }}.odt"
+
+    - name: Sonuç
+      ansible.builtin.debug:
+        msg: "{{ _odt.stdout_lines }}"
+
+# --- Kalıcı kopya: HTML/TXT gibi ODT de ilk patroni düğümünde durur ----
+- name: Teslim belgeleri — kalıcı kopya
+  hosts: localhost
+  # DİKKAT: burada 'connection: local' YAZILMAZ — play düzeyinde ayarlanırsa
+  # delegate_to'yu EZER ve düğüme gitmesi gereken görevler sessizce
+  # controller'da çalışır (rapor boş/yanlış veriyle üretildi).
+  # localhost zaten yerel bağlanır; envanterdeki tanımı yeterlidir.
+  gather_facts: false
+  tags: [teslim, odt]
+  tasks:
+    - name: ODT belgelerini ilk patroni düğümüne yayınla
+      ansible.builtin.include_role:
+        name: rapor_yayin
+      vars:
+        rapor_yayin_dosyalar: "{{ hostvars['localhost']._odt_dosyalar | default([]) }}"

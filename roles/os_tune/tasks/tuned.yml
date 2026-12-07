@@ -1,0 +1,86 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  tuned — kurulum, proje profili, uygulama ve doğrulama
+# =====================================================================
+
+- name: tuned paketlerini kur
+  ansible.builtin.dnf:
+    name: >-
+      {{ ['tuned', 'tuned-utils']
+         + (['tuned-profiles-postgresql'] if _os_tune_is_pg_node else []) }}
+    state: present
+
+# reapply_sysctl=1 (RHEL varsayılanı) KRİTİK invariant: profil uygulandıktan
+# sonra tuned /etc/sysctl.d dosyalarını YENİDEN uygular → 90-postgresql.conf
+# ve 80-ha-security.conf her zaman son sözü söyler. Biri bunu 0 yapmışsa
+# tuned profili proje sysctl değerlerini ezmeye başlar — burada garanti edilir.
+- name: tuned-main.conf — reapply_sysctl=1 garantile (sysctl.d üstünlüğü)
+  ansible.builtin.lineinfile:
+    path: /etc/tuned/tuned-main.conf
+    regexp: '^#?\s*reapply_sysctl\s*='
+    line: "reapply_sysctl = 1"
+  notify: reapply tuned profile
+
+- name: "Profil dizini: /etc/tuned/{{ _os_tune_target_profile }}"
+  ansible.builtin.file:
+    path: "/etc/tuned/{{ _os_tune_target_profile }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: "Proje tuned profili dağıt: {{ _os_tune_target_profile }}"
+  ansible.builtin.template:
+    src: "tuned-{{ _os_tune_target_profile }}.conf.j2"
+    dest: "/etc/tuned/{{ _os_tune_target_profile }}/tuned.conf"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: reapply tuned profile
+
+- name: tuned servisi etkin ve çalışıyor
+  ansible.builtin.systemd:
+    name: tuned
+    state: started
+    enabled: true
+
+- name: Aktif tuned profilini oku
+  ansible.builtin.command: tuned-adm active
+  register: _tuned_active
+  changed_when: false
+
+- name: "Profili etkinleştir: {{ _os_tune_target_profile }}"
+  ansible.builtin.command: "tuned-adm profile {{ _os_tune_target_profile }}"
+  when: _os_tune_target_profile not in _tuned_active.stdout
+  changed_when: true
+
+# Handler'ları burada işlet: profil içeriği değiştiyse yeniden uygulama
+# doğrulamadan ÖNCE yapılmalı (aksi halde verify eski değerlere bakar).
+- name: Bekleyen tuned handler'larını işlet
+  ansible.builtin.meta: flush_handlers
+
+- name: Aktif profili doğrula
+  ansible.builtin.command: tuned-adm active
+  register: _tuned_verify_active
+  changed_when: false
+  failed_when: _os_tune_target_profile not in _tuned_verify_active.stdout
+
+# Sanal makinede donanım knob'ları (energy_perf_bias vb.) bulunmadığından
+# verify kısmen FAIL dönebilir — bilgilendirme amaçlı, deploy'u düşürmez.
+- name: tuned-adm verify (bilgilendirme)
+  ansible.builtin.command: tuned-adm verify --ignore-missing
+  register: _tuned_verify
+  changed_when: false
+  failed_when: false
+  when: os_tune_run_verify | bool
+
+- name: tuned durumu
+  ansible.builtin.debug:
+    msg:
+      - "{{ _tuned_verify_active.stdout }}"
+      - >-
+        verify: {{ 'BAŞARILI' if (_tuned_verify.rc | default(1)) == 0
+                   else 'kısmi (VM ortamında normal — /var/log/tuned/tuned.log)' }}
+  when: os_tune_run_verify | bool

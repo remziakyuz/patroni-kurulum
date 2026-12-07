@@ -1,0 +1,29 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  Per-user systemd slice limitleri — katmanlı izolasyon
+#
+#  TEK DOĞRULUK KAYNAĞI: resource_limits/tasks/user_slices.yml.
+#  Bu dosya yalnızca onu çağırır — iki rol aynı drop-in'leri ayrı ayrı
+#  yönetip birbirini ezmesin diye (eski tasarımın hatası buydu).
+#
+#  ESKİ TASARIMIN SORUNLARI (user_slices.yml bunları çözer + temizler):
+#    1. Per-user drop-in yalnızca TasksMax yazıyordu → bellek/CPU'da
+#       kullanıcı-başına izolasyon YOKTU; bir kullanıcı user.slice
+#       havuzunu doldurup root'u yavaşlatabiliyordu.
+#    2. UID tespiti 1000–65534 aralığını varsayıyordu → LDAP/SSSD
+#       yüksek UID'li kullanıcılar (ör. 1639200003) kapsam DIŞI kalıyordu.
+#    3. user-0.slice "unlimited" override'ı cgroup v2'de parent'ı
+#       aşamadığından kozmetikti; root gerçekte havuza hapisti.
+#
+#  YENİ MİMARİ (user_slices.yml):
+#    user.slice              → toplam güvenlik ağı (per-user'dan BÜYÜK)
+#    user-.slice.d ŞABLONU   → her UID'ye otomatik CPU/bellek/proses limiti
+#    user-0.slice            → root muaf; parent toplamları headroom bırakır
+# =====================================================================
+
+- name: Katmanlı kullanıcı slice limitleri (resource_limits/user_slices.yml)
+  ansible.builtin.include_role:
+    name: resource_limits
+    tasks_from: user_slices.yml

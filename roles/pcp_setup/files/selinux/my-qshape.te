@@ -1,0 +1,9 @@
+module my-qshape 1.0;
+
+require {
+    type postfix_spool_t;
+    type pcp_pmcd_t;
+    class dir read;
+}
+
+allow pcp_pmcd_t postfix_spool_t:dir read;

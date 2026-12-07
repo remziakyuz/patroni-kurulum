@@ -1,0 +1,8 @@
+module my-pmdaroot 1.0;
+
+require {
+    type pcp_pmcd_t;
+    class capability kill;
+}
+
+allow pcp_pmcd_t self:capability kill;

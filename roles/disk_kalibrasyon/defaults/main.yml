@@ -1,0 +1,50 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  disk_kalibrasyon rol değişkenleri
+#
+#  Amaç: PostgreSQL planlayıcı/IO parametrelerini TAHMİNLE değil ÖLÇÜMLE
+#  belirlemek. Test ortamındaki değerler (tek NVMe üzerinde VM'ler)
+#  fiziksel ortama (FC üzerinden NVMe storage) taşınamaz — bu rol her
+#  ortamda yeniden koşulup gerçek değerleri raporlar.
+#
+#  Ölçülen → önerilen eşleme:
+#    8k rastgele/sıralı okuma gecikme oranı → pg_random_page_cost
+#    iodepth ölçekleme dizi (IOPS platosu)  → pg_effective_io_concurrency
+#                                             + pg_maintenance_io_concurrency
+#    Büyüyen-dosya dsync sondası            → fsync gecikmesi, yazma
+#                                             önbelleği tükenme tespiti
+#                                             (iki-rejim), commit tavanı
+# =====================================================================
+
+# ── Test hedef dizinleri ─────────────────────────────────────────────
+# Her dizin ayrı ölçülür. Planlayıcı önerileri İLK dizinden (veri diski),
+# fsync/commit tavanı SON dizinden (WAL diski) türetilir.
+disk_kalib_dirs:
+  - /var/lib/pgsql      # veri diski (planlayıcı parametreleri)
+  - /var/lib/pgwal      # WAL diski (fsync sondası / commit tavanı)
+
+# ── Test boyut ve süreleri ───────────────────────────────────────────
+disk_kalib_file_size: "2G"     # fio test dosyası (dizin başına; direct IO)
+disk_kalib_runtime: 15         # her fio adımının süresi (sn)
+disk_kalib_fsync_secs: 90      # fsync sondası süresi (quick mod)
+# Fiziksel ortamda ZORUNLU: -e disk_kalib_full=true → sonda 300 sn
+# (donanim-onerileri kuralı: yazma testleri ≥5dk, kararlı-durum raporlanır;
+#  yazma önbelleği tükenmesi 60-80 sn'de başlayabilir — kısa test yanıltır)
+disk_kalib_full: false
+disk_kalib_fsync_secs_full: 300
+
+# ── iodepth ölçekleme dizisi (8k randread) ───────────────────────────
+disk_kalib_iodepths: [1, 2, 4, 8, 16, 32, 64, 128, 256]
+# Plato eşiği: IOPS artışı bu oranın altına düşünce önceki derinlik önerilir
+disk_kalib_plateau_gain: 1.10
+
+# ── Güvenlik ─────────────────────────────────────────────────────────
+# Test canlı IO performansını ETKİLER (kasıtlı — gerçek kapasite ölçülür).
+# Üretimde bakım penceresinde koşun. PostgreSQL çalışıyorsa yalnızca
+# uyarı verilir; durdurmak isterseniz kalibrasyonu kurulumdan ÖNCE koşun.
+disk_kalib_min_free_gb: 6      # dizin başına asgari boş alan (test 2G + fsync artışı + pay)
+
+# ── Rapor ────────────────────────────────────────────────────────────
+disk_kalib_report_dir: "{{ proje_rapor_dizin }}"

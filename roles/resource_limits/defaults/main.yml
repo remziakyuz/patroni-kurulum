@@ -1,0 +1,92 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# ── Korunacak kritik servis listesi ──────────────────────────────────
+# Her play kendi listesini vars: ile override eder.
+# HAProxy düğümleri : [haproxy, keepalived, pgbouncer, pgbouncer-ro]
+# Patroni düğümleri : [etcd, patroni]
+protected_services: []
+
+# =====================================================================
+#  KATMANLI KULLANICI KAYNAK İZOLASYONU (cgroup v2)
+#
+#  user.slice                → TOPLAM güvenlik ağı (tüm kullanıcılar birleşik)
+#  ├── user-0.slice          → ROOT: muaf (90-root-exempt.conf şablonu ezer)
+#  └── user-<UID>.slice      → HER KULLANICI: user-.slice.d ŞABLONU ile
+#                              (her UID'ye otomatik — LDAP/SSSD yüksek UID dahil)
+#
+#  KURAL 1: Toplam limitler kullanıcı-başına limitlerden BÜYÜK olmalı —
+#           bir kullanıcı kendi limitine takılır, havuzu dolduramaz,
+#           root'a ve diğer kullanıcılara her zaman pay kalır.
+#  KURAL 2: user.slice'a MemoryHigh KONMAZ — cgroup v2'de parent MemoryHigh
+#           hiyerarşik throttle uygular ve İÇERİDEKİ HERKESİ (root dahil)
+#           yavaşlatır. Soft limit yalnızca kullanıcı-başına uygulanır.
+#  KURAL 3: root muafiyeti child override ile değil, parent'ta yeterli
+#           headroom bırakarak sağlanır (child parent'ı AŞAMAZ).
+#
+#  Doğrulama: systemctl status user-<UID>.slice   → Memory (high/max), Tasks
+#             systemd-cgtop                        → canlı slice tüketimi
+#
+#  Kapsam dışı (bilinçli):
+#   - Disk I/O ağırlığı: io.weight BFQ ya da blk-iocost (io.cost) ile
+#     çalışır. Bu VM'lerde zamanlayıcı
+#     mq-deadline/none ve iocost kapalı → etkisiz olurdu. PAM fsize
+#     (1 GB dosya limiti) disk-doldurma kazalarını sınırlar.
+#   - Ağ bant genişliği: cgroup ile kullanıcı-başına kısıtlanamaz;
+#     tc/eBPF gerektirir (bkz. kurulum raporu "tc ile kısıtlama" bölümü).
+# =====================================================================
+
+# ── KATMAN 1: user.slice TOPLAM (güvenlik ağı) ───────────────────────
+#
+# CPUQuota toplam: kullanıcı-başına kotadan BÜYÜK olmalı (KURAL 1).
+#   "200%" → tüm kullanıcılar + root birlikte en fazla 2 çekirdek.
+#   Bir kullanıcı 100%'e takılır → root'a en az 100% kalır.
+#   Servis önceliğini asıl koruyan CPUWeight'tir (aşağıda).
+user_slice_cpu_quota: "200%"
+
+# CPUWeight: system.slice(=100) ile rekabette user.slice payı.
+#   10 → CPU doygunluğunda kullanıcılar ~%9, servisler ~%91 alır.
+#   etcd/patroni/haproxy önceliği bu değerle korunur (kota ile değil).
+user_slice_cpu_weight: 10
+
+# Toplam bellek HARD limiti (boş = RAM'e göre otomatik):
+#   RAM ≤ 4 GB → 1536M   (1 kullanıcı 768M'de durur → root'a ≥768M kalır)
+#   RAM >  4 GB → 3G      (2 kullanıcı 2G'de durur  → root'a ≥1G kalır)
+# Toplam aşılırsa OOM killer oom_score'a göre seçer: non-root SSH
+# kullanıcıları (+500) önce ölür, root (0) ve servisler (-1000) korunur.
+# NOT: Toplam MemoryHigh YOK (KURAL 2) — root asla throttle edilmez.
+user_slice_memory_max: ""
+
+# Toplam swap (0 = user.slice swap kullanamaz). Not: VM'lerde
+# 4 GB swap VARDIR; bu değer kullanıcı oturumlarının onu tüketmesini engeller.
+user_slice_memory_swap_max: "0"
+
+# Toplam proses güvenlik ağı (asıl koruma kullanıcı-başına TasksMax'tır)
+user_slice_tasks_max: 32768
+
+# ── KATMAN 2: KULLANICI-BAŞINA (user-.slice.d şablonu, her UID) ──────
+#
+# CPU: her kullanıcı en fazla 1 çekirdek — komşusunu CPU'suz bırakamaz.
+user_slice_user_cpu_quota: "100%"
+
+# Bellek (boş = RAM'e göre otomatik):
+#   RAM ≤ 4 GB → high=512M  max=768M
+#   RAM >  4 GB → high=768M  max=1G
+# MemoryHigh: soft — kullanıcının KENDİ prosesleri yavaşlar (komşular değil).
+# MemoryMax : hard — aşarsa kullanıcının prosesi OOM kill edilir.
+user_slice_user_memory_max: ""
+user_slice_user_memory_high: ""
+
+# Kullanıcı-başına swap yasağı
+user_slice_user_swap_max: "0"
+
+# Kullanıcı-başına proses limiti — fork bomb burada durur.
+# PAM nproc hard (pam_nproc_default_hard=256) ile hizalı: iki katman
+# aynı sınırı uygular (PAM oturum-bazlı, cgroup slice-bazlı).
+user_slice_user_tasks_max: 256
+
+# ── KATMAN 3: ROOT MUAFİYETİ (user-0.slice) ──────────────────────────
+# 90-root-exempt.conf şablon drop-in'inden (50-) SONRA uygulanır → ezer.
+# root'un efektif tavanı = KATMAN 1 toplamları (child parent'ı aşamaz);
+# toplamlar kullanıcı limitlerinden büyük seçildiğinden root'a her
+# senaryoda headroom kalır. Ek ayar gerekmez, değişken yok.

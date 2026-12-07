@@ -1,0 +1,158 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  Güvenlik duvarı bölümlemesi — patroni düğümleri
+#
+#  ÖNCE: eth0 ve eth1 tek 'public' zonunda; 5432/8008/2379/2380 kaynak
+#  kısıtsız açık. Ağdaki herkes etcd'ye ve PG'ye doğrudan ulaşabiliyordu.
+#
+#  CANLI TRAFİK ÖLÇÜMÜNE DAYALI TASARIM (60 sn örnekleme):
+#    2379/2380/5432(replikasyon) ← yalnız patroni küme IP'leri (eth1)
+#    8008                        ← yük dengeleyiciler (health check) +
+#                                  patroni düğümleri (failover'da üye API)
+#    5432 (public)               ← yük dengeleyiciler (HAProxy backend'i
+#                                  public IP:5432) + patroni düğümleri
+#    8432 pgBackRest             ← pgbackrest rolünün rich rule'u (dokunulmaz)
+#  etcd yalnız küme IP'sinde ve 127.0.0.1'de dinler; public zonundaki
+#  2379/2380 zaten dinleyicisiz, yalnız yüzey genişletiyordu.
+#
+#  KESİNTİSİZ SIRA:
+#    1. küme zonu oluşturulur (permanent) → firewalld reload (kurulu
+#       bağlantılar conntrack ile korunur)
+#    2. küme zonuna kaynak kısıtlı kurallar → SONRA eth1 zona taşınır
+#    3. public zonuna kaynak kısıtlı 5432/8008 → SONRA düz portlar silinir
+# =====================================================================
+
+- name: Küme arayüzünü bul (node_cluster_ip'yi taşıyan)
+  ansible.builtin.shell: |
+    set -o pipefail
+    ip -o -4 addr show | awk -v ip="{{ node_cluster_ip }}" '{split($4,a,"/"); if (a[1]==ip) print $2}'
+  register: _fw_kume_nic
+  changed_when: false
+  check_mode: false
+  failed_when: _fw_kume_nic.stdout | trim | length == 0
+
+- name: Kaynak listelerini hazırla
+  ansible.builtin.set_fact:
+    _fw_kume_ipleri: "{{ nodes | map(attribute='cluster_ip') | list }}"
+    _fw_patroni_public: "{{ nodes | map(attribute='public_ip') | list }}"
+    _fw_lb_public: >-
+      {{ groups['haproxy'] | default([]) | map('extract', hostvars, 'ansible_host') | list }}
+
+- name: Küme zonu (permanent)
+  ansible.posix.firewalld:
+    zone: "{{ fw_cluster_zone }}"
+    state: present
+    permanent: true
+  register: _fw_zon_yeni
+
+# noqa no-handler: handler oyunun SONUNDA koşar; zon, kurallar eklenmeden
+# HEMEN çalışma zamanına yüklenmeli (yoksa sonraki görev INVALID_ZONE).
+# flush_handlers rolün diğer bekleyen handler'larını da erkene çekerdi.
+- name: Yeni zonu çalışma zamanına yükle  # noqa: no-handler
+  ansible.builtin.command: firewall-cmd --reload
+  when: _fw_zon_yeni.changed
+  changed_when: true
+
+- name: Küme zonu — etcd ve PostgreSQL yalnız patroni küme IP'lerinden
+  ansible.posix.firewalld:
+    zone: "{{ fw_cluster_zone }}"
+    rich_rule: >-
+      rule family="ipv4" source address="{{ item.0 }}/32"
+      port port="{{ item.1 }}" protocol="tcp" accept
+    permanent: true
+    immediate: true
+    state: enabled
+  loop: "{{ _fw_kume_ipleri | product(['2379', '2380', '5432']) | list }}"
+  loop_control:
+    label: "{{ item.0 }}:{{ item.1 }}"
+  # --check'te zon gerçekten yaratılmaz → INVALID_ZONE; yalnız yeni zonda atla
+  when: not (ansible_check_mode and _fw_zon_yeni.changed)
+
+- name: Küme arayüzünü küme zonuna taşı
+  ansible.posix.firewalld:
+    zone: "{{ fw_cluster_zone }}"
+    interface: "{{ _fw_kume_nic.stdout | trim }}"
+    permanent: true
+    immediate: true
+    state: enabled
+  # --check'te zon gerçekten yaratılmaz → INVALID_ZONE; yalnız yeni zonda atla
+  when: not (ansible_check_mode and _fw_zon_yeni.changed)
+
+# NetworkManager bağlantısının connection.zone alanı BOŞSA açılışta
+# firewalld'nin kalıcı atamasına güvenilir; açıkça yazmak RHEL'de
+# kanonik yoldur ve bağlantı yeniden etkinleştirildiğinde zonun
+# public'e düşmesini önler.
+- name: Küme arayüzünün NetworkManager zonu
+  ansible.builtin.shell: |
+    set -o pipefail
+    con=$(nmcli -t -f NAME,DEVICE con show --active | awk -F: -v d="{{ _fw_kume_nic.stdout | trim }}" '$2==d {print $1}')
+    [ -n "$con" ] || { echo "nm-yok"; exit 0; }
+    [ "$(nmcli -g connection.zone con show "$con")" = "{{ fw_cluster_zone }}" ] && { echo "ayni"; exit 0; }
+    nmcli con mod "$con" connection.zone "{{ fw_cluster_zone }}"
+    echo "yazildi"
+  register: _fw_nm_zon
+  changed_when: "'yazildi' in _fw_nm_zon.stdout"
+  when: not ansible_check_mode
+
+- name: Public zonu — 8008 yük dengeleyici ve patroni düğümlerinden
+  ansible.posix.firewalld:
+    zone: public
+    rich_rule: >-
+      rule family="ipv4" source address="{{ item }}/32"
+      port port="8008" protocol="tcp" accept
+    permanent: true
+    immediate: true
+    state: enabled
+  loop: "{{ (_fw_lb_public + _fw_patroni_public) | unique }}"
+
+- name: Public zonu — 5432 yük dengeleyici, patroni düğümleri ve ek kaynaklardan
+  ansible.posix.firewalld:
+    zone: public
+    rich_rule: >-
+      rule family="ipv4" source address="{{ item }}{{ '' if '/' in item else '/32' }}"
+      port port="5432" protocol="tcp" accept
+    permanent: true
+    immediate: true
+    state: enabled
+  loop: "{{ (_fw_lb_public + _fw_patroni_public + fw_pg_extra_sources) | unique }}"
+
+- name: Public zonu — kaynak kısıtsız eski portları kaldır
+  ansible.posix.firewalld:
+    zone: public
+    port: "{{ item }}"
+    permanent: true
+    immediate: true
+    state: disabled
+  loop: [5432/tcp, 8008/tcp, 2379/tcp, 2380/tcp]
+
+- name: Public zonu — kullanılmayan servisleri kaldır
+  ansible.posix.firewalld:
+    zone: public
+    service: "{{ item }}"
+    permanent: true
+    immediate: true
+    state: disabled
+  loop: "{{ fw_public_remove_services }}"
+
+# ── Doğrulama: etkin durum (dosya değil) ──────────────────────────────
+- name: Bölümleme etkin durumu
+  ansible.builtin.shell: |
+    set -o pipefail
+    echo "zon=$(firewall-cmd --get-zone-of-interface={{ _fw_kume_nic.stdout | trim }})"
+    echo "kalici_zon=$(firewall-cmd --permanent --get-zone-of-interface={{ _fw_kume_nic.stdout | trim }})"
+    echo "public_port=$(firewall-cmd --zone=public --list-ports)"
+  register: _fw_durum
+  changed_when: false
+  check_mode: false
+
+- name: Bölümleme uygulandı mı?
+  ansible.builtin.assert:
+    that:
+      - "('zon=' ~ fw_cluster_zone) in _fw_durum.stdout_lines"
+      - "('kalici_zon=' ~ fw_cluster_zone) in _fw_durum.stdout_lines"
+      - "_fw_durum.stdout_lines | select('match', 'public_port=.*(5432|8008|2379|2380)/tcp') | list | length == 0"
+    fail_msg: "Güvenlik duvarı bölümlemesi etkin değil: {{ _fw_durum.stdout_lines }}"
+    quiet: true
+  when: not ansible_check_mode

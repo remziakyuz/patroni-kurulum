@@ -1,0 +1,122 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# ── pgBouncer servis durumları ────────────────────────────────────────
+- name: pgBouncer servis durumu (her port için)
+  ansible.builtin.shell: |
+    for port in {{ health_pgbouncer_write_port }} {{ health_pgbouncer_read_port }}; do
+      svc="pgbouncer-${port}"
+      # Once porta ozgu servis, sonra genel pgbouncer servisi
+      state=$(systemctl is-active $svc 2>/dev/null)
+      if [ "$state" = "unknown" ] || [ -z "$state" ]; then
+        state=$(systemctl is-active pgbouncer 2>/dev/null || echo "not-installed")
+        svc="pgbouncer"
+      fi
+      enabled=$(systemctl is-enabled $svc 2>/dev/null || echo "not-installed")
+      pid=$(systemctl show -p MainPID $svc 2>/dev/null | cut -d= -f2)
+      echo "$svc port=$port state=$state enabled=$enabled pid=$pid"
+    done
+  register: _pgb_svc
+  changed_when: false
+  ignore_errors: true
+
+# ── pgBouncer admin komutları (UNIX socket) ───────────────────────────
+# ÖNEMLİ: '-U postgres' PgBouncer'ın KENDİ
+# admin_users kimliğidir — OS kullanıcısı DEĞİL. Eski 'su - postgres -c'
+# sarmalayıcısı, HAProxy düğümlerinde postgres OS kullanıcısı olmadığından
+# HER ZAMAN başarısız oluyor ve rapor yanlış "admin-not-accessible"
+# basıyordu (yanlış negatif). Soket (0777) + PgBouncer iç auth'u root'tan
+# doğrudan psql ile erişilir; su sarmalayıcısı gereksizdir.
+- name: pgBouncer SHOW STATS (write port)
+  ansible.builtin.shell: |
+    psql -h /var/run/pgbouncer -p {{ health_pgbouncer_write_port }} \
+      -U postgres pgbouncer -XtAc 'SHOW STATS' \
+      2>/dev/null || echo "pgbouncer-admin-not-accessible"
+  register: _pgb_stats_write
+  changed_when: false
+  ignore_errors: true
+
+- name: pgBouncer SHOW POOLS (write port)
+  ansible.builtin.shell: |
+    psql -h /var/run/pgbouncer -p {{ health_pgbouncer_write_port }} \
+      -U postgres pgbouncer -XtAc 'SHOW POOLS' \
+      2>/dev/null || echo "pgbouncer-admin-not-accessible"
+  register: _pgb_pools_write
+  changed_when: false
+  ignore_errors: true
+
+- name: pgBouncer SHOW CLIENTS (write port)
+  ansible.builtin.shell: |
+    psql -h /var/run/pgbouncer -p {{ health_pgbouncer_write_port }} \
+      -U postgres pgbouncer -XtAc 'SHOW CLIENTS' \
+      2>/dev/null | wc -l || echo "0"
+  register: _pgb_clients_write
+  changed_when: false
+  ignore_errors: true
+
+- name: pgBouncer SHOW SERVERS (write port)
+  ansible.builtin.shell: |
+    psql -h /var/run/pgbouncer -p {{ health_pgbouncer_write_port }} \
+      -U postgres pgbouncer -XtAc 'SHOW SERVERS' \
+      2>/dev/null || echo "pgbouncer-admin-not-accessible"
+  register: _pgb_servers_write
+  changed_when: false
+  ignore_errors: true
+
+# NOT: PgBouncer admin konsolu keyfi SELECT kabul
+# ETMEZ ("invalid command" — pgbouncer.config tablo sorgusu 1.25'te geçersiz);
+# eski sorgu sessizce boş dönüyordu. SHOW CONFIG + awk filtresi kullanılır.
+- name: pgBouncer SHOW CONFIG (write port — önemli parametreler)
+  ansible.builtin.shell: |
+    set -o pipefail
+    psql -h /var/run/pgbouncer -p {{ health_pgbouncer_write_port }} \
+      -U postgres pgbouncer -XtAc 'SHOW CONFIG' 2>/dev/null \
+      | awk -F'|' '$1 ~ /^(pool_mode|max_client_conn|default_pool_size|reserve_pool_size|server_idle_timeout|client_idle_timeout|server_connect_timeout|server_login_retry|server_lifetime)$/ {print $1"="$2}' \
+      || echo "pgbouncer-admin-not-accessible"
+  register: _pgb_config
+  changed_when: false
+  ignore_errors: true
+
+- name: pgBouncer read port SHOW STATS
+  ansible.builtin.shell: |
+    psql -h /var/run/pgbouncer -p {{ health_pgbouncer_read_port }} \
+      -U postgres pgbouncer -XtAc 'SHOW STATS' \
+      2>/dev/null || echo "pgbouncer-read-not-accessible"
+  register: _pgb_stats_read
+  changed_when: false
+  ignore_errors: true
+
+# ── pgBouncer log analizi ─────────────────────────────────────────────
+# infra_health'in KENDİ admin konsolu sorgularından (SHOW ... ve düzeltilen
+# eski SELECT) kaynaklanan "invalid command ... use SHOW HELP" self-inflicted
+# gürültüsü rapordan DIŞLANIR. Kök neden SHOW CONFIG düzeltmesiyle
+# giderildi; bu filtre hem 24 saat geride kalan eski logları temizler hem de
+# ileride herhangi bir yönetimsel sorgu değişikliğinin geçici gürültüsünü
+# rapora taşımaz. GERÇEK uygulama hataları (farklı komutlar/desenler) korunur.
+# awk: 'invalid command' satırından 'SHOW HELP' satırına kadarki multiline
+# bloğu (pgBouncer geçersiz komutu sorgunun tamamını basar) komple atlar —
+# 'infra_health kendi izini dışlar' prensibiyle (journal 'ansible-' dışlaması gibi).
+- name: pgBouncer hata logları (son {{ health_since_hours }} saat)
+  ansible.builtin.shell: |
+    _n={{ health_log_lines }}
+    _strip() { awk '/invalid command/{s=1} s&&/SHOW HELP/{s=0;next} s{next} {print}'; }
+    OUT=$(journalctl --since "{{ health_since_hours }} hours ago" \
+      -u "pgbouncer*" --no-pager -p warning -n "$_n" 2>/dev/null | _strip)
+    if [ -z "$OUT" ]; then
+      OUT=$(find /var/log/pgbouncer -name "*.log" 2>/dev/null \
+        | xargs grep -h -E 'ERROR|WARNING|FATAL' 2>/dev/null | _strip | tail -"$_n")
+    fi
+    [ -n "$OUT" ] && echo "$OUT" || echo "no-pgbouncer-errors"
+  register: _pgb_errors
+  changed_when: false
+  ignore_errors: true
+
+- name: pgBouncer bağlantı redleri (son {{ health_since_hours }} saat)
+  ansible.builtin.shell: |
+    find /var/log/pgbouncer -name "*.log" 2>/dev/null \
+      | xargs grep -h -c 'no more connections' \
+      | awk '{sum+=$1}END{print "pool_full_count="sum}' \
+      || echo "pool_full_count=0"
+  register: _pgb_pool_full
+  changed_when: false
+  ignore_errors: true

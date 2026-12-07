@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# Commit öncesi tuzak denetimi (hızlı, saniyeler sürer).
+# Etkinleştirme (depo başına bir kez):  git config core.hooksPath .githooks
+KOK="$(git rev-parse --show-toplevel)"
+python3 "$KOK/tools/ansible-tuzak-denetle.py" || {
+  echo
+  echo "commit DURDURULDU: yukarıdaki tuzaklar canlıda sessiz hataya yol açar."
+  echo "Bilinçli geçiş gerekiyorsa: git commit --no-verify"
+  exit 1
+}
+
+# Sır taraması: güncel vault değeri izlenen bir dosyaya
+# düz metin girmesin. Vault çözülemiyorsa (parola yok) atlanır.
+"$KOK/tools/sir-taramasi.py" || {
+  echo
+  echo "commit DURDURULDU: vault'taki bir sır düz metin olarak depoda."
+  exit 1
+}

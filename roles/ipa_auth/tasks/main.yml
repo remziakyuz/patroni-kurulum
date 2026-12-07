@@ -1,0 +1,26 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  ipa_auth — dağıtıcı (grup üyeliğine göre PG / PgBouncer bölümü)
+#  Tüm bölümlerden önce fail-fast doğrulama (assert) çalışır.
+# =====================================================================
+
+- name: "ipa_auth: giriş doğrulaması"
+  ansible.builtin.import_tasks: assert.yml
+
+# IPA-tarafı nesneler PG rol provizyonundan ÖNCE oluşturulur (yeni
+# kurulumda hesap/grup otomasyonu —).
+- name: "ipa_auth: IPA-tarafı nesne provizyonu (hesap/grup, run_once)"
+  ansible.builtin.import_tasks: ipa_provision.yml
+  when:
+    - ipa_auth_provision_ipa | bool
+    - ipa_auth_pg_group in group_names
+
+- name: "ipa_auth: PostgreSQL tarafı (pg_hba + PAM + rol provizyonu)"
+  ansible.builtin.import_tasks: postgresql.yml
+  when: ipa_auth_pg_group in group_names
+
+- name: "ipa_auth: PgBouncer tarafı (auth_hba + PAM)"
+  ansible.builtin.import_tasks: pgbouncer.yml
+  when: ipa_auth_pgb_group in group_names

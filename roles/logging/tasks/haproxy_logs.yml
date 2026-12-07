@@ -1,0 +1,103 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  HAProxy log ayrıştırma + PgBouncer/HAProxy logrotate
+#
+#  haproxy.cfg 'log /dev/log local0' kullanır. RHEL 9'da bu loglar
+#  journald → rsyslog (imjournal) yoluyla akar ve varsayılan kurallarla
+#  /var/log/messages'a yazılır. Hedef yükte (5000 conn/s × tcplog)
+#  messages saatte GB'larca büyür ve haftalık rotasyon yetişmez.
+#  Çözüm: local0/local1 ayrı dosyaya + 'stop' → messages temiz kalır;
+#  ayrı dosya boyut-destekli logrotate ile döndürülür.
+# =====================================================================
+
+- name: rsyslog kurulu
+  ansible.builtin.dnf:
+    name: rsyslog
+    state: present
+
+- name: HAProxy log dizini
+  ansible.builtin.file:
+    path: "{{ logging_haproxy_log_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: rsyslog HAProxy ayrıştırma kuralı (30-haproxy.conf)
+  ansible.builtin.copy:
+    dest: /etc/rsyslog.d/30-haproxy.conf
+    owner: root
+    group: root
+    mode: "0644"
+    # rsyslogd -N1 -f: yalnızca bu fragmanı sözdizimi denetler (omfile builtin)
+    validate: rsyslogd -N1 -f %s
+    content: |
+      # HAProxy logları — ansible tarafından yönetilir (logging rolü)
+      # local0 = trafik (tcplog), local1 = notice/admin. 'stop' bu logların
+      # /var/log/messages'a DA yazılmasını engeller (çift yazma + taşma önlemi).
+      if ($syslogfacility-text == 'local0') then {
+          action(type="omfile" file="{{ logging_haproxy_log_dir }}/haproxy.log")
+          stop
+      }
+      if ($syslogfacility-text == 'local1') then {
+          action(type="omfile" file="{{ logging_haproxy_log_dir }}/haproxy-notice.log")
+          stop
+      }
+  notify: restart rsyslog
+
+- name: rsyslog servisi etkin ve çalışıyor
+  ansible.builtin.systemd:
+    name: rsyslog
+    state: started
+    enabled: true
+
+- name: logrotate — haproxy
+  ansible.builtin.copy:
+    dest: /etc/logrotate.d/haproxy
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # HAProxy log rotasyonu — ansible tarafından yönetilir (logging rolü)
+      # daily + maxsize: hangisi önce dolarsa. Hedef yükte (5000 conn/s)
+      # trafik logu gün içinde {{ logging_haproxy_maxsize }} sınırını aşabilir → beklemeden döner.
+      {{ logging_haproxy_log_dir }}/*.log {
+          daily
+          rotate {{ logging_haproxy_rotate_keep }}
+          maxsize {{ logging_haproxy_maxsize }}
+          missingok
+          notifempty
+          compress
+          delaycompress
+          sharedscripts
+          postrotate
+              /usr/bin/systemctl kill -s HUP rsyslog.service >/dev/null 2>&1 || true
+          endscript
+      }
+
+- name: logrotate — pgbouncer
+  ansible.builtin.copy:
+    dest: /etc/logrotate.d/pgbouncer
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # PgBouncer log rotasyonu — ansible tarafından yönetilir (logging rolü)
+      # copytruncate: pgbouncer log dosyasını açık tutar; sinyal ile yeniden
+      # açtırma (SIGHUP) tam config reload tetikler — rotasyon için ağır.
+      # copytruncate anlık birkaç satır kaybını göze alır (metrik değil,
+      # yalnız pooler hata logu — SHOW STATS her zaman erişilebilir).
+      # su: dizin pgbouncer:pgbouncer 0750 (logrotate güvenlik kuralı gereği)
+      /var/log/pgbouncer/*.log {
+          su pgbouncer pgbouncer
+          daily
+          rotate {{ logging_pgbouncer_rotate_keep }}
+          maxsize {{ logging_pgbouncer_maxsize }}
+          missingok
+          notifempty
+          compress
+          delaycompress
+          copytruncate
+      }

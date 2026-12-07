@@ -1,0 +1,62 @@
+# patroni-kurulum yonetir (izleme_merkez_kaydi) - elle duzenlemeyin
+# Kume: {{ izleme_merkez_kume }}
+# Etiketler: kume, dugum (kisa ad), rol (db | lb | yedek), katman (patroni | pcp | pcp-ha)
+# mmv.ha AYRI istir: yayinci durursa metrik ad uzayindan kalkar; ayni istekte
+# olsaydi o dugumun isletim sistemi ve PostgreSQL metrikleri de dusmus gorunurdu.
+{% set TLS = infra_tls_enabled | default(true) | bool %}
+{% set HA_YAYIN = (backup_enabled | bool) and (izleme_metrik_yayinci_enabled | default(true) | bool) %}
+{% macro pcp_isi(ad, rol, sunucular, metrikler, katman='pcp') %}
+  - job_name: "patroni-{{ izleme_merkez_kume }}-pcp-{{ ad }}"
+    metrics_path: /metrics
+    scheme: http
+    scrape_interval: {{ izleme_pcp_scrape_araligi }}
+    scrape_timeout: 20s
+    params:
+      names: ["{{ metrikler | join(',') }}"]
+    static_configs:
+{% for h in sunucular %}
+      - targets: ["{{ hostvars[h].ansible_host }}:44322"]
+        labels:
+          kume: "{{ izleme_merkez_kume }}"
+          dugum: "{{ h.split('.')[0] }}"
+          rol: "{{ rol }}"
+          katman: {{ katman }}
+{% endfor %}
+    metric_relabel_configs:
+      # lo arayuzu saklanmaz (izlenecek bir kart degil; seri sayisini azaltir)
+      - source_labels: [__name__, instname]
+        regex: "network_interface_.+;lo"
+        action: drop
+      - action: labeldrop
+        regex: "machineid|domainname|hostname|agent|indom_name|device_type|device_name|interface"
+{% endmacro %}
+scrape_configs:
+  - job_name: "patroni-{{ izleme_merkez_kume }}-rest"
+    metrics_path: /metrics
+    scheme: {{ 'https' if TLS else 'http' }}
+    scrape_interval: {{ izleme_patroni_scrape_araligi }}
+    scrape_timeout: 10s
+{% if TLS %}
+    tls_config:
+      ca_file: "{{ izleme_merkez_prom_config }}/tls/patroni-{{ izleme_merkez_kume }}-ca.crt"
+{% endif %}
+    static_configs:
+{% for h in groups['patroni'] | sort %}
+      - targets: ["{{ hostvars[h].node_public_ip | default(hostvars[h].ansible_host) }}:{{ patroni_rest_port | default(8008) }}"]
+        labels:
+          kume: "{{ izleme_merkez_kume }}"
+          dugum: "{{ h.split('.')[0] }}"
+          rol: db
+          katman: patroni
+{% endfor %}
+{{ pcp_isi('db', 'db', groups['patroni'] | sort, izleme_pcp_metrik_os + izleme_pcp_metrik_db) }}
+{{ pcp_isi('lb', 'lb', groups['haproxy'] | sort, izleme_pcp_metrik_os + izleme_pcp_metrik_lb) }}
+{# Yedek sunucusu bu dosyada CEKILMEZ; sunucu basina tek ortak dosyadadir
+   (patroni-yedek-scrape.yml.j2 -> scrape.d/patroni-yedek-<sunucu>.yml). #}
+{% set SISTEM = (izleme_metrik_yayinci_enabled | default(true) | bool) and (izleme_sistem_durum_enabled | default(true) | bool) %}
+{% if HA_YAYIN or SISTEM %}
+{{ pcp_isi('ha-db', 'db', groups['patroni'] | sort, ['mmv.ha'], 'pcp-ha') }}
+{% endif %}
+{% if (izleme_metrik_yayinci_enabled | default(true) | bool) and ((izleme_lb_durum_enabled | default(true) | bool) or (izleme_pgb_durum_enabled | default(true) | bool) or SISTEM) %}
+{{ pcp_isi('ha-lb', 'lb', groups['haproxy'] | sort, ['mmv.ha'], 'pcp-ha') }}
+{% endif %}

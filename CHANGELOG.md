@@ -1,0 +1,53 @@
+# Changelog
+
+**English** | [Türkçe](CHANGELOG.tr.md)
+
+Notable changes to this project. The format follows
+[Keep a Changelog](https://keepachangelog.com/) and versions follow
+[SemVer](https://semver.org/).
+
+## [Unreleased]
+
+No changes yet.
+
+## [2.6.0] - 2026-12-08
+
+First public release, under GPL-3.0-or-later.
+
+### Added
+- Installation and operation playbooks for a PostgreSQL 18 + Patroni 4
+  high-availability cluster on RHEL 9: etcd, HAProxy, Keepalived, PgBouncer.
+- pgBackRest backup and point-in-time recovery; one backup server can serve
+  several clusters.
+- TLS/mTLS between all components with an internal CA.
+- Security hardening: SSH key-only access, firewalld zone separation, SELinux,
+  AIDE, audit rules.
+- PCP monitoring, optional central syslog forwarding and optional
+  Grafana/Prometheus registration.
+- Optional FreeIPA authentication.
+- Pre-flight checks, health and installation reports, outage measurement
+  playbook.
+- Example inventory with `example.com` names and example addresses; secrets
+  template `vault.yml.example`. Optional integrations are off by default.
+- Required Ansible collections shipped in `collections/`.
+- Health gate in the etcd role (`etcd_saglik_kapisi`, on by default): while a
+  member is unhealthy the configuration is not changed and the other members
+  are not restarted.
+- etcd troubleshooting procedure: detecting and resolving an etcd problem
+  during an update; every step was applied on a test cluster.
+- In-use disk check for the data disk: if `pgdata_disk` is not empty (file system,
+  swap, partition table, foreign LVM) the storage role stops without touching the
+  disk (the counterpart of the `pgwal_disk` check).
+- The `etcd-snapshot` alias was fixed: it takes the snapshot from the node's own
+  endpoint (`snapshot save` failed with all endpoints) and builds the file name once.
+- Document format rules: font sizes between 10 and 18 pt (document title 18);
+  a code block, diagram or table that fits on one page is not split across pages;
+  a diagram too wide for a portrait page is placed on a landscape page
+  (`tools/odt-sayfa-duzeni.py`, checked by the quality gate).
+- A table of the aliases used in each document at the end of that document
+  (`tools/belge-takma-ad-eki.py`; generated from the alias template, checked by
+  the quality gate).
+- The language of the Turkish documents was reviewed end to end: foreign and
+  in-house jargon was replaced with plain wording.
+- Documentation in Turkish and English, as Markdown and ODT, with explicit
+  warnings for operations that load or interrupt a running system.

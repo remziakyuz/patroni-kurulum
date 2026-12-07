@@ -1,0 +1,52 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  pcp_setup — PCP (Performance Co-Pilot) Kurulum ve Yapılandırma  — v1.0
+#  Desteklenen: RHEL 8 / 9 / 10 ve türevleri
+# =====================================================================
+
+- name: OS major version belirle
+  ansible.builtin.set_fact:
+    _pcp_os_major: "{{ ansible_distribution_major_version | int }}"
+
+- name: SELinux modüllerini ve booleanlarını yükle
+  ansible.builtin.include_tasks: 00_selinux.yml
+
+- name: Paketleri kur
+  ansible.builtin.include_tasks: 01_packages.yml
+
+- name: PMDA yapılandırma dosyalarını oluştur
+  ansible.builtin.include_tasks: 02_pmda_configs.yml
+
+- name: PMDA'ları etkinleştir
+  ansible.builtin.include_tasks: 03_enable_pmdas.yml
+
+- name: pmlogger yapılandır
+  ansible.builtin.include_tasks: 04_pmlogger_config.yml
+
+# 09 05'ten ÖNCE: pcp-size-manager dakikası 09'un okuduğu kısa addan
+# (_pcp_ad) türetilir (oz("AD-boyut")).
+- name: PCP zamanlayıcılarını sunucuya özgü saate yay
+  ansible.builtin.include_tasks: 09_zamanlayici_yay.yml
+
+- name: Log boyutu yönetimini ayarla
+  ansible.builtin.include_tasks: 05_size_management.yml
+
+- name: Servisleri başlat ve doğrula
+  ansible.builtin.include_tasks: 06_services_verify.yml
+
+# Tanılama (07) yalnızca istendiğinde çalışır — normal deploy'da değil.
+# Debug iskelesidir: /tmp'e log döker ve NOTIFY_SOCKET testi /tmp noexec
+# (security sertleştirmesi) nedeniyle başarısız olur. Sorun giderirken aç:
+#   -e pcp_diagnostics_enabled=true
+- name: sysstat toplayıcısı (pmlogger aktifse kapatılır)
+  ansible.builtin.include_tasks: 08_sysstat_toplayici.yml
+
+# Varsayılan kapalı; kapalıyken birim ve betiği kaldırır.
+- name: pmproxy bekçisi (bağlam sızıntısında yeniden başlatma)
+  ansible.builtin.include_tasks: 10_pmproxy_bekcisi.yml
+
+- name: Kurulum sonrası tanılama (yalnızca istendiğinde)
+  ansible.builtin.include_tasks: 07_diagnostics.yml
+  when: pcp_diagnostics_enabled | default(false) | bool

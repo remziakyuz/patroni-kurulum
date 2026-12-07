@@ -1,0 +1,19 @@
+# /etc/security/limits.d/20-postgresql.conf
+# PostgreSQL process limitleri — ansible tarafından yönetilir
+#
+# nofile: açık dosya sayısı — max_connections × 3 + sistem dosyaları
+# nproc : alt process sayısı — autovacuum workers + wal senders + backends
+# memlock: huge pages için — unlimited yazılır
+
+# DİKKAT: pam_limits'te aynı (domain,item) için SON okunan dosya kazanır.
+# Bu dosya (20-postgresql.conf) lexical sırada 20-ha-security.conf'tan SONRA
+# okunur → buradaki değerler security rolünün postgres girdilerini EZER.
+# Bu yüzden security rolüyle hizalı tutulur (soft 65536 / hard 131072) —
+# eski 65536 hard, security'nin 131072'sini sessizce düşürüyordu.
+postgres         soft    nofile      65536
+postgres         hard    nofile      131072
+postgres         soft    nproc       16384
+postgres         hard    nproc       16384
+# Huge pages için memlock (KB): shared_buffers + %20 marj
+postgres         soft    memlock     unlimited
+postgres         hard    memlock     unlimited

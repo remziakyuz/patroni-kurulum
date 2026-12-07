@@ -1,0 +1,30 @@
+#
+# patroni-haproxy — proje tuned profili (ansible tarafından yönetilir)
+#
+# Temel: 'network-throughput' (= throughput-performance + TCP tampon
+# üst sınırları 16MB). HAProxy/PgBouncer düğümü I/O-bound bir L4
+# yönlendiricidir; 10/25GbE'de kritik olan bant genişliği değil paket
+# başına gecikmedir → force_latency=1 ile derin C-state kapatılır
+# (network-latency profilinin çekirdek tekniği; o profilin [bootloader]
+# kernel cmdline değişikliği BİLİNÇLİ alınmadı — grub'a dokunulmaz).
+#
+# sysctl üstünlüğü: reapply_sysctl=1 → 80-ha-security.conf son sözü söyler.
+#
+[main]
+summary=Patroni HAProxy/PgBouncer LB dugumu — network-throughput + dusuk gecikme
+include=network-throughput
+
+[cpu]
+# Derin C-state'lerden çıkış gecikmesi (~50-100µs) yüksek bağlantı hızında
+# p99 gecikmeyi şişirir; force_latency=1 CPU'yu C1'de tutar.
+force_latency=1
+
+[sysctl]
+# KESİN KURAL: tüm sunucularda vm.swappiness = 1. Taban
+# network-throughput → throughput-performance swappiness=10 yazar; proje
+# profili bunu tek kaynaktan (pg_os_swappiness) ezer. reapply_sysctl=1
+# ile 80-ha-security.conf da aynı değeri yeniden uygular.
+vm.swappiness = {{ pg_os_swappiness | default(1) }}
+# 80-ha-security.conf ile hizalı (güvenlik rolü henüz koşmadıysa da
+# listen backlog kuyruğu 5000+ bağlantı dalgasına hazır olsun).
+net.core.somaxconn = {{ sysctl_somaxconn | default(8192) }}

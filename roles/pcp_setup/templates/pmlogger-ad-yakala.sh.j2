@@ -1,0 +1,55 @@
+#!/bin/bash
+# =====================================================================
+#  pmlogger-ad-yakala — pmlogger açılış yarışı düzeltici
+#  Ansible yönetimli (pcp_setup). Ayarlar: pcp_ad_yakala_* değişkenleri.
+#
+#  SORUN: pmlogger yapılandırmadaki bir metriği açılışta bulamazsa
+#  ("Problem with lookup … Unknown metric name / Try again") o metriği bir
+#  daha DENEMEZ. Uygulama PMDA'sı (postgresql) pmlogger'dan geç hazır
+#  olursa — yeniden başlatma, yama, failover, geri yükleme tatbikatı —
+#  metrikler bir sonraki pmlogger yeniden başlangıcına (gece) dek arşive
+#  YAZILMAZ. Örnek: HA testi sonrası PG metrikleri
+#  07:25'ten itibaren arşivlenmiyordu, PMDA ise değer üretiyordu.
+#
+#  ÇÖZÜM: günlükteki bulunamayan adlardan biri ARTIK çözülüyorsa pmlogger
+#  bir kez yeniden başlatılır. Log hijyeni: normal durumda SESSİZ; yalnız
+#  eylemde tek satır. İç döngülü daemon (timer+oneshot değil — kural).
+# =====================================================================
+#  SINIR: aynı çözülebilir ad kümesi için YALNIZ BİR yeniden
+#  başlatma (yeniden başlatma sorunu çözmediyse döngüye girilmez) ve günde en
+#  çok {{ pcp_ad_yakala_gunluk_azami }} yeniden başlatma. Durum /run altında (açılışta sıfırlanır).
+set -u
+ARALIK={{ pcp_ad_yakala_aralik_sn }}
+BEKLE={{ pcp_ad_yakala_ilk_bekleme_sn }}
+AZAMI={{ pcp_ad_yakala_gunluk_azami }}
+DURUM=/run/pmlogger-ad-yakala
+mkdir -p "$DURUM"
+sleep "$BEKLE"
+while true; do
+  L=/var/log/pcp/pmlogger/$(hostname)/pmlogger.log
+  if [ -f "$L" ] && systemctl is-active --quiet pmlogger; then
+    # Ad, konumdan bağımsız ayıklanır: … metric "ad" …
+    ADLAR=$(sed -n 's/.*Problem with lookup for metric "\([^"]*\)".*/\1/p' "$L" | sort -u)
+    CZ=""
+    for a in $ADLAR; do
+      pminfo "$a" >/dev/null 2>&1 && CZ="$CZ $a"
+    done
+    if [ -n "$CZ" ]; then
+      OZ=$(echo "$CZ" | md5sum | cut -c1-16)
+      GUN=$(date +%Y%m%d)
+      SAY=$(cat "$DURUM/sayac-$GUN" 2>/dev/null); SAY=${SAY:-0}
+      if [ "$OZ" = "$(cat "$DURUM/son" 2>/dev/null)" ]; then
+        :   # aynı küme için zaten denendi — döngüye girilmez (sessiz)
+      elif [ "$SAY" -ge "$AZAMI" ]; then
+        [ -e "$DURUM/sinir-$GUN" ] || { logger -t pmlogger-ad-yakala "günlük yeniden başlatma sınırı ($AZAMI) doldu — el ile inceleyin: $L"; : > "$DURUM/sinir-$GUN"; }
+      else
+        N=$(echo $CZ | wc -w)
+        logger -t pmlogger-ad-yakala "pmlogger açılışta bulamadığı $N metrik artık çözülüyor (ör. $(echo $CZ | cut -d' ' -f1)) — pmlogger yeniden başlatılıyor"
+        echo "$OZ" > "$DURUM/son"; echo $((SAY + 1)) > "$DURUM/sayac-$GUN"
+        systemctl restart pmlogger
+        sleep "$BEKLE"
+      fi
+    fi
+  fi
+  sleep "$ARALIK"
+done

@@ -1,0 +1,51 @@
+# {{ ansible_managed }}
+# =====================================================================
+#  Küme genelinde ortak zaman kaynağı (etcd clock-drift + gözcü önlemi)
+#  Kaynak değişken: ntp_servers (inventory/group_vars/all/vars.yml)
+#  Bu dosya chrony rolü tarafından YÖNETİLİR — elle düzenlemeyin.
+# =====================================================================
+{% for s in ntp_servers %}
+# minpoll/maxpoll 2^n sn ({{ ntp_minpoll }}={{ 2 ** (ntp_minpoll | int) }}s, {{ ntp_maxpoll }}={{ 2 ** (ntp_maxpoll | int) }}s): saat sıçraması en geç
+# ~{{ 2 ** (ntp_maxpoll | int) }} sn içinde TESPİT edilir (varsayılan 6-10'da tespit 17 dakikayı bulur).
+server {{ s }} iburst minpoll {{ ntp_minpoll }} maxpoll {{ ntp_maxpoll }}
+{% endfor %}
+{% if (ntp_minsources | default(1) | int) > 1 %}
+
+# En az {{ ntp_minsources }} kaynak seçilebilir olmadan saat DÜZELTİLMEZ (makestep dahil):
+# tek yanlış kaynak düğümleri adımlatamaz; {{ ntp_servers | length }} kaynaktan
+# {{ (ntp_servers | length) - (ntp_minsources | int) }} tanesi düşebilir.
+minsources {{ ntp_minsources | int }}
+{% endif %}
+
+# Ölçülen kayma oranını kaydet (yeniden başlatmada hızlı yakınsama)
+driftfile /var/lib/chrony/drift
+
+# |offset| > {{ ntp_makestep_threshold }}s ise saati yavaş kaydırmak (slew) yerine ANINDA sıçrat.
+# Limit {{ ntp_makestep_limit }}{% if ntp_makestep_limit | int < 0 %} = SINIRSIZ: yalnız başlangıçta değil ÇALIŞMA SIRASINDA da —
+# hipervizör 40-50 sn'lik sıçrama yaptırsa bile bir sonraki ölçümde saat
+# NTP zamanına adımlanır. 'makestep 1.0 3' (yalnız ilk 3 güncelleme)
+# çalışırken sapmayı SLEW ile düzeltir: chrony varsayılan maxslewrate
+# 83333 ppm → 31 sn ≈ 6 dk sürer; slew saati sıçratmaz, gözcüyü TETİKLEMEZ
+# (eski "saatler sürer ve gözcüyü aşar" gerekçesi yanlıştı).
+# Gerçek takas: makestep = saat ANINDA doğru (günlük/sertifika/zaman
+# damgaları) AMA ileri kaçmış saati düzeltmek liderde GERİ adım demektir;
+# ≈10 sn'yi aşan geri adım lideri sıfırlatır. Tek kaynak bunu tüm düğümlere
+# birden yaptırabilirdi → {{ ntp_servers | length }} kaynak + minsources {{ ntp_minsources | default(1) }}.{% endif %}
+
+makestep {{ ntp_makestep_threshold }} {{ ntp_makestep_limit }}
+
+# 0.5 sn'yi aşan her düzeltmeyi journal'a yaz (saat oynaması erken uyarısı;
+# INFO tekrarı değil — yalnız olay anında tek satır).
+logchange 0.5
+
+# Kernel RTC'yi senkron tut
+rtcsync
+
+# NTP kimlik doğrulama anahtarları (RHEL varsayılanı)
+keyfile /etc/chrony.keys
+
+# Sıçrama saniyesini (leap second) UTC'ye göre uygula
+leapsectz right/UTC
+
+# chrony ölçüm/istatistik logları
+logdir /var/log/chrony

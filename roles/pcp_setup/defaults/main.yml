@@ -1,0 +1,282 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  pcp_setup rol değişkenleri
+# =====================================================================
+
+# ── Log saklama politikası ────────────────────────────────────────────
+# Sabit gün yerine ALANA SIĞDIRILAN kademe (8/14/21/28) —
+# tasks/04_pmlogger_config.yml. pcp_retention_days artık kullanılmaz.
+pcp_retention_min_days: 8      # kurum tabanı (en az 8 tam gün)
+pcp_retention_max_days: 28     # kurum hedefi
+# pmlogger aktifse sysstat TOPLAYICISI kapatılır (paket kalır: iostat/sar
+# canlı kullanım). Ölçüm kaynağı PCP'dir; dakikalık sadc timer'ı
+# ölü cgroup biriktirir.
+pcp_sysstat_toplayici_kapat: true
+# Sıkıştırma: pmlogger_daily'nin KENDİ varsayılanı kullanılır:
+# önceki günün arşivi gece 00:10'da hemen sıkıştırılır
+# (-x 0), araç "xz -0 --block-size=10MiB" (en düşük CPU/bellek yükü, 10 MiB
+# bloklar). Eski "-x 2 -X xz" varsayılanı eziyordu: xz -6, tek blok.
+# Bu yüzden PMLOGGER_DAILY_PARAMS'a -x / -X YAZILMAZ.
+pcp_archive_max_size:  "200m"  # tek arşiv boyutu — bu aşılınca döner
+
+# ── Log döndürme — disk-duyarlı (pcp-size-manager.sh) ─────────────────
+#  Rol, pcp_fs_check_path'in AYRI bir mount (LV) olup olmadığını runtime'da
+#  tespit eder:
+#    • Ayrı LV ise  → dosya sistemi %{{ pcp_lv_usage_high_pct }} dolunca, %{{ pcp_lv_usage_target_pct }}'e inene
+#                     kadar en eski arşivler silinir (histerezis).
+#    • Ayrı LV DEĞİLSE → toplam log dizini {{ pcp_fallback_max_size_gb }}GB'a ulaşınca döndürülür.
+pcp_fs_check_path:        "/var/log/pcp"  # bu yol ayrı mount ise "LV modu" seçilir
+# Kurum kuralı "bölüm %80'i GEÇMEZ" (izleme %80, kırpma %70).
+# Eski 90/85 bu kuralın üstündeydi.
+pcp_lv_usage_high_pct:    80              # LV modu: döndürmeyi tetikleyen doluluk (%)
+pcp_lv_usage_target_pct:  70              # LV modu: döndürme sonrası hedef doluluk (%)
+pcp_fallback_max_size_gb: 2               # LV yoksa: toplam log dizini üst sınırı (GB)
+# En az gün tabanı (pcp_retention_min_days) pcp-size-manager tarafından YALNIZ
+# ayrı LV'de ve bölüm pcp_lv_usage_high_pct doluluğunu aşınca delinir
+# ("bölüm doldurulmaz" üstün kural) ve günlüğe UYARI yazılır. Paylaşımlı
+# /var/log'da taban asla delinmez: alanı dolduran başka bir kiracıysa PCP
+# kanıtını silmek çözüm değildir.
+
+# ── PCP zamanlayıcılarını sunucuya özgü SABİT kaydırmayla yay ─────────
+# Paket varsayılanında pmlogger_daily 00:10, pmie_daily 00:08,
+# pmlogger_check :25/:55, pmie_check :28/:58 - 400-2000 VM'de HER sunucu
+# aynı dakikada ortak depolamaya biner (kurum ölçek kuralı, güncelleme).
+# Kaydırma sunucunun KISA ADININ md5 özetinden türetilir (envanter adı, IP,
+# machine-id DEĞİL; yeniden kurulumda aynı kalır). RandomizedDelaySec
+# KULLANILMAZ: her gece değişen gecikme pmlogger -T24h10m döngüsüyle
+# çakışıp pmlogger'ı kapatabilir. Zamanlayıcılar YENİDEN BAŞLATILMAZ
+# (pmlogger.service BindsTo= ile bağlı) — yalnız daemon-reload.
+pcp_zamanlayici_yay: true
+pcp_gunluk_kaydirma_azami_dk: 120          # günlük işler 00:10 + [0..120] dk
+pcp_kontrol_kaydirma_azami_dk: 29          # yarım saatlik işler [0..29] dk (5-29)
+# Aynı sunucuya aynı zamanlama dosyasını yazan başka bir otomasyon varsa iki
+# değer orada da AYNI tutulmalıdır (aynı dosya, aynı içerik).
+# Gece raporu (pmlogger_daily_report): her gece günün TÜM arşivini
+# /var/tmp'ye açar (sunucu başına ham gün boyutu kadar yazma; saha ölçümü:
+# OS diski %86-100 dolu, 31-55 sn CPU). Birincil pmlogger'ımız
+# config.patroni-ha yazar, raporun beklediği zeroconf metrikleri değil —
+# rapor bizde anlamlı da değil. true → pmlogger_daily -D (--noreport).
+pcp_gece_raporu_kapat: true
+
+# ── Örnekleme aralıkları (saniye) ─────────────────────────────────────
+pcp_interval_fast:     10      # CPU yükü, load average
+pcp_interval_normal:   60      # bellek, disk, ağ, uygulama metrikleri
+pcp_interval_slow:     300     # dosya sistemi doluluk, süreç listesi
+
+# ── PCP log dizini ────────────────────────────────────────────────────
+pcp_log_dir: /var/log/pcp/pmlogger
+
+# ── Temizlik zamanlayıcısı ────────────────────────────────────────────
+pcp_cleanup_script:   /usr/local/bin/pcp-size-manager.sh
+pcp_cleanup_interval: "hourly"   # KULLANILMAZ: dakika md5(kısa ad) ile sabit — 05_size_management.yml
+
+# ── Grafana-PCP ────────────────────────────────────────────────────────
+pcp_install_grafana_pcp: false   # Grafana kurulu değilse false bırakın
+
+# ── PostgreSQL PMDA bağlantı ayarları ─────────────────────────────────
+# UNIX socket + pcp_monitor rolü (pg_monitor üyesi) + scram parolası.
+# pg_hba'daki 'local all pcp_monitor scram-sha-256' satırı patroni rolünce
+# yönetilir; rol/parola vars.yml → pcp_monitor_user/password'den gelir.
+# (Eski 'user=postgres + peer' tasarımı PMDA'yı bağlayamıyordu: bağlanan
+#  OS kullanıcısı postgres olmadığından peer reddi → Install rollback.)
+pcp_pg_host:     "/var/run/postgresql"  # UNIX socket
+pcp_pg_port:     5432
+pcp_pg_user:     "{{ pcp_monitor_user | default('postgres') }}"
+pcp_pg_password: "{{ pcp_monitor_password | default('') }}"
+pcp_pg_dbname:   postgres
+
+# ── HAProxy PMDA — ayrı, SALT OKUNUR istatistik soketi ────────────────
+# PMDA yapılandırmayı %config dosyası /etc/pcp/haproxy/haproxy.conf'tan
+# ([pmda] bölümü) okur; eski şablon /var/lib/.../pmdahaproxy.conf'a
+# [haproxy] bölümüyle yazıyordu — PMDA hiç okumadı, paket varsayılanı
+# /var/lib/haproxy/stats'i aradı, LB'lerde HAProxy metriği HİÇ toplanmadı.
+# Soket haproxy rolünce 'level user' (yalnız show stat/info), mode 600 root
+# açılır; PMDA root ile bağlanır (paket varsayılanı). En az yetki HAProxy
+# düzeyindedir: soket komut kümesi salt okunur. (Grup haproxy + 660 CAP_CHOWN
+# istiyordu → reload başarısız.)
+# pcp_haproxy_socket: group_vars/all/vars.yml (haproxy rolüyle ortak)
+pcp_haproxy_user:   root
+
+# ── PMDA KAPSAMI ──────────────────────────────────────────
+# İLKE: bir PMDA ancak metrikleri arşive yazılıyorsa (pmlogger.conf.j2)
+# ya da kodumuzca okunuyorsa kayıtlıdır. Ölçüm (6 düğüm): 25 PMDA
+# kayıtlıydı, PCP süreçleri düğüm başına 650-670 MB RSS tutuyordu (bcc
+# tek başına 184 MB) ve bunların çoğunun metriği arşive hiç yazılmıyordu
+# (bcc açılışta hazır olmadığından, diğerleri yanlış metrik adıyla).
+# Çekirdek küme (pmcd.conf'ta kalır, bu listelerde yönetilmez): root, pmcd,
+# proc, linux, xfs, jbd2, mmv ve pmproxy (mmv DSO'sunun pmproxy
+# örneği).
+# kvm çekirdek kümeden ÇIKARILDI: misafir
+# VM'de /sys/kernel/debug/kvm yoktur, PMDA değer üretmez; yalnız bir süreç
+# ve debugfs erişimi demektir. Ana 'pcp' paketiyle geldiği için paketi
+# kaldırılmaz (pcp_pmda_paketsiz), yalnız kaydı silinir.
+pcp_pmdas_ortak: []                   # disk.dm.* (LVM) çekirdek linux PMDA'sından gelir;
+                                      # dm PMDA yalnız thin/cache/VDO içindir (bizde yok)
+pcp_pmdas_db:    [postgresql]         # yalnız patroni grubu
+pcp_pmdas_lb:    [haproxy]            # yalnız haproxy grubu
+# Rolün bir zamanlar kurduğu ve artık kaydı KALDIRILACAK PMDA'lar (istenen
+# kümede olmayanlar). Kaldırma ./Remove betiğiyle yapılır.
+pcp_pmdas_yonetilen:
+  - sockets
+  - summary
+  - trace
+  - dm
+  - mounts
+  - bonding
+  - bash
+  - systemd
+  - perfevent
+  - postfix
+  - mailq
+  - netfilter
+  - nfsclient
+  - smart
+  - lmsensors
+  - json
+  - podman
+  - libvirt
+  - bpf
+  - bpftrace
+  - statsd
+  - logger
+  - netcheck
+  - openmetrics
+  - bcc
+  - postgresql
+  - haproxy
+  - kvm          # çekirdek kümeden çıkarıldı
+  - dmcache      # dm aygıtlarına ioctl (dmsetup status --target cache)
+  - prometheus   # openmetrics'in eski adı
+# pmcd.conf'a "<ad>/pmda<ad> KAPALI" yorum satırı yazılacak PMDA'lar.
+# pcp-zeroconf %post betiği her paket güncellemesinde
+#   grep -q "$PMDA/pmda$PMDA" pmcd.conf || touch $PMDA/.NeedInstall
+# yapar (dm nfsclient openmetrics; bkz. rpm -q --scripts pcp-zeroconf)
+# ve ardından pmcd'yi yeniden başlatır → kaydı silinen
+# PMDA güncellemeyle sessizce GERİ KURULUR. Yorum satırı grep'i tatmin eder;
+# pmcd yorum satırını okumaz.
+pcp_pmcd_kapali_isaret: [dm, dmcache, kvm, nfsclient, openmetrics, prometheus]
+# PAKETİ dnf ile KALDIRILMAYAN PMDA'lar (yalnız kaydı silinir):
+#  • kvm — ayrı paketi yok, ana 'pcp' paketinde gelir.
+#  • prometheus — TUZAK: 'pcp-pmda-prometheus' adını pcp-pmda-openmetrics
+#    SAĞLAR (Provides: pcp-pmda-prometheus < 5.0.0; rpm -q --provides).
+#    dnf state=absent bu adı görünce openmetrics'i,
+#    onu gerektiren pcp-zeroconf'u da kaldırırdı — kuru koşu
+#    yakaladı ("changed" — paket kurulu değilken).
+#  • dmcache — RHEL 9 deposunda ayrı paket yok (whatprovides boş); ad
+#    değişikliği riskine karşı aynı listede.
+pcp_pmda_paketsiz: [kvm, prometheus, dmcache]
+# Kaydı kaldırılan PMDA'ların PAKETLERİ de kaldırılır (pcp-zeroconf'un
+# gerektirdiği dm/nfsclient/openmetrics paketleri hariç). Ölçüm (dnf
+# --assumeno): 99 paket / 795 MB — bcc/bpftrace ile gelen gcc, clang,
+# llvm, make, kernel-devel ve pmda-postfix ile gelen postfix MTA dahil.
+# Üretim DB/LB sunucusunda derleyici ve MTA saldırı yüzeyidir.
+pcp_gereksiz_pmda_paketlerini_kaldir: true
+pcp_pmda_paketleri_zeroconf: [dm, nfsclient, openmetrics]
+
+# ── bcc PMDA — eBPF uygulama-bazlı metrikler (RHEL 9+) ───────────────
+# netproc modülü proses-bazlı TCP/UDP trafiği verir (bcc.proc.net.*);
+# proc PMDA'nın per-process CPU/RAM metrikleriyle birlikte uygulama-bazlı
+# CPU + RAM + AĞ analizini tamamlar. Modül adları ve cluster ID'leri
+# paket varsayılanından doğrulandı: RHEL paketi varsayılanı (pcp-pmda-bcc-6.3.7-el9-bcc.conf.default)
+# VARSAYILAN KAPALI: pmlogger açılışta bcc'yi "Try again.
+# Information not currently available" ile atlar (BPF derlemesi sürer) ve
+# advisory girdiyi bir daha denemez — 6 düğümde bcc.proc.net.* arşive HİÇ
+# yazılmadı; PMDA ise 184 MB RSS tuttu. Açılırsa pmlogger.conf.j2 bcc
+# bölümünü yazar; açılış yarışı bilinen sınırdır (pmlogger restart ister).
+pcp_bcc_enabled: false           # true → paket + PMDA + arşiv bölümü
+pcp_bcc_modules:                 # bcc.conf.j2'nin desteklediği modüller:
+  - netproc                      #   netproc, sysfork, runqlat, biolatency,
+                                 #   bioperpid, tcplife, tcpperpid,
+                                 #   tcpretrans, tcptop, execsnoop, exectop
+pcp_bcc_process_refresh: 60      # process filtre yenileme aralığı (sn)
+pcp_bcc_module_failure_fatal: false  # tek modül derleme hatası PMDA'yı düşürmesin
+
+# ── hotproc — düşük maliyetli detaylı proses izleme ──────────────────
+# proc PMDA'nın hotproc modu: predicate'i aşan "ilginç" prosesler +
+# her zaman izlenen kritik uygulamalar per-process loglanır; kalanlar
+# yalnızca hotproc.total.* toplamlarında görünür. Birimler pmdaproc(1)
+# man sayfasından doğrulandı:
+# residentsize/iodemand Kbyte; cpuburn 1.0 = 1 çekirdek; iowait sn/sn.
+pcp_hotproc_enabled: true
+pcp_hotproc_cpu_cores: 1.0       # cpuburn eşiği (1 çekirdekten fazla)
+pcp_hotproc_rss_mb: 100          # RSS eşiği (MB)
+pcp_hotproc_iowait: 0.5          # I/O bekleme oranı eşiği (sn/sn)
+                                 # DİKKAT: kernel.task_delayacct=1 gerekir
+                                 # (aşağıda pcp_task_delayacct) — RHEL 9
+                                 # varsayılanı 0 ve o durumda iowait hep 0
+                                 # kalır (kalibrasyon bulgusu)
+pcp_hotproc_iodemand_mbs: 10     # I/O talebi eşiği (MB/s, okuma+yazma)
+pcp_hotproc_refresh: 60          # predicate değerlendirme aralığı (sn;
+                                 # PMDA varsayılanı 10 — pmcd drop-in ile kalıcı)
+pcp_hotproc_always_track:        # eşikten bağımsız her zaman izlenenler (fname)
+  - postgres
+  - patroni
+  - haproxy
+  - pgbouncer
+  - etcd
+
+# Kernel per-proses gecikme muhasebesi: hotproc iowait predicate'i ve
+# proc.psinfo.delayacct_blkio_time bu sayaca dayanır. RHEL 9'da varsayılan
+# KAPALI (0) — kapalıyken iowait koşulu hiç ateşlenmez (yük testiyle
+# doğrulandı). Ek yük ihmal edilebilir (iotop'un kullandığı mekanizma).
+pcp_task_delayacct: true
+
+# proc PMDA tüm-erişim modu (pmdaproc -A): pmlogger "pcp" kullanıcısıyla
+# çalıştığından -A OLMADAN arşive yalnızca pcp'nin kendi prosesleri yazılır
+# (saha bulgusu: postgres arşivlerde hiç yokmuş). Risk uzak
+# istemcilerdir: merkezi pmlogger/pmproxy tanımlıysa (merkezi_izleme rolü)
+# o adresler TÜM süreçlerin bilgisini (komut satırları dahil) okuyabilir.
+# Erişim yalnız izleme_pmlogger/pmproxy_kaynaklari'na, firewall'da kaynak
+# kısıtlıdır; merkez yoksa pmcd yalnız loopback dinler. Süreç argv'sinde
+# sır bulunmaması (tuzak T6b) bu yüzden ayrıca önemlidir.
+# Bkz. pmdaproc(1) -A.
+pcp_proc_all_access: true
+
+# Per-process loglama modu (pmlogger arşivine ne yazılır):
+#   "hotproc" → yalnızca hotproc.* (önerilen — arşiv ve pmlogger yükü düşük)
+#   "full"    → yalnızca proc.* (eski davranış; tüm prosesler)
+#   "both"    → ikisi de (geçiş/karşılaştırma dönemi için)
+pcp_proc_logging: "hotproc"
+
+# ── openmetrics PMDA scrape hedefleri ────────────────────────────────
+# Her satır: "etiket URL"
+pcp_openmetrics_targets: []
+# Örnek:
+#  - "haproxy_stats http://127.0.0.1:7000/stats;csv"
+#  - "node_exporter  http://127.0.0.1:9100/metrics"
+
+# ── SELinux yaklaşımı ────────────────────────────────────────────────
+# "permissive" → PCP domain'lerini permissive yap (AVC loglama devam eder)
+# "modules"    → Her PMDA için .te modülü derle (enforce mod; temiz audit.log)
+pcp_selinux_approach: "modules"
+
+# ── Tanılama (07_diagnostics.yml) ────────────────────────────────────
+# Salt sorun-giderme iskelesi; normal deploy'da KAPALI. /tmp'e log döker ve
+# NOTIFY_SOCKET testi /tmp noexec (security) nedeniyle çalışmaz. Açmak için:
+#   -e pcp_diagnostics_enabled=true
+pcp_diagnostics_enabled: false
+
+# ── pmlogger açılış yarışı düzeltici ──────────────────────────────────
+pcp_ad_yakala_aralik_sn: 300        # denetim aralığı
+pcp_ad_yakala_ilk_bekleme_sn: 180   # açılış/yeniden başlatma sonrası PMDA'lara hazırlık payı
+pcp_ad_yakala_gunluk_azami: 3       # günde en çok yeniden başlatma (döngü koruması)
+
+# ── pmproxy bekçisi ───────────────────────────────────────
+# pcp 6.3.7 pmproxy bağlam sızıntısında (bilinen üretici hatası) pmproxy'yi
+# pmcd'nin 64 bağlam sınırı dolmadan yeniden başlatan yerel, yetkisiz servis.
+# VARSAYILAN KAPALI: sıra lab -> küçük test grubu -> dalgalar; envanterde açılır.
+# Kapalıyken rol birimi ve betiği kaldırır. Ayrıntı ve yük: tasks/10_pmproxy_bekcisi.yml.
+pcp_pmproxy_bekcisi_enabled: false
+pcp_pmproxy_bekcisi_aralik_sn: 60       # denetim aralığı
+# Ön eşik eşiğe BAĞLIDIR: bağlam başına bir fd açılır, sağlıklı taban 21-22'dir. Ön eşik
+# (taban + eşik)'ten büyükse eşik fiilen yükselir; görev bunu assert ile denetler.
+pcp_pmproxy_bekcisi_on_esik_fd: 45      # ucuz ön denetim: pmproxy açık fd sayısı
+pcp_pmproxy_bekcisi_esik: 32            # pmcd'ye kurulu TCP bağlantı (bağlam) eşiği; pmcd sınırı 64
+pcp_pmproxy_bekcisi_ardisik: 3          # eşik üstü art arda tur sayısı (sağlıklı bağlam 5-7 sn yaşar)
+pcp_pmproxy_bekcisi_bekleme_sn: 900     # yeniden başlatmadan sonra bekleme
+pcp_pmproxy_bekcisi_gunluk_sinir: 4     # 24 saatte en çok yeniden başlatma; aşılırsa dokunmaz, hata yazar
+pcp_pmproxy_bekcisi_pid_dosyasi: /run/pcp/pmproxy.pid
+pcp_pmproxy_bekcisi_pmcd_port: 44321
+pcp_pmproxy_bekcisi_pmproxy_port: 44322

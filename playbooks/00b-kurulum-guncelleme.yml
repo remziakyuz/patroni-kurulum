@@ -1,0 +1,307 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  00b-kurulum-guncelleme.yml — KURULUM ANI işletim sistemi güncellemesi
+#
+#  Proje kuralı: "Kurulum aşamasında vm'lerin güncellenmesi
+#  otomatik yapılmalı, yeniden başlatılması gerekiyorsa yeniden başlatılmalı.
+#  Kurulum aşamasında güncelleme ve yeniden başlatmaya engel yok."
+#  (Lab'da sıfır kurulumda temel imaj bekleyen 64 yama ile geliyordu.)
+#
+#  KURULUM AŞAMASI TANIMI: düğümde HA servislerinin (patroni, etcd,
+#  postgresql, haproxy, keepalived, pgbouncer) HİÇBİRİ çalışmıyor VE kurulu
+#  düğüm işareti yok (/etc/patroni-kurulum/stack.json — 13 kurulum sonunda
+#  yazar; /etc/pgbackrest/pgbackrest.conf — yedek deposu). NEDEN:
+#  yalnız servise bakan denetim, sürekli çalışan servisi OLMAYAN yedek
+#  düğümünü "kurulum aşaması" sayıp çalışan kümede güncelleyip yeniden
+#  başlatırdı. Çalışan kümede bu playbook HİÇBİR ŞEY yapmaz: toplu
+#  güncelleme + paralel reboot lideri ve VIP'i aynı anda düşürür — çalışan
+#  kümede güncelleme YALNIZ 19-kontrollu-yama.yml ile yapılır (sıralı,
+#  sağlık kapılı, lider en son). Bu yüzden patroni-infra-kur.yml'in ikinci
+#  (idempotency) koşusunda da güvenlidir.
+#
+#  Seri sabitleme (pkg_version_pins): kurulum aşamasında kritik bileşenler
+#  (PG, Patroni, etcd, HAProxy…) HENÜZ KURULU DEĞİLDİR — bu, aşağıdaki kurulu
+#  düğüm işaretleriyle güvence altındadır (herhangi biri varsa güncelleme
+#  YAPILMAZ). Bileşenler sonra pkg_spec ile sabit seriden kurulur ve seri
+#  13-stack-manifest ile doğrulanır. (önceki yorum kodda karşılığı
+#  olmayan bir "seri doğrulaması" iddia ediyordu.)
+#
+#  DENETİM DIŞLAMASI ERKEN YÜKLEME: silme/izin denetim
+#  kuralı olan sunucuda (PCI imajı) SELinux politika deposu dışlaması
+#  güncellemeden ÖNCE yazılır. Denetim kilitliyse (enabled 2) kural yalnız
+#  yeniden başlatmada yüklenir; bu yüzden sunucu güncellemeden önce BİR KEZ
+#  yeniden başlatılır ve kuralın yüklendiği doğrulanır. Böylece 00b'nin paket
+#  güncellemesi ve 01/02/08 adımlarındaki semodule çağrıları dışlamayla koşar.
+#  Kapatmak için: sec_audit_selinux_depo_dislama=false.
+#  YÜK ve ÖLÇEK: kilitli denetimli sunucuda kurulum süresine bir yeniden
+#  başlatma ekler (lab: ~40 sn, düğümler paralel). Yalnız KURULUM AŞAMASINDA
+#  koşar: küme yoktur, hizmet verilmez, kesinti üretmez. Kurulu düğüm
+#  işaretlerinden birini taşıyan sunucuda (çalışan küme; 400/1000/1400/2000 VM)
+#  bu play hiçbir şey yapmaz - ek yük ve yeniden başlatma SIFIRDIR.
+#  DİKKAT: envanterde olup yukarıdaki işaretlerin HİÇBİRİNİ taşımayan bir
+#  sunucu "kurulum aşaması" sayılır; denetimi kilitliyse ve dışlama yüklü
+#  değilse güncelleme gerekmese de BİR KEZ yeniden başlatılır. Envantere
+#  yalnız bu projenin kurduğu/kuracağı sunucular yazılır. kurulum_guncelleme=false ise yeniden başlatılmaz; dosya
+#  yazılır, kural bir sonraki yeniden başlatmada (03-security) yüklenir.
+#
+#  Sonuç her düğümde /etc/patroni-kurulum/os-guncelleme.json'a yazılır;
+#  kurulum raporu ve teslim formu buradan okur.
+#
+#  Kullanım:
+#    ansible-playbook playbooks/00b-kurulum-guncelleme.yml
+#    ansible-playbook playbooks/00b-kurulum-guncelleme.yml -e kurulum_guncelleme=false  # atla
+# =====================================================================
+
+# AIDE onaylı değişiklik aralığının başı (yalnız denetleyicide değişken)
+- name: AIDE onaylı değişiklik aralığı başlangıcı
+  ansible.builtin.import_playbook: ortak/aide-onay-baslangic.yml
+
+- name: Kurulum anı OS güncellemesi (+ gerekirse reboot)
+  hosts: all:!localhost
+  gather_facts: false
+  become: true
+  tags: [guncelleme]
+  vars:
+    _ha_servisleri: [patroni, etcd, postgresql-18, haproxy, keepalived, pgbouncer, pgbouncer-ro]
+    # YENİDEN BAŞLATMA KOMUTU NOTU (bu play'deki iki reboot görevi için):
+    # Yeniden başlatma birkaç saniye sonraya, systemd zamanlayıcısına devredilir:
+    # komut hemen döner. Doğrudan 'shutdown -r 0', sudo use_pty (PCI-DSS imajı)
+    # altında oturumu komut dönmeden kesebiliyor -> modül "Reboot command failed:
+    # Shared connection closed" ile düşüyordu, düğüm ise yeniden başlamıştı.
+    # Modül açılış zamanının değişmesini bekler.
+    # --no-wall ZORUNLU: yayın iletisi ("The system will reboot now!")
+    # sudo use_pty terminaline düşüp boot_id okumasının önüne eklenir; modül
+    # değişen çıktıyı "açılış kimliği değişti" sayıp yeniden başlatma OLMADAN
+    # başarı döner, sonraki görev kapanan düğüme çarpar.
+  tasks:
+    - name: Kurulum aşaması mı? (HA servisi / kurulu düğüm işareti — salt okunur)
+      ansible.builtin.shell: |
+        A=""
+        for s in {{ _ha_servisleri | join(' ') }}; do
+          systemctl is-active --quiet "$s" 2>/dev/null && A="$A $s"
+        done
+        # Kurulu düğüm işaretleri: yarım kalmış ya da tek tek playbook ile
+        # kurulmuş kümede de (stack.json yokken) durdurulmuş bir DB düğümü
+        # güncellenip seri dışına yükseltilmesin.
+        for f in /etc/patroni-kurulum/stack.json /etc/pgbackrest/pgbackrest.conf \
+                 /etc/patroni/patroni.yml /var/lib/etcd/member /etc/haproxy/haproxy.cfg \
+                 /etc/keepalived/keepalived.conf /etc/pgbouncer/pgbouncer.ini; do
+          [ -e "$f" ] && A="$A kurulu:$f"
+        done
+        for f in /var/lib/pgsql/*/data/PG_VERSION /var/lib/pgsql/data/PG_VERSION; do
+          [ -e "$f" ] && A="$A kurulu:$f"
+        done
+        echo "calisan=${A:- yok}"
+      register: _kg_durum
+      changed_when: false
+      check_mode: false
+
+    - name: Karar
+      ansible.builtin.set_fact:
+        _kg_kurulum_asamasi: "{{ 'calisan= yok' in _kg_durum.stdout }}"
+
+    - name: "BİLGİ — kurulum anı güncellemesi istek üzerine atlandı (kurulum_guncelleme=false)"
+      ansible.builtin.debug:
+        msg: "Kurulum anı güncellemesi atlandı: kurulum_guncelleme=false — düğümde toplu güncelleme/reboot YAPILMAZ (bilinçli)."
+      when: not (kurulum_guncelleme | default(true) | bool)
+
+    - name: "BİLGİ — çalışan küme: kurulum anı güncellemesi atlandı"
+      ansible.builtin.debug:
+        msg: >-
+          {{ _kg_durum.stdout }} — çalışan/kurulu düğümde toplu güncelleme/reboot YAPILMAZ.
+          Güvenlik yaması için: ansible-playbook playbooks/19-kontrollu-yama.yml
+      when: not (_kg_kurulum_asamasi | bool)
+
+    # --- Denetim dışlaması güncellemeden ÖNCE -----------------------------
+    - name: Denetim dışlaması erken yükleme (yalnız kurulum aşamasında)
+      when:
+        - _kg_kurulum_asamasi | bool
+        - sec_audit_selinux_depo_dislama | default(true) | bool
+        # Denetim kuralları proje dışındaysa (sec_audit_enabled=false) 03 geçici
+        # dosyayı kaldırmaz; o durumda hiç yazılmaz.
+        - sec_audit_enabled | default(true) | bool
+      block:
+        - name: Erken dışlama görevleri (security rolü)
+          ansible.builtin.include_role:
+            name: security
+            tasks_from: audit_erken_dislama
+
+        - name: "BİLGİ - dışlama yazıldı, yeniden başlatma yapılmadı (kurulum_guncelleme=false)"
+          ansible.builtin.debug:
+            msg: >-
+              Denetim kilitli: dışlama kuralı bir sonraki yeniden başlatmada (03-security)
+              yüklenir. O zamana kadarki semodule çağrıları denetim kaydı üretir.
+          when:
+            - _sec_erken_dislama_reboot | default(false) | bool
+            - not (kurulum_guncelleme | default(true) | bool)
+
+        # Kurulum aşamasında küme yok -> tüm düğümler PARALEL yeniden başlar.
+        - name: Erken dışlama - yeniden başlat (denetim kilitli, kural yüklü değil)
+          ansible.builtin.reboot:
+            # Komutun gerekçesi (gecikmeli systemd-run, --no-wall): play başındaki not.
+            reboot_command: "systemd-run --on-active={{ reboot_gecikme_sn | default(5) }} /usr/bin/systemctl --no-wall reboot"
+            reboot_timeout: 900
+            msg: "patroni-kurulum: denetim dışlaması için kurulum anı yeniden başlatması"
+          register: _kg_erken_reboot
+          when:
+            - _sec_erken_dislama_reboot | default(false) | bool
+            - kurulum_guncelleme | default(true) | bool
+            - not ansible_check_mode
+
+        # Doğrulama iki yolda da yapılır: kilitli sunucuda yeniden
+        # başlatmadan, kilitli olmayanda augenrules yüklemesinden sonra. Yalnız
+        # "yüklü mü" değil SIRA da denetlenir: never kuralı imajın silme/izin
+        # kurallarından sonra geliyorsa yüklüdür ama etkisizdir.
+        # Durum betiği tek yerde (rol görevleri): yeniden başlatmadan sonra aynı
+        # görevler yeniden çağrılır. Bu ikinci çağrıda dosya değişmez, kural yüklü
+        # olduğu için yükleme ve yeniden başlatma kararı üretilmez.
+        - name: Erken dışlama - yeniden başlatma sonrası canlı durum (rol görevleri, salt okunur)
+          ansible.builtin.include_role:
+            name: security
+            tasks_from: audit_erken_dislama
+          when: _kg_erken_reboot is not skipped
+
+        - name: Erken dışlama - doğrulanacak durum (yeniden başlatma ya da yükleme sonrası)
+          ansible.builtin.set_fact:
+            _kg_erken_son_durum: >-
+              {{ _sec_erken_durum.stdout if (_kg_erken_reboot is not skipped)
+                 else (_sec_erken_durum_sonra.stdout | default('')) }}
+          when: >-
+            (_kg_erken_reboot is not skipped)
+            or (_sec_erken_yukle is defined and _sec_erken_yukle is not skipped)
+
+        - name: Erken dışlama - kural yüklü ve silme/izin kurallarından önce olmalı (fail-loud)
+          ansible.builtin.assert:
+            that:
+              - (_kg_erken_son_durum | regex_search('yuklu=(\\d+)', '\\1') | default(['0'], true) | first | int) >= 1
+              - "'sira=ters' not in _kg_erken_son_durum"
+            fail_msg: >-
+              /var/lib/selinux dışlama kuralı yüklü değil ya da imajın silme/izin kurallarından SONRA
+              sıralanmış (etkisiz): {{ _kg_erken_son_durum }}.
+              Denetim: sudo augenrules --check ; sudo auditctl -l ; journalctl -b -u auditd.
+              Kural dosyası: {{ sec_audit_erken_dislama_dosyasi | default('/etc/audit/rules.d/05-ha-selinux-depo-dislama.rules') }}.
+              Dışlamasız kurmak için: -e sec_audit_selinux_depo_dislama=false
+            success_msg: "Dışlama yüklü ve sırası doğru ({{ _kg_erken_son_durum | default('') }})."
+          when: _kg_erken_son_durum is defined
+
+    - name: Güncelleme bloğu (yalnız kurulum aşamasında)
+      when:
+        - kurulum_guncelleme | default(true) | bool
+        - _kg_kurulum_asamasi | bool
+      block:
+        - name: Güncelleme öncesi çekirdek
+          ansible.builtin.command: uname -r
+          register: _kg_k_once
+          changed_when: false
+          check_mode: false
+
+        - name: needs-restarting aracı (dnf-utils)
+          ansible.builtin.dnf:
+            name: dnf-utils
+            state: present
+
+        # --check'te dnf-utils kurulmamış olabilir → needs-restarting yok.
+        - name: needs-restarting kullanılabilir mi
+          ansible.builtin.command: which needs-restarting
+          register: _kg_nr_var
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+        # Depo hatası "güncelleme yok" SAYILMAZ: dnf başarısızsa görev düşer.
+        - name: Tüm paketleri güncelle (kurulum aşaması)
+          # T16-istisna: küme henüz yok (çalışan/kurulu düğümde play hiç koşmaz);
+          # yığın paketleri bu aşamada kurulu değil, sonra pkg_spec ile kurulur.
+          ansible.builtin.dnf:
+            name: "*"
+            state: latest
+            update_only: true
+          register: _kg_dnf
+
+        - name: Yeniden başlatma gerekiyor mu (needs-restarting -r)
+          ansible.builtin.command: needs-restarting -r
+          register: _kg_nr
+          changed_when: false
+          check_mode: false
+          failed_when: _kg_nr.rc not in [0, 1]
+          when: _kg_nr_var.rc == 0
+
+        - name: needs-restarting yoksa (yalnız --check) karar "gerekmiyor"
+          ansible.builtin.set_fact:
+            _kg_nr: {rc: 0}
+          when: _kg_nr_var.rc != 0
+
+        # Kurulum aşamasında küme yok → tüm düğümler PARALEL yeniden başlar.
+        - name: Yeniden başlat (gerekiyorsa)
+          ansible.builtin.reboot:
+            # Komutun gerekçesi (gecikmeli systemd-run, --no-wall): play başındaki not.
+            reboot_command: "systemd-run --on-active={{ reboot_gecikme_sn | default(5) }} /usr/bin/systemctl --no-wall reboot"
+            reboot_timeout: 900
+            msg: "patroni-kurulum: kurulum anı güncellemesi sonrası yeniden başlatma"
+          when:
+            - _kg_nr.rc == 1
+            - not ansible_check_mode
+
+        - name: Güncelleme sonrası çekirdek
+          ansible.builtin.command: uname -r
+          register: _kg_k_sonra
+          changed_when: false
+          check_mode: false
+
+        - name: Bekleyen güvenlik yaması kalmadı mı (salt okunur)
+          ansible.builtin.shell: |
+            set -eo pipefail
+            OUT=$(timeout 180 dnf -q updateinfo list security)
+            echo "$OUT" | grep -c '/' || true
+          register: _kg_kalan
+          changed_when: false
+          check_mode: false
+
+        - name: Güncelleme sonuç kaydı dizini
+          ansible.builtin.file:
+            path: /etc/patroni-kurulum
+            state: directory
+            mode: "0755"
+
+        - name: Güncelleme sonuç kaydı (/etc/patroni-kurulum/os-guncelleme.json)
+          ansible.builtin.copy:
+            dest: /etc/patroni-kurulum/os-guncelleme.json
+            mode: "0644"
+            content: "{{ _kg_kayit | to_nice_json }}\n"
+          vars:
+            _kg_kayit:
+              tarih: "{{ lookup('pipe', 'date -Iseconds') }}"
+              # dnf sonuç satırları Installed/Removed karışıktır; yalnız yeni kurulan
+              # (güncellenen sürüm) satırları sayılır.
+              guncellenen_paket_sayisi: "{{ (_kg_dnf.results | default([])) | select('match', '^Installed') | list | length }}"
+              cekirdek_once: "{{ _kg_k_once.stdout }}"
+              cekirdek_sonra: "{{ _kg_k_sonra.stdout }}"
+              yeniden_baslatildi: "{{ _kg_nr.rc == 1 or (_kg_erken_reboot is defined and _kg_erken_reboot is not skipped) }}"
+              kalan_guvenlik_yamasi: "{{ _kg_kalan.stdout | trim | int }}"
+          when: _kg_dnf is changed or _kg_nr.rc == 1 or (_kg_erken_reboot is defined and _kg_erken_reboot is not skipped)
+
+        - name: Kurulum anı güncelleme özeti
+          ansible.builtin.debug:
+            msg: >-
+              güncellenen={{ (_kg_dnf.results | default([])) | select('match', '^Installed') | list | length }} paket ·
+              çekirdek {{ _kg_k_once.stdout }} → {{ _kg_k_sonra.stdout }} ·
+              reboot={{ 'EVET' if _kg_nr.rc == 1 else 'hayır' }} ·
+              denetim dışlaması için erken reboot={{ 'EVET' if (_kg_erken_reboot is defined and _kg_erken_reboot is not skipped) else 'hayır' }} -
+              kalan güvenlik yaması={{ _kg_kalan.stdout | trim }}
+
+        - name: Güvenlik yaması kalmamalı (fail-loud)
+          ansible.builtin.assert:
+            that: (_kg_kalan.stdout | trim | int) == 0
+            fail_msg: "Güncellemeden sonra {{ _kg_kalan.stdout | trim }} güvenlik yaması hâlâ bekliyor — depo/abonelik durumunu inceleyin."
+            success_msg: "Bekleyen güvenlik yaması yok."
+          when: not ansible_check_mode
+
+# Bu playbook /etc ya da /usr altını değiştirir; gece AIDE taraması
+# tabanı bu işarete göre ek okuma yapmadan günceller (playbooks/ortak/aide-onay-isareti.yml).
+- name: AIDE onaylı değişiklik işareti
+  ansible.builtin.import_playbook: ortak/aide-onay-isareti.yml
+  vars:
+    aide_onay_hedef: all
+    aide_onay_kaynak: 00b-kurulum-guncelleme

@@ -1,0 +1,19 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# ── Güvenlik duvarı bölümlemesi ──────────────
+# Kapalıyken eski davranış: 5432/8008/2379/2380 public zonunda HER kaynağa
+# açık, iki NIC aynı zonda.
+fw_segmentation_enabled: true
+
+# Küme NIC'i (node_cluster_ip'nin bulunduğu arayüz) bu zona alınır.
+fw_cluster_zone: patroni-kume
+
+# 5432'ye DOĞRUDAN (HAProxy/PgBouncer dışından) erişebilecek ek kaynaklar
+# (ör. DBA sıçrama sunucusu). Uygulamalar VIP/PgBouncer üzerinden gelir;
+# yük dengeleyiciler ve patroni düğümleri otomatik eklenir.
+fw_pg_extra_sources: []
+
+# public zonundan kaldırılacak servisler (kurulumda kullanılmıyor).
+fw_public_remove_services:
+  - cockpit

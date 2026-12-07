@@ -1,0 +1,105 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  preflight — etcd DİSK GECİKMESİ kapısı
+#  Hedef: patroni grubu (etcd üyeleri) · play'de serial: 1
+#
+#  NEDEN: etcd her raft yazmasında WAL'ı fdatasync ile diske indirir. fsync
+#  etcd heartbeat aralığını (etcd_heartbeat_interval) aşarsa lider
+#  heartbeat'i kaçırır, gereksiz seçim ve Patroni lider kaybı başlar
+#  (örnek: host fstrim sırasında etcd 42-58 sn durdu, lider resetlendi).
+#  etcd'nin resmî önerisi WAL fsync p99 < 10 ms.
+#
+#  ÖLÇÜM: etcd'nin fio önerisiyle eşdeğer desen (2300 baytlık yazma + her
+#  birinde fdatasync), Python ile — ek paket gerekmez. Sonda etcd veri
+#  dizininin MEVCUT en yakın üst dizininde, yani AYNI dosya sisteminde
+#  yazar: preflight sıfırlanmış VM'de koşar ve /var/lib/etcd henüz yoktur
+#  ("yanlış durumda test etme" tuzağı — gözcü kapısı dersi, AWX iş 634).
+#  Düğümler TEK TEK ölçülür (serial 1): eşzamanlı ölçüm ortak depolamayı
+#  şişirir ve sonucu kirletir. Lab ölçümü: p50 18 ms, p99
+#  54-71 ms → UYARI (öneri üstü, heartbeat altı).
+#
+#  KARAR: p99 > preflight_etcd_fsync_warn_ms  → UYARI (kurulum sürer)
+#         p99 > preflight_etcd_fsync_fail_ms  → DUR   (varsayılan = etcd
+#         heartbeat aralığı; fsync heartbeat'ten uzunsa kurulum anlamsız)
+# =====================================================================
+# Çalışan kümede (etcd aktif) sonda etcd'nin KENDİ dosya sisteminde
+# 1000 fdatasync yapıp canlı fsync'leri geciktirebilir — atlanır. Kurulum
+# anında (etcd yok) ya da -e preflight_etcd_disk_canli=true ile ölçülür.
+- name: etcd çalışıyor mu (canlı kümede sonda atlanır)
+  ansible.builtin.command: systemctl is-active etcd
+  register: _pf_etcd_aktif
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: etcd disk sondası (yalnız kurulum anında ya da açıkça istenirse)
+  when: >-
+    (_pf_etcd_aktif.stdout | trim) != 'active'
+    or (preflight_etcd_disk_canli | default(false) | bool)
+  block:
+    - name: etcd disk sondası — hedef dizin (mevcut en yakın üst dizin)
+      ansible.builtin.shell: |
+        set -o pipefail
+        d="{{ etcd_data_dir | default('/var/lib/etcd') }}"
+        while [ ! -d "$d" ]; do d=$(dirname "$d"); done
+        echo "$d $(findmnt -no SOURCE -T "$d")"
+      register: _pf_etcd_dizin
+      changed_when: false
+      check_mode: false
+
+    - name: etcd disk sondası — fdatasync gecikmesi ({{ preflight_etcd_fsync_ornek }} yazma)
+      ansible.builtin.shell: |
+        set -o pipefail
+        python3 - "{{ _pf_etcd_dizin.stdout.split()[0] }}" {{ preflight_etcd_fsync_ornek }} <<'PYEOF'
+        import os, sys, time, tempfile
+        d, n = sys.argv[1], int(sys.argv[2])
+        fd, p = tempfile.mkstemp(dir=d, prefix=".etcd-disk-sonda-")
+        buf = os.urandom(2300)
+        lat = []
+        try:
+            for _ in range(n):
+                t = time.perf_counter()
+                os.write(fd, buf)
+                os.fdatasync(fd)
+                lat.append((time.perf_counter() - t) * 1000)
+        finally:
+            os.close(fd)
+            os.unlink(p)
+        lat.sort()
+        q = lambda f: lat[min(len(lat) - 1, int(len(lat) * f))]
+        print("%.2f %.2f %.2f" % (q(0.50), q(0.99), lat[-1]))
+        PYEOF
+      register: _pf_etcd_fsync
+      changed_when: false
+      check_mode: false
+
+    - name: etcd disk sondası — değerler
+      ansible.builtin.set_fact:
+        _pf_fsync_p50: "{{ _pf_etcd_fsync.stdout.split()[0] | float }}"
+        _pf_fsync_p99: "{{ _pf_etcd_fsync.stdout.split()[1] | float }}"
+        _pf_fsync_max: "{{ _pf_etcd_fsync.stdout.split()[2] | float }}"
+
+    - name: "etcd disk — fsync p99 heartbeat aralığının altında olmalı (DUR eşiği)"
+      ansible.builtin.assert:
+        that: (_pf_fsync_p99 | float) <= (preflight_etcd_fsync_fail_ms | float)
+        fail_msg: >-
+          etcd diski çok yavaş: fdatasync p99={{ _pf_fsync_p99 }} ms > {{ preflight_etcd_fsync_fail_ms }} ms
+          (etcd heartbeat aralığı) — {{ _pf_etcd_dizin.stdout }}. Bu diskle etcd heartbeat kaçırır,
+          Patroni lideri gereksiz yere düşer. etcd için düşük gecikmeli ayrı disk sağlayın
+          (sanal ortamda: ayrı/önceliklendirilmiş datastore). Bilerek geçmek için:
+          -e preflight_etcd_fsync_fail_ms=<ms>
+        success_msg: >-
+          etcd disk: p50={{ _pf_fsync_p50 }} p99={{ _pf_fsync_p99 }} max={{ _pf_fsync_max }} ms
+          ({{ _pf_etcd_dizin.stdout }})
+        quiet: false
+
+    - name: "UYARI — etcd disk gecikmesi önerinin üstünde"
+      ansible.builtin.debug:
+        msg: >-
+          etcd WAL fsync p99={{ _pf_fsync_p99 }} ms > {{ preflight_etcd_fsync_warn_ms }} ms (etcd önerisi).
+          Kurulum sürer (heartbeat {{ preflight_etcd_fsync_fail_ms }} ms altında), ama yük altında ve
+          depolama sıçramalarında (fstrim, yedek, komşu VM) lider kaybı riski artar — üretimde
+          etcd için düşük gecikmeli disk önerilir. Çalışma zamanında izlenecek ölçüm: etcd_disk_wal_fsync_duration_seconds.
+      when: (_pf_fsync_p99 | float) > (preflight_etcd_fsync_warn_ms | float)

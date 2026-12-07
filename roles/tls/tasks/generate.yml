@@ -1,0 +1,259 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  tls/generate.yml  —  Controller (localhost) üzerinde iç PKI üretimi
+#
+#  Tüm görevler delegate_to: localhost ile çalışır. Sertifikalar
+#  tls_local_dir altında toplanır (.gitignore'da). community.crypto
+#  modülleri idempotenttir: mevcut/geçerli dosyaları yeniden üretmez.
+#
+#  Sertifika modeli (kanıtlanmış "node cert" yaklaşımı — Kubernetes benzeri):
+#    - Tek CA (ECDSA secp384r1), uzun ömürlü.
+#    - Her düğüm için TEK sertifika (ECDSA secp256r1), serverAuth + clientAuth
+#      EKU. Aynı sertifika hem sunucu (etcd/PG/REST) hem istemci (etcd peer/
+#      client, PG replikasyon) olarak kullanılır. SAN'lar düğümün tüm
+#      kimliklerini kapsar (hostname, public_ip, cluster_ip, VIP, 127.0.0.1).
+# =====================================================================
+
+- name: TLS yerel dizini (controller)
+  ansible.builtin.file:
+    path: "{{ tls_local_dir }}"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  run_once: true
+
+# ── CA KAYNAĞI ──────────────────────────────────────────
+# CA'nın yalnız controller'daki tls/ dizininde durması AWX'te KIRILGANDI:
+# EE konteyneri geçici olduğundan her koşu yeni CA üretiyor, kısmi
+# koşumda düğümlerde karışık CA kalıyordu ("tls: unknown
+# certificate authority") ve canlı sertifikaları imzalayan CA hiçbir
+# yerde saklanmıyordu. Artık CA vault'ta taşınır → CLI ve AWX AYNI CA.
+# Kalıcılaştırma: ansible-playbook playbooks/15-pki-kalici.yml
+- name: CA vault'ta mı?
+  ansible.builtin.set_fact:
+    _tls_ca_vaultta: >-
+      {{ ((vault_tls_ca_key | default('')) | length > 0)
+         and ((tls_ca_crt | default('')) | length > 0) }}
+  run_once: true
+
+- name: CA'yı vault'tan controller çalışma dizinine yaz
+  when: _tls_ca_vaultta | bool
+  run_once: true
+  delegate_to: localhost
+  no_log: true
+  block:
+    - name: CA özel anahtarı (vault)
+      ansible.builtin.copy:
+        content: "{{ vault_tls_ca_key }}"
+        dest: "{{ tls_local_dir }}/ca.key"
+        mode: "0600"
+
+    - name: CA sertifikası (vault)
+      ansible.builtin.copy:
+        content: "{{ tls_ca_crt }}"
+        dest: "{{ tls_local_dir }}/ca.crt"
+        mode: "0644"
+
+- name: "SORUN — iç CA KALICI DEĞİL"
+  ansible.builtin.debug:
+    msg: >-
+      SORUN: iç CA vault'ta tanımlı değil; yalnız bu controller'ın
+      {{ tls_local_dir }} dizininde duruyor. CLI ile çalışırken sorun
+      görünmez, ancak AWX/EE gibi GEÇİCİ bir controller'da her koşu YENİ
+      CA üretir → kısmi koşumda düğümlerde karışık CA kalır ve
+      "tls: unknown certificate authority" alınır; ayrıca canlı
+      sertifikaları imzalayan CA saklanmadığı için sonradan düğüm
+      eklenemez. ÇÖZÜM (tek seferlik, canlı kümeyi etkilemez):
+      ansible-playbook playbooks/15-pki-kalici.yml  →  vault.yml commit.
+  when: not (_tls_ca_vaultta | bool)
+  run_once: true
+
+- name: "CA kalıcı değil — zorunlu kılındı (tls_ca_kalici_zorunlu)"
+  ansible.builtin.fail:
+    msg: >-
+      tls_ca_kalici_zorunlu=true ve iç CA vault'ta yok. Kurulum
+      durduruldu; önce playbooks/15-pki-kalici.yml çalıştırılmalıdır.
+  when:
+    - not (_tls_ca_vaultta | bool)
+    - tls_ca_kalici_zorunlu | default(false) | bool
+  run_once: true
+
+# ── İç CA (bir kez — run_once) ───────────────────────────────────────
+- name: CA özel anahtarı (ECDSA secp384r1)
+  community.crypto.openssl_privatekey:
+    path: "{{ tls_local_dir }}/ca.key"
+    type: ECC
+    curve: secp384r1
+    mode: "0600"
+  delegate_to: localhost
+  run_once: true
+  when: not (_tls_ca_vaultta | bool)
+
+- name: CA CSR
+  community.crypto.openssl_csr:
+    path: "{{ tls_local_dir }}/ca.csr"
+    privatekey_path: "{{ tls_local_dir }}/ca.key"
+    common_name: "{{ tls_ca_common_name }}"
+    basic_constraints:
+      - "CA:TRUE"
+    basic_constraints_critical: true
+    key_usage:
+      - keyCertSign
+      - cRLSign
+    key_usage_critical: true
+    mode: "0600"
+  delegate_to: localhost
+  run_once: true
+  when: not (_tls_ca_vaultta | bool)
+
+- name: CA sertifikası (self-signed kök)
+  community.crypto.x509_certificate:
+    path: "{{ tls_local_dir }}/ca.crt"
+    privatekey_path: "{{ tls_local_dir }}/ca.key"
+    csr_path: "{{ tls_local_dir }}/ca.csr"
+    provider: selfsigned
+    selfsigned_not_after: "+{{ tls_ca_validity_days }}d"
+    mode: "0644"
+  delegate_to: localhost
+  run_once: true
+  when: not (_tls_ca_vaultta | bool)
+
+# ── Düğüm sertifikaları (her host için — delegate localhost) ─────────
+# SAN listesi düğüm tipine göre kurulur:
+#   patroni  → node_name, node_public_ip, node_cluster_ip
+#   haproxy  → ansible_host + haproxy_vip
+#   ortak    → inventory_hostname, 127.0.0.1, localhost
+- name: "Düğüm SAN listesini hesapla"
+  ansible.builtin.set_fact:
+    _tls_san: >-
+      {{ (['DNS:' ~ inventory_hostname]
+          + (['DNS:' ~ node_name] if (node_name is defined and node_name != inventory_hostname) else [])
+          + (['IP:' ~ node_public_ip] if node_public_ip is defined else [])
+          + (['IP:' ~ node_cluster_ip] if node_cluster_ip is defined else [])
+          + (['IP:' ~ ansible_host] if ('haproxy' in group_names and ansible_host is defined) else [])
+          + (['IP:' ~ haproxy_vip] if ('haproxy' in group_names and haproxy_vip is defined) else [])
+          + ['IP:127.0.0.1', 'DNS:localhost']) | unique }}
+
+# ── ÖNBELLEK GERİ YÜKLEME ───────────────────────────────
+# Controller çalışma dizini (tls/) AWX/EE'de HER KOŞUDA BOŞTUR. Bu yüzden
+# düğüm sertifikaları her koşuda yeniden üretilip dağıtılıyor, yani
+# sertifikalar boş yere yeniden üretiliyordu. Doğru kaynak DÜĞÜMÜN KENDİSİDİR:
+# düğümde CA'mızla imzalanmış ve süresi dolmamış bir sertifika varsa,
+# onu controller'a geri alırız; community.crypto modülleri o dosyaları
+# geçerli görüp yeniden üretmez → koşum idempotent olur.
+# Yeni/eksik/süresi dolan/başka CA ile imzalı sertifikalar normal akışta
+# yeniden üretilir.
+- name: "Düğümde geçerli sertifika var mı?"
+  ansible.builtin.shell: |
+    set -o pipefail
+    KAYNAK=""
+    for d in {{ tls_dir_etcd }} {{ tls_dir_patroni }} {{ tls_dir_haproxy }} {{ tls_dir_pgbouncer }}; do
+      if [ -r "$d/server.crt" ] && [ -r "$d/server.key" ]; then KAYNAK="$d"; break; fi
+    done
+    [ -n "$KAYNAK" ] || { echo "durum=yok"; exit 0; }
+    # Aynı CA ile imzalanmış mı + en az {{ tls_yenileme_esigi_gun | default(30) }} gün ömrü var mı?
+    if ! openssl verify -CAfile "$KAYNAK/ca.crt" "$KAYNAK/server.crt" >/dev/null 2>&1; then
+      echo "durum=baska-ca"; exit 0
+    fi
+    if ! openssl x509 -in "$KAYNAK/server.crt" -noout \
+         -checkend $(( {{ tls_yenileme_esigi_gun | default(30) }} * 86400 )) >/dev/null 2>&1; then
+      echo "durum=suresi-doluyor"; exit 0
+    fi
+    echo "durum=gecerli|dizin=${KAYNAK}"
+  register: _tls_dugum_sertifika
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# NEDEN force: true (idempotency): geri yükleme önceden `force: false` ile
+# yapılıyordu — yani controller önbelleğinde ESKİ bir kopya varsa düğümünki
+# değil O kazanıyordu. Sonuç: aynı ortamda CLI ve AWX dönüşümlü koşulduğunda
+# her koşu düğüm sertifikalarını karşılıklı eziyordu (CA aynı olduğu için
+# sessizce çalışıyor, ama `changed` hiç sıfırlanmıyor ve diskteki sertifika
+# servisin belleğe aldığından farklı kalıyordu).
+# KURAL: düğümde CA'mızla imzalı, süresi yeterli bir sertifika varsa
+# KAYNAK DÜĞÜMDÜR → önbellek ÜZERİNE YAZILIR (force: true).
+# Bilinçli yenileme bu kuralın dışındadır ve AÇIKÇA istenir:
+#   -e tls_yenile=true  → düğümdeki geçerli sertifika yok sayılır, yenisi
+#   üretilip dağıtılır (SAN değişikliği, anahtar rotasyonu vb.).
+- name: "Düğüm sertifikasını controller önbelleğine geri al"
+  when:
+    - "'durum=gecerli' in (_tls_dugum_sertifika.stdout | default(''))"
+    - not (tls_yenile | default(false) | bool)
+  block:
+    - name: Sertifika + anahtarı oku
+      ansible.builtin.slurp:
+        src: "{{ (_tls_dugum_sertifika.stdout | trim).split('dizin=')[1] }}/{{ item }}"
+      loop: [server.crt, server.key]
+      register: _tls_geri
+      no_log: true
+
+    - name: Controller önbelleğine yaz (düğüm kaynaktır — üzerine yazar)
+      ansible.builtin.copy:
+        content: "{{ item.content | b64decode }}"
+        dest: "{{ tls_local_dir }}/{{ inventory_hostname }}.{{ 'crt' if 'crt' in item.item else 'key' }}"
+        mode: "{{ '0644' if 'crt' in item.item else '0600' }}"
+      loop: "{{ _tls_geri.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      delegate_to: localhost
+      no_log: true
+
+# Omru esigin altina dusen sertifika da burada kaldirilir. Kaldirilmazsa
+# denetleyici onbellegindeki AYNI (eski) sertifika gecerli sayilir, yeniden
+# uretilmez ve esik hicbir zaman yenileme baslatmaz (test kumesinde goruldu:
+# esik kalan omrun ustune cekildiginde kosu changed=0 verdi).
+- name: "Yenileme: önbellekteki düğüm sertifikasını kaldır (bilinçli ya da ömrü eşiğin altında)"
+  ansible.builtin.file:
+    path: "{{ tls_local_dir }}/{{ inventory_hostname }}.{{ item }}"
+    state: absent
+  loop: [crt, csr]
+  delegate_to: localhost
+  when: >-
+    (tls_yenile | default(false) | bool)
+    or ('durum=suresi-doluyor' in (_tls_dugum_sertifika.stdout | default('')))
+
+- name: "Düğüm özel anahtarı"
+  community.crypto.openssl_privatekey:
+    path: "{{ tls_local_dir }}/{{ inventory_hostname }}.key"
+    type: ECC
+    curve: secp256r1
+    mode: "0600"
+  delegate_to: localhost
+
+- name: "Düğüm CSR"
+  community.crypto.openssl_csr:
+    path: "{{ tls_local_dir }}/{{ inventory_hostname }}.csr"
+    privatekey_path: "{{ tls_local_dir }}/{{ inventory_hostname }}.key"
+    common_name: "{{ node_name | default(inventory_hostname) }}"
+    subject_alt_name: "{{ _tls_san }}"
+    # keyEncipherment kaldırıldı: yalnız RSA key-transport için
+    # anlamlıdır; ECDSA/ECDHE yalnız digitalSignature ister.
+    key_usage:
+      - digitalSignature
+    key_usage_critical: false
+    # EKU gruba göre: yük dengeleyici sertifikası
+    # hiçbir yerde İSTEMCİ olarak sunulmuyor (HAProxy check-ssl ve PgBouncer
+    # server_tls istemci sertifikası göndermez — canlı yapılandırmayla
+    # doğrulandı). clientAuth'lu LB sertifikası, aynı CA'ya güvenen etcd'ye
+    # ve PG clientcert kurallarına İSTEMCİ olarak kabul ediliyordu (örnek:
+    # LB sertifikasıyla etcd /v3/kv/range 200). Yalnız sunucu yetkisi verilir.
+    extended_key_usage: >-
+      {{ ['serverAuth']
+         if inventory_hostname in (groups[tls_yalniz_sunucu_grubu] | default([]))
+         else ['serverAuth', 'clientAuth'] }}
+    mode: "0600"
+  delegate_to: localhost
+
+- name: "Düğüm sertifikası — CA imzalı"
+  community.crypto.x509_certificate:
+    path: "{{ tls_local_dir }}/{{ inventory_hostname }}.crt"
+    csr_path: "{{ tls_local_dir }}/{{ inventory_hostname }}.csr"
+    ownca_path: "{{ tls_local_dir }}/ca.crt"
+    ownca_privatekey_path: "{{ tls_local_dir }}/ca.key"
+    ownca_not_after: "+{{ tls_cert_validity_days }}d"
+    provider: ownca
+    mode: "0644"
+  delegate_to: localhost

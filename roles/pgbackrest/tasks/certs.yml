@@ -1,0 +1,138 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  pgBackRest TLS sertifikaları — iç CA'dan (tls rolüyle AYNI desen/CA)
+#
+#  infra_ssl_tls anahtarından BAĞIMSIZ: yedek trafiği her durumda mTLS.
+#  tls rolü daha önce çalıştıysa CA ve patroni düğüm sertifikaları zaten
+#  tls_local_dir'dedir (community.crypto idempotent — yeniden üretmez);
+#  yalnızca eksikler (ör. backup host sertifikası) üretilir.
+#  CA ÖZEL ANAHTARI controller'dan çıkmaz.
+# =====================================================================
+
+- name: TLS yerel dizini (controller)
+  ansible.builtin.file:
+    path: "{{ tls_local_dir }}"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  run_once: true
+
+- name: CA özel anahtarı (ECDSA secp384r1 — tls rolüyle aynı CA)
+  community.crypto.openssl_privatekey:
+    path: "{{ tls_local_dir }}/ca.key"
+    type: ECC
+    curve: secp384r1
+    mode: "0600"
+  delegate_to: localhost
+  run_once: true
+
+- name: CA CSR
+  community.crypto.openssl_csr:
+    path: "{{ tls_local_dir }}/ca.csr"
+    privatekey_path: "{{ tls_local_dir }}/ca.key"
+    common_name: "{{ tls_ca_common_name }}"
+    basic_constraints: ["CA:TRUE"]
+    basic_constraints_critical: true
+    key_usage: [keyCertSign, cRLSign]
+    key_usage_critical: true
+    mode: "0600"
+  delegate_to: localhost
+  run_once: true
+
+- name: CA sertifikası (self-signed kök)
+  community.crypto.x509_certificate:
+    path: "{{ tls_local_dir }}/ca.crt"
+    privatekey_path: "{{ tls_local_dir }}/ca.key"
+    csr_path: "{{ tls_local_dir }}/ca.csr"
+    provider: selfsigned
+    selfsigned_not_after: "+{{ tls_ca_validity_days }}d"
+    mode: "0644"
+  delegate_to: localhost
+  run_once: true
+
+- name: "Düğüm SAN listesi"
+  ansible.builtin.set_fact:
+    _pgb_tls_san: >-
+      {{ (['DNS:' ~ inventory_hostname]
+          + (['DNS:' ~ node_name] if (node_name is defined and node_name != inventory_hostname) else [])
+          + (['IP:' ~ node_public_ip] if node_public_ip is defined else [])
+          + (['IP:' ~ node_cluster_ip] if node_cluster_ip is defined else [])
+          + ['IP:127.0.0.1', 'DNS:localhost']) | unique }}
+
+- name: "Düğüm özel anahtarı"
+  community.crypto.openssl_privatekey:
+    path: "{{ tls_local_dir }}/{{ inventory_hostname }}.key"
+    type: ECC
+    curve: secp256r1
+    mode: "0600"
+  delegate_to: localhost
+
+- name: "Düğüm CSR"
+  community.crypto.openssl_csr:
+    path: "{{ tls_local_dir }}/{{ inventory_hostname }}.csr"
+    privatekey_path: "{{ tls_local_dir }}/{{ inventory_hostname }}.key"
+    common_name: "{{ node_name | default(inventory_hostname) }}"
+    subject_alt_name: "{{ _pgb_tls_san }}"
+    # keyEncipherment YOK — tls rolüyle hizalı: ECDSA yalnız
+    # digitalSignature ister. İki rol AYNI dosyayı yazar; farklı key_usage
+    # her koşuda karşılıklı CSR/sertifika yenilemesine (ping-pong changed +
+    # gereksiz servis restartları) yol açıyordu.
+    key_usage: [digitalSignature]
+    key_usage_critical: false
+    extended_key_usage: [serverAuth, clientAuth]
+    mode: "0600"
+  delegate_to: localhost
+
+- name: "Düğüm sertifikası — CA imzalı"
+  community.crypto.x509_certificate:
+    path: "{{ tls_local_dir }}/{{ inventory_hostname }}.crt"
+    csr_path: "{{ tls_local_dir }}/{{ inventory_hostname }}.csr"
+    ownca_path: "{{ tls_local_dir }}/ca.crt"
+    ownca_privatekey_path: "{{ tls_local_dir }}/ca.key"
+    ownca_not_after: "+{{ tls_cert_validity_days }}d"
+    provider: ownca
+    mode: "0644"
+  delegate_to: localhost
+
+# ── Düğüme dağıtım ───────────────────────────────────────────────────
+# Anahtar sahipliği: root + servis grubuna 0640 okuma (tls rolü deseni).
+# Repo host'ta grup=pgbackrest, PG düğümünde grup=postgres.
+
+# Yedek sunucusu ortak olabilir: dizin küme (stanza) başına ayrıdır
+# ({{ pgbackrest_repo_tls_dir }}); her küme kendi CA'sını ve o CA'nın
+# yedek sunucusuna verdiği sertifikayı oraya koyar.
+- name: pgBackRest TLS grubu ve dizini
+  ansible.builtin.set_fact:
+    _pgb_tls_group: >-
+      {{ pgbackrest_repo_user
+         if inventory_hostname in groups.get('backup', [])
+         else pgbackrest_client_user }}
+    _pgb_tls_hedef: >-
+      {{ pgbackrest_repo_tls_dir
+         if inventory_hostname in groups.get('backup', [])
+         else pgbackrest_tls_dir }}
+
+- name: "pgBackRest TLS dizini ({{ _pgb_tls_hedef }})"
+  ansible.builtin.file:
+    path: "{{ _pgb_tls_hedef }}"
+    state: directory
+    owner: root
+    group: "{{ _pgb_tls_group }}"
+    mode: "0750"
+
+- name: pgBackRest sertifikalarını kur
+  ansible.builtin.copy:
+    src: "{{ tls_local_dir }}/{{ item.src }}"
+    dest: "{{ _pgb_tls_hedef }}/{{ item.dest }}"
+    owner: root
+    group: "{{ _pgb_tls_group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: "ca.crt", dest: "ca.crt", mode: "0644" }
+    - { src: "{{ inventory_hostname }}.crt", dest: "server.crt", mode: "0644" }
+    - { src: "{{ inventory_hostname }}.key", dest: "server.key", mode: "0640" }
+  loop_control:
+    label: "{{ _pgb_tls_hedef }}/{{ item.dest }}"
+  notify: restart pgbackrest tls-server

@@ -1,0 +1,153 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  stanza_erken_denetim.yml - erken stanza denetimi
+#
+#  Çağıran: playbooks/00-preflight.yml (zincirde 00b güncellemesinden de önce) ve
+#  playbooks/01-patroni.yml ilk play (01 tek başına koşulursa); küme kurulmadan ÖNCE.
+#
+#  Neden: stanza kimlik kapısı (stanza_kimlik_denetimi.yml) 08-backup içinde koşar
+#  ve kümenin system-id değerine ihtiyaç duyar. Sıfır kurulumda bu çok geçtir:
+#  patroni.yml arşivi açık olarak yazılır (backup_enabled), küme 01 adımında
+#  arşiv AÇIK başlar. Stanza 08 adımında oluşturulduğu için 01 ile 08 arasında
+#  archive-push HER sıfır kurulumda başarısızdır (geçici; stanza-create ile
+#  düzelir). Yedek sunucusunda aynı adlı ESKİ stanza kalmışsa fark şudur:
+#  08 kapısı durur, stanza-create hiç koşmaz ve başarısızlık KALICI olur; WAL
+#  birikir. Lab sıfır kurulumunda kapı durduğunda liderde
+#  archive-push 36 kez başarısız, arşivlenen 0 (eski stanzasız kurulumdaki
+#  geçici başarısızlık sayısıyla karşılaştırılmadı).
+#
+#  Bu denetim kümenin kimliğine ihtiyaç duymaz: hiçbir düğümde veri dizini
+#  yoksa küme YENİ kurulacaktır ve yeni bir system-id alacaktır; yedek
+#  sunucusunda bu adla duran her stanza zorunlu olarak başka bir kümeye
+#  aittir. O durumda küme KURULMADAN durulur.
+#
+#  Yük: yalnız okur. Küme düğümü başına ve yedek sunucusunda birer kısa kabuk varlık denetimi
+#  (dizin taraması yok; küme başına bir kez).
+#  Hiçbir şey silinmez ya da taşınmaz - eski stanzanın akıbeti DB ekibinin
+#  kararıdır. Kapatma (bilinçli): -e pgbackrest_stanza_kimlik_denetimi=false
+#  Sınırlar: yalnız birinci depo (repo1, pgbackrest_repo_path) denetlenir; yedek
+#  sunucusundaki depo yolu farklıysa stanza görülmez (08 kapısı yakalar, geç).
+#  Bir küme düğümü okunamıyorsa kapı DURDURMAZ, uyarır (yanlış durdurmama
+#  önceliği): o durumda eski stanza kaçabilir. Erişilemeyen sunucu başına
+#  bağlantı zaman aşımı kadar (ansible.cfg timeout) beklenir.
+#  Play 'always' etiketli olduğu için denetim her 01 koşusunda (--tags ve
+#  --check dahil) çalışır; yeni kümede eski stanza varken yalnız OS hazırlığı
+#  koşusu da durur.
+#  Ölçek: yalnız Patroni kümelerinde koşar (uygulama sunucularında koşmaz). Küme
+#  başına N DB düğümü + 1 yedek sunucusu varlık denetimi (3 düğümlü kümede 4 okuma),
+#  her biri tek dizin girdisi düzeyinde. Kurumdaki 400-2000 sunucunun kaçının Patroni
+#  kümesi olduğu bu belgede varsayılmaz; toplam = küme sayısı x 4.
+#  Yedek sunucusuna erişilemezse (ilk kurulumda SSH hazır değil vb.) koşu
+#  DURDURULMAZ, uyarı yazılır; 08 kapısı yine de koşar.
+# =====================================================================
+# Stanza adı ve depo yolu kabuğa girer; boşluk ya da özel karakter içerirse yol
+# bölünür ve eski stanza sessizce kaçardı. Geçersiz adda denetim YAPILMADAN durulur.
+- name: "Erken denetim: stanza adı ve depo yolu güvenli karakterlerden oluşmalı"
+  ansible.builtin.assert:
+    that:
+      - (pgbackrest_stanza | string) is match('^[A-Za-z0-9_.-]+$')
+      - (pgbackrest_repo_path | string) is match('^/[A-Za-z0-9_./-]+$')
+    fail_msg: >-
+      pgbackrest_stanza ('{{ pgbackrest_stanza }}') ya da pgbackrest_repo_path ('{{ pgbackrest_repo_path }}')
+      harf, rakam, nokta, tire ve alt çizgi dışında karakter içeriyor; erken stanza denetimi yapılamaz.
+    quiet: true
+  run_once: true
+
+# Kümenin TÜM düğümlerine bakılır (koşu --limit ile tek düğüme daraltılmış olsa da): kurulu kümeye
+# düğüm eklenirken yeni düğümün veri dizini yoktur ama küme vardır; o durumda kapı durdurmamalıdır.
+# Okunamayan düğüm "bilinmiyor" sayılır; bilinmeyen varken kapı durdurmaz, uyarır.
+# Yol SÜRÜMDEN BAĞIMSIZDIR: envanterdeki postgres_version çalışan kümenin sürümünden
+# farklıysa (yükseltme hazırlığı) sürüme bağlı yol kurulu kümeyi "yeni" sanıp durdururdu. 00b ile aynı
+# desen; yalnız iki adın varlığına bakılır (dizin taraması yok).
+- name: "Erken denetim: küme düğümlerinde PostgreSQL veri dizini var mı (salt okunur)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    for f in /var/lib/pgsql/*/data/PG_VERSION /var/lib/pgsql/data/PG_VERSION; do
+      [ -e "$f" ] && { echo var; exit 0; }
+    done
+    echo yok
+  delegate_to: "{{ item }}"
+  become: true
+  loop: "{{ groups['patroni'] | sort }}"
+  register: _erken_pgdata
+  run_once: true
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  ignore_unreachable: true
+
+# archive-push kimliği archive.info ile karşılaştırır; backup dizini silinmiş, archive kalmış olabilir.
+- name: "Erken denetim: yedek sunucusunda aynı adlı stanza var mı (salt okunur)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    for f in backup/{{ pgbackrest_stanza }}/backup.info backup/{{ pgbackrest_stanza }}/backup.info.copy \
+             archive/{{ pgbackrest_stanza }}/archive.info archive/{{ pgbackrest_stanza }}/archive.info.copy; do
+      [ -e "{{ pgbackrest_repo_path }}/$f" ] && { echo "var {{ pgbackrest_repo_path }}/$f"; exit 0; }
+    done
+    echo yok
+  delegate_to: "{{ groups['backup'][0] }}"
+  become: true
+  register: _erken_stanza
+  run_once: true
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  ignore_unreachable: true
+
+- name: "Erken denetim: değerler"
+  ansible.builtin.set_fact:
+    _erken_veri_var: >-
+      {{ (_erken_pgdata.results | default([])) | selectattr('stdout', 'defined')
+         | selectattr('stdout', 'equalto', 'var') | list | length }}
+    _erken_bilinmeyen: >-
+      {{ (groups['patroni'] | length)
+         - ((_erken_pgdata.results | default([])) | selectattr('stdout', 'defined')
+            | selectattr('stdout', 'in', ['var', 'yok']) | list | length) }}
+    _erken_stanza_durum: >-
+      {{ 'var' if (_erken_stanza.stdout | default('')).startswith('var ')
+         else ('yok' if (_erken_stanza.stdout | default('')) == 'yok' else 'bilinmiyor') }}
+  run_once: true
+
+- name: "Yedek sunucusu okunamadı - erken denetim yapılamadı (uyarı)"
+  ansible.builtin.debug:
+    msg: >-
+      UYARI: yedek sunucusunda '{{ pgbackrest_stanza }}' stanzasının varlığı okunamadı.
+      Erken denetim YAPILAMADI; koşu sürüyor (08-backup içindeki stanza kimlik kapısı ayrıca denetler).
+  run_once: true
+  when: _erken_stanza_durum == 'bilinmiyor'
+
+- name: "Bazı düğümler okunamadı - erken denetim kesin değil (uyarı)"
+  ansible.builtin.debug:
+    msg: >-
+      UYARI: {{ _erken_bilinmeyen }} küme düğümünün veri dizini okunamadı ve okunabilenlerde veri
+      dizini yok; yedek sunucusunda '{{ pgbackrest_stanza }}' stanzası VAR. Kümenin yeni mi kurulu mu olduğu
+      kesin değil; koşu sürüyor (08-backup içindeki stanza kimlik kapısı ayrıca denetler).
+  run_once: true
+  when:
+    - _erken_stanza_durum == 'var'
+    - (_erken_veri_var | int) == 0
+    - (_erken_bilinmeyen | int) > 0
+
+- name: "KAPI: yeni kurulacak küme için yedek sunucusunda eski stanza olmamalı"
+  ansible.builtin.assert:
+    that:
+      - _erken_stanza_durum != 'var' or (_erken_veri_var | int) > 0 or (_erken_bilinmeyen | int) > 0
+    fail_msg: >-
+      DURDURULDU (küme KURULMADI; bu denetim hiçbir şey değiştirmedi): hiçbir küme düğümünde PostgreSQL veri
+      dizini yok, yani küme yeni kurulacak; ancak yedek sunucusunda ({{ groups['backup'][0] }})
+      '{{ pgbackrest_stanza }}' adlı bir stanza zaten var
+      ({{ (_erken_stanza.stdout | default('')) | regex_replace('^var ', '') }}). Bu stanza zorunlu olarak başka
+      (eski) bir kümeye aittir; kurulum sürerse stanza oluşturulamaz, yeni kümenin arşivi kalıcı olarak
+      başarısız olur ve WAL birikir. Olası nedenler: (1) küme sıfırdan yeniden kuruluyor, eski stanza kaldı;
+      (2) aynı stanza adını başka bir küme kullanıyor (o durumda patroni_scope / pgbackrest_stanza
+      değiştirilmelidir). Eski stanzanın saklanması, kenara alınması ya da silinmesi DB ekibinin kararıdır;
+      otomasyon dokunmaz. Küme bilerek bu stanzadan geri yüklenecekse denetim
+      -e pgbackrest_stanza_kimlik_denetimi=false ile kapatılır.
+      Yönerge: docs/tr/yedekleme-pgbackrest-plani.md (bölüm 9c).
+    success_msg: >-
+      Erken stanza denetimi uygun ({{ 'yedek sunucusunda bu adla stanza yok' if _erken_stanza_durum == 'yok'
+      else ('yedek sunucusu okunamadı' if _erken_stanza_durum == 'bilinmiyor'
+      else 'küme zaten kurulu ya da durumu bilinmiyor; kimlik 08 kapısında denetlenir') }}).
+  run_once: true

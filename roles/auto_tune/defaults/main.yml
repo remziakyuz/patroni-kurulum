@@ -1,0 +1,154 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  auto_tune — Donanım Bazlı Otomatik PostgreSQL / HAProxy Tuning
+#
+#  Ansible fact'leri (ansible_memtotal_mb, ansible_processor_vcpus)
+#  kullanarak her node'un gerçek donanımına uygun değerleri hesaplar
+#  ve set_fact ile ilgili rollerin kullandığı değişkenleri override eder.
+#
+#  Kapatmak için: group_vars veya host_vars'a auto_tune_enabled: false
+# =====================================================================
+
+# Auto-tune açık/kapalı
+auto_tune_enabled: true
+
+# Küme geneli (DCS'e yazılan) PostgreSQL parametreleri kümenin EN KÜÇÜK
+# düğümünün belleği ve vCPU sayısıyla hesaplanır. Düğümler özdeş değilse sonuç
+# böylece kümeyi hangi düğümün başlattığına bağlı kalmaz ve hiçbir üyede
+# belleği aşmaz. false = her düğüm kendi donanımıyla hesaplar (eski davranış;
+# özdeş olmayan donanımda 10-dcs kuru koşusu fark gösterebilir).
+auto_tune_kume_en_kucuk: true
+
+# ── PostgreSQL Node Tuning Sabitleri ─────────────────────────────────
+
+# shared_buffers = min(RAM × oran, üst sınır)  (önerilen oran: 0.25)
+# ÜST SINIR (büyük-RAM denetimi): %25 kuralı 1TB RAM'de 256GB
+# üretir — PostgreSQL resmi dokümantasyonu %25'i "makul başlangıç" sayar ama
+# çok büyük shared_buffers çift tamponlama (OS page cache + PG) ve checkpoint
+# yazma fırtınası maliyeti getirir; topluluk pratiği (EDB/Crunchy kılavuzları)
+# 32-64GB üstünü ancak iş yükü testiyle önerir. 64GB varsayılan tavan —
+# test edilmiş büyük-bellek iş yükleri için bilinçli yükseltilebilir.
+auto_tune_shared_buffers_ratio: 0.25
+auto_tune_shared_buffers_max_mb: 65536   # 64GB tavan (bilinçli override edilebilir)
+
+# effective_cache_size = RAM × bu oran  (önerilen: 0.75)
+auto_tune_effective_cache_ratio: 0.75
+
+# ── Hedef bağlantı → max_connections (opsiyonel) ─────────────────────
+# 0 = kapalı → vars.yml'deki pg_max_connections geçerli (varsayılan).
+# > 0 → pg_max_connections = (hedef + headroom) 10'a YUKARI yuvarlanır
+#       [RESTART gerektirir]. work_mem/pgbouncer hesapları bu değeri kullanır.
+# NOT: Bu projede istemciler PgBouncer havuzundan geçer; PG'ye inen bağlantı
+# bilinçli düşük tutulur (vars.yml: pg_max_connections — şu an 250). Bu ayar, pooler'ı BAYPAS
+# eden doğrudan-bağlantılı iş yükleri (örn. ayrık raporlama kümesi) içindir.
+# Replikalarda max_connections primary'den KÜÇÜK OLAMAZ — DCS üzerinden
+# yapılan değişiklik tüm üyelere aynı değeri uygular (doğru davranış).
+auto_tune_target_conn: 0
+auto_tune_target_conn_headroom: 30   # patroni + izleme + superuser + yönetim payı
+
+# ── work_mem MODELİ (farklı ortam / farklı yük için yapılandırılabilir) ──
+# work_mem, shared_buffers'tan DEĞİL genel RAM'den ayrılır. Model:
+#
+#   budget_mb   = RAM × ram_ratio × profil_çarpanı
+#   concurrency = eşzamanlı work_mem tüketicisi (aşağıya bak)
+#   work_mem    = clamp(min_mb, budget_mb / concurrency, max_mb)
+#
+# Böylece TOPLAM eşzamanlı work_mem ≈ budget_mb'yi aşmaz (OOM koruması),
+# ve iş yükü karakterine göre otomatik ölçeklenir.
+#
+# Model seçimi: "budget" (yeni, önerilen) | "legacy" (eski davranış)
+auto_tune_work_mem_model: budget
+
+# İş yükü profili — work_mem'i yükün tipine göre ölçekler (ram_ratio çarpanı):
+#   oltp      → çok sayıda küçük/kısa sorgu; düşük work_mem, düşük RAM riski (×0.5)
+#   mixed     → dengeli varsayılan (×1.0)
+#   analytics → az sayıda ağır sorgu (büyük sort/hash/CTE); yüksek work_mem (×2.0)
+auto_tune_work_mem_profile: mixed
+
+# work_mem havuzu için ayrılan RAM oranı (mixed profil temeli). Toplam eşzamanlı
+# work_mem tahsisi bu bütçeyi hedefler. Analytics ortamda profil çarpanı 2× yapar.
+auto_tune_work_mem_ram_ratio: 0.05
+
+# Eşzamanlı work_mem tüketicisi (bölen):
+#   > 0  → doğrudan bu değer (ortamı bilen operatör elle ayarlar — en kesin yöntem)
+#   = 0  → otomatik: max(min_active, max_connections × active_ratio) × sorts_per_query
+# PgBouncer transaction pooling gerçek eşzamanlı aktif backend'i sınırladığından,
+# "max_connections'ın tamamı aynı anda sort yapıyor" varsayımı gerçekçi değildir.
+auto_tune_work_mem_active_conn: 0
+auto_tune_work_mem_active_ratio: 0.25    # bağlantıların ~%25'i aynı anda work_mem kullanır
+auto_tune_work_mem_min_active: 10        # otomatik bölen alt sınırı (çok düşük max_conn için)
+auto_tune_work_mem_sorts_per_query: 2    # sorgu başına ortalama sort/hash düğümü
+
+# work_mem alt/üst sınırı (MB) — profil ne olursa olsun bu aralıkta kalır.
+# min_mb: düşük donanımda bile makul taban (eski sabit 4MB yerine).
+auto_tune_work_mem_min_mb: 8
+auto_tune_work_mem_max_mb: 256
+
+# legacy model için (auto_tune_work_mem_model: legacy): eski bölen çarpanı
+auto_tune_work_mem_parallelism_factor: 4
+
+# maintenance_work_mem oranı (RAM × oran, maksimum 2048 MB)
+auto_tune_maintenance_work_mem_ratio: 0.05
+auto_tune_maintenance_work_mem_max_mb: 2048
+
+# WAL buffers üst sınırı (MB). Not: PG'nin auto (-1) değeri
+# zaten 1 WAL segmentiyle (16MB) TAVANLIDIR — eski "3% büyük RAM'de çok
+# yüksek olur" gerekçesi yanlıştı. 128MB, çok yüksek WAL üretimli iş yükü
+# için bilinçli bir yükseltmedir.
+auto_tune_wal_buffers_max_mb: 128
+
+# wal_keep_size / min_wal_size = max(bu_mb, RAM × oran)
+auto_tune_wal_keep_min_mb: 512
+auto_tune_wal_keep_ratio: 0.01
+
+# max_wal_size = max(bu_mb, RAM × oran)
+auto_tune_max_wal_min_mb: 4096
+auto_tune_max_wal_ratio: 0.0625          # RAM / 16
+
+# ── WAL DİSKİ GÜVENLİK KAPLARI (büyük RAM) ───────────────────────────
+# KRİTİK: max_wal_size yalnız RAM'e göre hesaplanırsa (1TB → 64GB) WAL
+# diskinden BÜYÜK çıkabilir → checkpoint ertelenir, pg_wal dolar →
+# "PANIC: No space left on device" ile PRIMARY ÇÖKER. Bu oranlar
+# hesaplanan değerleri WAL dosya sisteminin boyutuyla sınırlar:
+#   max_wal_size  ≤ WAL_fs × 0.4   (checkpoint tepe payı)
+#   wal_keep_size ≤ WAL_fs × 0.15
+# Kalan ≥ %45: slot tavanı + 3GB rezerv + işletim payı.
+# İnvariant: max_wal + wal_keep + 3072 ≤ WAL_fs (simülasyon testi doğrular).
+auto_tune_max_wal_fs_ratio: 0.4
+auto_tune_wal_keep_fs_ratio: 0.15
+
+# ── HAProxy Node Tuning Sabitleri ────────────────────────────────────
+
+# HAProxy thread sayısı = max(2, min(8, vCPU / bu_bölen))
+auto_tune_haproxy_thread_divisor: 4
+
+# haproxy_maxconn = thread × bu_çarpan
+auto_tune_haproxy_conn_per_thread: 2000
+
+# PgBouncer max_client_conn = max(bu_min, min(bu_max, thread × bu_çarpan))
+auto_tune_pgbouncer_min_cc: 1000
+auto_tune_pgbouncer_max_cc: 10000
+auto_tune_pgbouncer_cc_per_thread: 1500
+
+# PgBouncer havuz bütçesi:
+#   usable = pg_max_connections − superuser_reserved − headroom
+#   bütçe/instance = usable / haproxy_host_sayısı
+#   pool = clamp(pool_min, bütçe − reserve, pool_max)
+# headroom: patroni döngüsü, monitoring, admin psql ve pgbouncer'ı baypas
+# eden doğrudan 5432 bağlantıları için ayrılan pay.
+auto_tune_pgbouncer_pool_max: 150
+auto_tune_pgbouncer_pool_min: 10
+auto_tune_pgbouncer_headroom: 10
+
+# ── Bellek bütçesi → bağlantı tavanı ──────────────────────
+# Yoğun yük taahhüdü CommitLimit'in bu yüzdesini aşmayacak şekilde
+# max_connections tavanlanır (formül: tasks/patroni.yml, 6b). Bellek
+# azalınca bağlantı sayısı kendiliğinden düşer, artınca
+# pg_max_connections'a (vars.yml) kadar yükselir.
+auto_tune_conn_bellek_tavani: true
+auto_tune_bellek_butce_pct: 90
+auto_tune_min_conn: 50
+auto_tune_hash_mem_multiplier: 2        # PostgreSQL varsayılanı (hash_mem_multiplier)
+auto_tune_overcommit_ratio: "{{ sysctl_overcommit_ratio | default(90) }}"

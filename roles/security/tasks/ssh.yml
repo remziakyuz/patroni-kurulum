@@ -1,0 +1,160 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  SSH Sertleştirme
+#
+#  /etc/ssh/sshd_config.d/ drop-in dosyası kullanılır.
+#  Ana /etc/ssh/sshd_config dokunulmaz.
+#
+#  SIRA KRİTİK: sshd her anahtar için İLK okunan
+#  değeri kullanır (sshd_config(5) "first obtained value"). Eski ad
+#  80-ha-security.conf, ipa-client-install'ın 04-ipa.conf'undan
+#  (GSSAPI/ChallengeResponse yes) ve 50-redhat.conf'tan (X11Forwarding yes
+#  + crypto-policies Include) SONRA okunduğu için bu ayarların hiçbiri
+#  canlıda etkili değildi — dosya içeriği doğruydu, etkin değer değil.
+#  Bu yüzden ad 01- önekli ve etkin değer aşağıda `sshd -T` ile doğrulanır.
+#
+#  DİKKAT: PermitRootLogin "without-password" bırakılır.
+#  Ansible root key authentication ile bağlanır; parolayla giriş yasak.
+# =====================================================================
+
+- name: SSH drop-in dizini
+  ansible.builtin.file:
+    path: /etc/ssh/sshd_config.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: SSH güvenlik drop-in yapılandırması
+  ansible.builtin.template:
+    src: sshd-security.conf.j2
+    dest: /etc/ssh/sshd_config.d/01-ha-security.conf
+    owner: root
+    group: root
+    mode: "0600"
+    # Bozuk config diske YAZILMADAN önce geçici dosyada doğrula.
+    # sshd -t -f <dropin> standalone geçer (doğrulandı, rc=0).
+    validate: sshd -t -f %s
+  notify: restart sshd
+
+- name: Eski ada yazılmış drop-in'i kaldır (80- öneki etkisizdi)
+  ansible.builtin.file:
+    path: /etc/ssh/sshd_config.d/80-ha-security.conf
+    state: absent
+  notify: restart sshd
+
+- name: SSH yapılandırmasını doğrula (restart öncesinde)
+  ansible.builtin.command: sshd -t
+  changed_when: false
+  register: _sshd_test
+  failed_when: _sshd_test.rc != 0
+
+# sshd -T diskteki yapılandırmanın ETKİN değerlerini basar (çalışan
+# süreci değil) — restart'tan önce de doğru sonucu verir. Dosya içeriğini
+# değil sshd'nin gerçekte uygulayacağını doğrular; başka bir drop-in
+# (ör. ipa-client-install'ın yeniden yazdığı 04-ipa.conf) bir değeri
+# ezerse koşu burada FAIL olur.
+- name: SSH etkin yapılandırmasını oku (sshd -T)
+  ansible.builtin.command: sshd -T
+  changed_when: false
+  check_mode: false   # salt okur
+  register: _sshd_etkin
+
+- name: SSH etkin değerleri rol ayarlarıyla uyumlu mu?
+  vars:
+    # sshd -T değerleri küçük harfle ve KANONİK adla basar:
+    # prohibit-password → without-password, AllowTcpForwarding all → yes.
+    _esanlam:
+      prohibit-password: without-password
+      all: "yes"
+    # str.split — regex/ters bölü YOK: Ansible satır-içi ifadelerde ters
+    # bölüleri kendisi katlar, regex_replace sürümü her anahtarı <yok> okuyordu.
+    _etkin: >-
+      {% set d = {} %}{% for l in _sshd_etkin.stdout_lines %}{% set p = l.split(' ', 1) %}{% if p | length == 2 %}{% set _ = d.update({p[0]: p[1]}) %}{% endif %}{% endfor %}{{ d }}
+    _beklenen:
+      permitrootlogin: "{{ sec_ssh_permit_root_login }}"
+      passwordauthentication: "{{ sec_ssh_password_auth }}"
+      kbdinteractiveauthentication: "{{ sec_ssh_kbd_interactive_auth }}"
+      gssapiauthentication: "{{ sec_ssh_gssapi_auth }}"
+      x11forwarding: "{{ sec_ssh_x11_forwarding }}"
+      allowtcpforwarding: "{{ sec_ssh_allow_tcp_forwarding }}"
+      macs: "{{ sec_ssh_macs }}"
+      ciphers: "{{ sec_ssh_ciphers }}"
+      kexalgorithms: "{{ sec_ssh_kex_algorithms }}"
+      hostkeyalgorithms: "{{ sec_ssh_hostkey_algorithms }}"
+      syslogfacility: "{{ sec_ssh_syslog_facility }}"
+    _istenen: "{{ item.value | string | lower }}"
+    _normal: "{{ _esanlam.get(_istenen, _istenen) }}"
+    _gercek: "{{ _etkin.get(item.key, '<yok>') | lower }}"
+  ansible.builtin.assert:
+    that: _gercek == _normal
+    fail_msg: >-
+      sshd etkin değeri '{{ item.key }} {{ _gercek }}', beklenen
+      '{{ _normal }}'. Daha önce okunan bir drop-in
+      (/etc/ssh/sshd_config.d/) bu ayarı eziyor.
+    quiet: true
+  loop: "{{ _beklenen | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  # --check'te drop-in diske yazılmaz; sshd -T eski hâli okur.
+  when: not ansible_check_mode
+
+# /etc/ssh/ssh_moduli küçük (< 2048 bit) Diffie-Hellman gruplarını kaldır
+# Logjam saldırısına karşı.
+# IDEMPOTENT: eski sürüm filtrelenmiş dosya boş
+# değilse HER koşuda kopyalıyor ve changed raporluyordu. cmp ile yalnızca
+# içerik gerçekten farklıysa yazılır → ikinci koşuda changed=0.
+- name: /etc/ssh/moduli — 3072 bit altı grupları kaldır
+  ansible.builtin.shell:
+    cmd: |
+      set -e
+      t=$(mktemp)
+      trap 'rm -f "$t"' EXIT
+      awk '$5 >= 3071' /etc/ssh/moduli > "$t"
+      if [ -s "$t" ] && ! cmp -s "$t" /etc/ssh/moduli; then
+        cat "$t" > /etc/ssh/moduli
+        echo "changed"
+      else
+        echo "skip"
+      fi
+  register: _moduli_result
+  changed_when: "'changed' in _moduli_result.stdout"
+
+# Şifreli hostkey türleri — zayıf RSA 1024 anahtarları yeniden üret
+- name: ED25519 host key var mı?
+  ansible.builtin.stat:
+    path: /etc/ssh/ssh_host_ed25519_key
+  register: _ed25519_key
+
+- name: ED25519 host key oluştur (yoksa)
+  ansible.builtin.command: ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N ""
+  when: not _ed25519_key.stat.exists
+  notify: restart sshd
+
+- name: RSA host key boyutunu kontrol et
+  ansible.builtin.command: ssh-keygen -l -f /etc/ssh/ssh_host_rsa_key.pub
+  register: _rsa_key_info
+  failed_when: false
+  changed_when: false
+  check_mode: false   # salt okur; yoksa --check'te stdout boş → sonraki koşul patlar
+
+# KRİTİK DÜZELTME: Eski koşul "'2048'/'4096' stdout'ta yok"
+# şeklindeydi — RHEL 9 varsayılanı 3072 bit olduğundan koşul HER koşuda
+# tetikleniyor, üstelik '-y' bayrağı anahtar üretmeyip pubkey bastığından
+# anahtar hiç değişmiyordu. Sonuç: her security koşusunda sahte-changed +
+# GEREKSİZ sshd restart (tüm sunucularda). Yeni mantık: bit sayısını
+# sayısal karşılaştır; yalnızca < 3072 ise GERÇEKTEN yeniden üret.
+- name: RSA host key yeniden üret (4096 bit — yalnızca 3072'den küçükse)
+  ansible.builtin.shell: |
+    set -e
+    rm -f /etc/ssh/ssh_host_rsa_key /etc/ssh/ssh_host_rsa_key.pub
+    ssh-keygen -q -t rsa -b 4096 -f /etc/ssh/ssh_host_rsa_key -N ""
+    chgrp ssh_keys /etc/ssh/ssh_host_rsa_key 2>/dev/null || true
+    chmod 640 /etc/ssh/ssh_host_rsa_key
+  when:
+    - _rsa_key_info.rc == 0
+    - (_rsa_key_info.stdout.split() | first | int(0)) < 3072
+  changed_when: true
+  notify: restart sshd

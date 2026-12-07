@@ -1,0 +1,4585 @@
+{
+ "uid": "patroni-kume",
+ "title": "Patroni kume izleme",
+ "tags": [
+  "patroni",
+  "postgresql"
+ ],
+ "schemaVersion": 39,
+ "version": 1,
+ "editable": false,
+ "timezone": "browser",
+ "refresh": "1m",
+ "time": {
+  "from": "now-6h",
+  "to": "now"
+ },
+ "templating": {
+  "list": [
+   {
+    "name": "kume",
+    "label": "Kume",
+    "type": "query",
+    "datasource": {
+     "type": "prometheus",
+     "uid": "__DS_UID__"
+    },
+    "query": {
+     "query": "label_values(patroni_primary, kume)",
+     "refId": "kume"
+    },
+    "refresh": 2,
+    "sort": 1,
+    "multi": false,
+    "includeAll": false
+   }
+  ]
+ },
+ "panels": [
+  {
+   "type": "row",
+   "title": "Kume durumu",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 0
+   },
+   "panels": [],
+   "id": 1
+  },
+  {
+   "type": "stat",
+   "title": "Lider",
+   "description": "patroni_primary = 1 olan dugum",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "patroni_primary{kume=\"$kume\"} == 1",
+     "legendFormat": "{{dugum}}",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 0,
+    "y": 1
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "1": {
+         "text": "LIDER",
+         "color": "green"
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 2
+  },
+  {
+   "type": "stat",
+   "title": "Lider sayisi",
+   "description": "1 olmali",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "sum(patroni_primary{kume=\"$kume\"})",
+     "legendFormat": "lider",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 3,
+    "x": 4,
+    "y": 1
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 1
+       },
+       {
+        "color": "red",
+        "value": 2
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 3
+  },
+  {
+   "type": "stat",
+   "title": "Calisan PostgreSQL",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "sum(patroni_postgres_running{kume=\"$kume\"})",
+     "legendFormat": "dugum",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 3,
+    "x": 7,
+    "y": 1
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 2
+       },
+       {
+        "color": "green",
+        "value": 3
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 4
+  },
+  {
+   "type": "stat",
+   "title": "Zaman cizgisi",
+   "description": "Her lider degisiminde artar",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "max(patroni_postgres_timeline{kume=\"$kume\"})",
+     "legendFormat": "TL",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 3,
+    "x": 10,
+    "y": 1
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 5
+  },
+  {
+   "type": "stat",
+   "title": "En buyuk replika gecikmesi",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "max((max by (kume) (patroni_xlog_location{kume=\"$kume\"}) * on (kume) group_right() patroni_replica{kume=\"$kume\"}) - patroni_xlog_replayed_location{kume=\"$kume\"})",
+     "legendFormat": "gecikme",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 13,
+    "y": 1
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 67108864
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 6
+  },
+  {
+   "type": "stat",
+   "title": "Bekleyen yeniden baslatma",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "sum(patroni_pending_restart{kume=\"$kume\"})",
+     "legendFormat": "dugum",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 3,
+    "x": 17,
+    "y": 1
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 1
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 7
+  },
+  {
+   "type": "stat",
+   "title": "Bakim kipi",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "max(patroni_is_paused{kume=\"$kume\"})",
+     "legendFormat": "pause",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 20,
+    "y": 1
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "kapali",
+         "color": "green"
+        },
+        "1": {
+         "text": "ACIK",
+         "color": "orange"
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 8
+  },
+  {
+   "type": "row",
+   "title": "Arsiv ve yedek",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 5
+   },
+   "panels": [],
+   "id": 9
+  },
+  {
+   "type": "stat",
+   "title": "Arsivleyici durumu",
+   "description": "pg-arsiv-bekcisi durum kodu (dugum basina)",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "mmv_ha_arsiv_durum_kodu{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}}",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 6,
+    "x": 0,
+    "y": 6
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "normal",
+         "color": "green"
+        },
+        "1": {
+         "text": "replika",
+         "color": "blue"
+        },
+        "2": {
+         "text": "TAKILI (bekleniyor)",
+         "color": "orange"
+        },
+        "3": {
+         "text": "TAKILI",
+         "color": "red"
+        },
+        "4": {
+         "text": "PG yok",
+         "color": "orange"
+        },
+        "5": {
+         "text": "onarildi",
+         "color": "yellow"
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 10
+  },
+  {
+   "type": "stat",
+   "title": "Bekleyen WAL parcasi",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "max(mmv_ha_arsiv_bekleyen_parca{kume=\"$kume\"})",
+     "legendFormat": "parca",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 3,
+    "x": 6,
+    "y": 6
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 4
+       },
+       {
+        "color": "red",
+        "value": 16
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 11
+  },
+  {
+   "type": "stat",
+   "title": "Depo WAL gecikmesi (parca)",
+   "description": "Liderin WAL parcasi - depodaki en yeni parca",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "max by (kume) (patroni_xlog_location{kume=\"$kume\"}) / 16777216 - on (kume) max by (kume) (mmv_ha_yedek_arsiv_azami_parca{kume=\"$kume\", instname=\"$kume\"})",
+     "legendFormat": "parca",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 9,
+    "y": 6
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 4
+       },
+       {
+        "color": "red",
+        "value": 8
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 12
+  },
+  {
+   "type": "stat",
+   "title": "Son yedek yasi",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "time() - max(mmv_ha_yedek_son_yedek_zamani{kume=\"$kume\", instname=\"$kume\"})",
+     "legendFormat": "yas",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 13,
+    "y": 6
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 93600
+       },
+       {
+        "color": "red",
+        "value": 108000
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 13
+  },
+  {
+   "type": "stat",
+   "title": "Son tam yedek yasi",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "time() - max(mmv_ha_yedek_son_tam_zamani{kume=\"$kume\", instname=\"$kume\"})",
+     "legendFormat": "yas",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 17,
+    "y": 6
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 691200
+       },
+       {
+        "color": "red",
+        "value": 777600
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 14
+  },
+  {
+   "type": "stat",
+   "title": "Kendiliginden onarim",
+   "description": "Bekci baslangicindan beri onarilan takilma sayisi",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "sum(mmv_ha_arsiv_onarim_toplam{kume=\"$kume\"})",
+     "legendFormat": "adet",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 3,
+    "x": 21,
+    "y": 6
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 1
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 15
+  },
+  {
+   "type": "row",
+   "title": "Replikasyon ve veritabani",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 10
+   },
+   "panels": [],
+   "id": 16
+  },
+  {
+   "type": "timeseries",
+   "title": "Replika gecikmesi (uygulama)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "(max by (kume) (patroni_xlog_location{kume=\"$kume\"}) * on (kume) group_right() patroni_replica{kume=\"$kume\"}) - patroni_xlog_replayed_location{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 11
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 17
+  },
+  {
+   "type": "timeseries",
+   "title": "WAL uretim hizi (lider)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(patroni_xlog_location{kume=\"$kume\"}[5m]) > 0",
+     "legendFormat": "{{dugum}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 11
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "Bps",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 18
+  },
+  {
+   "type": "timeseries",
+   "title": "Baglanti sayisi (veritabani basina)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "postgresql_stat_database_numbackends{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}} {{instname}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 19
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 19
+  },
+  {
+   "type": "timeseries",
+   "title": "Islem hizi (commit/sn)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "sum by (dugum) (rate(postgresql_stat_database_xact_commit{kume=\"$kume\"}[5m]))",
+     "legendFormat": "{{dugum}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 19
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 20
+  },
+  {
+   "type": "row",
+   "title": "Isletim sistemi",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 27
+   },
+   "panels": [],
+   "id": 21
+  },
+  {
+   "type": "timeseries",
+   "title": "CPU kullanimi",
+   "description": "Bosta olmayan zamanin orani (sayaclarin kendi toplamina bolunur; birimden bagimsiz)",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "1 - rate(kernel_all_cpu_idle{kume=\"$kume\"}[5m]) / (rate(kernel_all_cpu_idle{kume=\"$kume\"}[5m]) + rate(kernel_all_cpu_user{kume=\"$kume\"}[5m]) + rate(kernel_all_cpu_sys{kume=\"$kume\"}[5m]) + rate(kernel_all_cpu_wait_total{kume=\"$kume\"}[5m]) + rate(kernel_all_cpu_steal{kume=\"$kume\"}[5m]))",
+     "legendFormat": "{{dugum}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 28
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 22
+  },
+  {
+   "type": "timeseries",
+   "title": "Kullanilabilir bellek orani",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "mem_util_available{kume=\"$kume\"} / on (dugum) mem_physmem{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 28
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 23
+  },
+  {
+   "type": "timeseries",
+   "title": "Bellek basinci (PSI some, 1 dk)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "kernel_all_pressure_memory_some_avg{kume=\"$kume\", instname=\"1 minute\"}",
+     "legendFormat": "{{dugum}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 28
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percent",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 24
+  },
+  {
+   "type": "timeseries",
+   "title": "Dosya sistemi dolulugu",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "filesys_full{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}} {{instname}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 36
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percent",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 25
+  },
+  {
+   "type": "timeseries",
+   "title": "IO basinci (PSI some, 1 dk)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "kernel_all_pressure_io_some_avg{kume=\"$kume\", instname=\"1 minute\"}",
+     "legendFormat": "{{dugum}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 6,
+    "x": 12,
+    "y": 36
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percent",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 26
+  },
+  {
+   "type": "timeseries",
+   "title": "Yuk ortalamasi (1 dk)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "kernel_all_load{kume=\"$kume\", instname=\"1 minute\"}",
+     "legendFormat": "{{dugum}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 6,
+    "x": 18,
+    "y": 36
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 27
+  },
+  {
+   "type": "row",
+   "title": "Disk (aygit basina)",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 44
+   },
+   "panels": [],
+   "id": 28
+  },
+  {
+   "type": "timeseries",
+   "title": "Disk mesgul orani (iostat %util karsiligi)",
+   "description": "Diskin is yaptigi surenin orani; surekli 0,9 ustu doygunluk",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(disk_dev_avactive{kume=\"$kume\"}[5m]) / 1000",
+     "legendFormat": "{{dugum}} {{instname}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 45
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 29
+  },
+  {
+   "type": "timeseries",
+   "title": "Islem basina disk gecikmesi",
+   "description": "iostat r_await / w_await karsiligi",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(disk_dev_read_rawactive{kume=\"$kume\"}[5m]) / (rate(disk_dev_read{kume=\"$kume\"}[5m]) > 0)",
+     "legendFormat": "{{dugum}} {{instname}} okuma",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(disk_dev_write_rawactive{kume=\"$kume\"}[5m]) / (rate(disk_dev_write{kume=\"$kume\"}[5m]) > 0)",
+     "legendFormat": "{{dugum}} {{instname}} yazma",
+     "instant": false,
+     "range": true,
+     "refId": "B"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 45
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ms",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 30
+  },
+  {
+   "type": "timeseries",
+   "title": "Disk kuyrugu (ortalama bekleyen istek)",
+   "description": "iostat aqu-sz karsiligi",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(disk_dev_aveq{kume=\"$kume\"}[5m]) / 1000",
+     "legendFormat": "{{dugum}} {{instname}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 45
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 31
+  },
+  {
+   "type": "timeseries",
+   "title": "Disk is hacmi (bayt/sn)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(disk_dev_read_bytes{kume=\"$kume\"}[5m]) * 1024",
+     "legendFormat": "{{dugum}} {{instname}} okuma",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(disk_dev_write_bytes{kume=\"$kume\"}[5m]) * 1024",
+     "legendFormat": "{{dugum}} {{instname}} yazma",
+     "instant": false,
+     "range": true,
+     "refId": "B"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 53
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "Bps",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 32
+  },
+  {
+   "type": "timeseries",
+   "title": "Disk islem sayisi (islem/sn)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(disk_dev_read{kume=\"$kume\"}[5m])",
+     "legendFormat": "{{dugum}} {{instname}} okuma",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(disk_dev_write{kume=\"$kume\"}[5m])",
+     "legendFormat": "{{dugum}} {{instname}} yazma",
+     "instant": false,
+     "range": true,
+     "refId": "B"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 53
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "iops",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 33
+  },
+  {
+   "type": "timeseries",
+   "title": "inode dolulugu",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "100 * filesys_usedfiles{kume=\"$kume\"} / (filesys_maxfiles{kume=\"$kume\"} > 0)",
+     "legendFormat": "{{dugum}} {{instname}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 5,
+    "x": 16,
+    "y": 53
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percent",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 34
+  },
+  {
+   "type": "stat",
+   "title": "Salt okunur bolum",
+   "description": "0 olmali; salt okunura dusen bolum sayisi",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "sum by (dugum) (filesys_readonly{kume=\"$kume\"})",
+     "legendFormat": "{{dugum}}",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 3,
+    "x": 21,
+    "y": 53
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 35
+  },
+  {
+   "type": "row",
+   "title": "Bellek ve swap",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 61
+   },
+   "panels": [],
+   "id": 36
+  },
+  {
+   "type": "timeseries",
+   "title": "Swap kullanimi",
+   "description": "Swap alani olmayan sunucuda iki deger de 0 gorunur. vm.swappiness=1: kullanim bellek darligini gosterir",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "swap_used{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}} kullanilan",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "swap_length{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}} boyut",
+     "instant": false,
+     "range": true,
+     "refId": "B"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 62
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 37
+  },
+  {
+   "type": "timeseries",
+   "title": "Swap sayfa hareketi (sayfa/sn)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(swap_pagesout{kume=\"$kume\"}[5m])",
+     "legendFormat": "{{dugum}} yazilan",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(swap_pagesin{kume=\"$kume\"}[5m])",
+     "legendFormat": "{{dugum}} okunan",
+     "instant": false,
+     "range": true,
+     "refId": "B"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 62
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 38
+  },
+  {
+   "type": "stat",
+   "title": "OOM ile oldurulen surec (24 sa)",
+   "description": "0 olmali",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "increase(mem_vmstat_oom_kill{kume=\"$kume\"}[24h])",
+     "legendFormat": "{{dugum}}",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 16,
+    "y": 62
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 39
+  },
+  {
+   "type": "stat",
+   "title": "Acik dosya / sinir",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "vfs_files_count{kume=\"$kume\"} / (vfs_files_max{kume=\"$kume\"} > 0)",
+     "legendFormat": "{{dugum}}",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 20,
+    "y": 62
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 0.6
+       },
+       {
+        "color": "red",
+        "value": 0.8
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 40
+  },
+  {
+   "type": "stat",
+   "title": "Calisma suresi",
+   "description": "Sunucunun acik kaldigi sure; kucuk deger yeni yeniden baslamayi gosterir",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "kernel_all_uptime{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}}",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 8,
+    "x": 16,
+    "y": 66
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "orange",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 600
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 41
+  },
+  {
+   "type": "row",
+   "title": "Saat ve sertifika",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 70
+   },
+   "panels": [],
+   "id": 42
+  },
+  {
+   "type": "stat",
+   "title": "Saat esitlemesi",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "mmv_ha_sistem_saat_esitli{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}}",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 8,
+    "x": 0,
+    "y": 71
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "1": {
+         "text": "esitli",
+         "color": "green"
+        },
+        "0": {
+         "text": "ESITLI DEGIL",
+         "color": "red"
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 43
+  },
+  {
+   "type": "stat",
+   "title": "Saat hata siniri",
+   "description": "Cekirdegin saat hata siniri; esitleme durunca buyur (saniyede 0,5 ms)",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "mmv_ha_sistem_saat_azami_hata_us{kume=\"$kume\"} / 1000",
+     "legendFormat": "{{dugum}}",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 8,
+    "x": 8,
+    "y": 71
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ms",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 500
+       },
+       {
+        "color": "red",
+        "value": 1000
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 44
+  },
+  {
+   "type": "stat",
+   "title": "En yakin sertifika bitisi",
+   "description": "Sunucudaki sertifikalardan bitisi en yakin olana kalan gun",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "mmv_ha_sistem_sertifika_en_yakin_bitis_gun{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}}",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 8,
+    "x": 16,
+    "y": 71
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "d",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 7
+       },
+       {
+        "color": "green",
+        "value": 30
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 45
+  },
+  {
+   "type": "row",
+   "title": "Ag (kart basina)",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 75
+   },
+   "panels": [],
+   "id": 46
+  },
+  {
+   "type": "stat",
+   "title": "Ag karti durumu",
+   "description": "Her sunucunun her ag karti (lo haric)",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "network_interface_up{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}} {{instname}}",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 24,
+    "x": 0,
+    "y": 76
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "1": {
+         "text": "acik",
+         "color": "green"
+        },
+        "0": {
+         "text": "KAPALI",
+         "color": "red"
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 47
+  },
+  {
+   "type": "timeseries",
+   "title": "Ag trafigi (bit/sn)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(network_interface_in_bytes{kume=\"$kume\"}[5m]) * 8",
+     "legendFormat": "{{dugum}} {{instname}} gelen",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(network_interface_out_bytes{kume=\"$kume\"}[5m]) * 8",
+     "legendFormat": "{{dugum}} {{instname}} giden",
+     "instant": false,
+     "range": true,
+     "refId": "B"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 80
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bps",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 48
+  },
+  {
+   "type": "timeseries",
+   "title": "Ag hatalari ve dusen paket (adet/sn)",
+   "description": "Lab tabani: sanal kopruden gelen cerceveler nedeniyle kart basina yaklasik 0,5 adet/sn (ortam kaynakli); alarm oran uzerinden calisir",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(network_interface_in_errors{kume=\"$kume\"}[5m]) + rate(network_interface_out_errors{kume=\"$kume\"}[5m])",
+     "legendFormat": "{{dugum}} {{instname}} hata",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(network_interface_in_drops{kume=\"$kume\"}[5m]) + rate(network_interface_out_drops{kume=\"$kume\"}[5m])",
+     "legendFormat": "{{dugum}} {{instname}} dusen",
+     "instant": false,
+     "range": true,
+     "refId": "B"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 80
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 49
+  },
+  {
+   "type": "timeseries",
+   "title": "Kart doluluk orani (trafik / kart hizi)",
+   "description": "Kart hizini bildirmeyen arayuzde deger gorunmez",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "(rate(network_interface_in_bytes{kume=\"$kume\"}[5m]) + rate(network_interface_out_bytes{kume=\"$kume\"}[5m])) / (network_interface_speed{kume=\"$kume\"} * 1048576 > 0)",
+     "legendFormat": "{{dugum}} {{instname}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 80
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 50
+  },
+  {
+   "type": "timeseries",
+   "title": "TCP yeniden iletim orani",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(network_tcp_retranssegs{kume=\"$kume\"}[5m]) / (rate(network_tcp_outsegs{kume=\"$kume\"}[5m]) > 0)",
+     "legendFormat": "{{dugum}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 88
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 51
+  },
+  {
+   "type": "timeseries",
+   "title": "Kurulu TCP baglanti sayisi",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "network_tcp_currestab{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 88
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 52
+  },
+  {
+   "type": "timeseries",
+   "title": "TCP dinleme kuyrugu tasmasi (adet/sn)",
+   "description": "0 olmali",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(network_tcp_listenoverflows{kume=\"$kume\"}[5m])",
+     "legendFormat": "{{dugum}} tasma",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(network_tcp_listendrops{kume=\"$kume\"}[5m])",
+     "legendFormat": "{{dugum}} dusen",
+     "instant": false,
+     "range": true,
+     "refId": "B"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 88
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 53
+  },
+  {
+   "type": "row",
+   "title": "Yuk dengeleyici (HAProxy, keepalived, PgBouncer)",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 96
+   },
+   "panels": [],
+   "id": 54
+  },
+  {
+   "type": "stat",
+   "title": "VIP sahibi",
+   "description": "VIP adresini tasiyan yuk dengeleyici dugumu",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "mmv_ha_lb_vip_sahibi{kume=\"$kume\"} == 1",
+     "legendFormat": "{{dugum}}",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 0,
+    "y": 97
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "1": {
+         "text": "VIP",
+         "color": "green"
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 55
+  },
+  {
+   "type": "stat",
+   "title": "VIP sahibi sayisi",
+   "description": "1 olmali. 0: VIP yok; 2: bolunme",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "sum(mmv_ha_lb_vip_sahibi{kume=\"$kume\"})",
+     "legendFormat": "adet",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 3,
+    "x": 4,
+    "y": 97
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 1
+       },
+       {
+        "color": "red",
+        "value": 2
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 56
+  },
+  {
+   "type": "stat",
+   "title": "Servisler",
+   "description": "haproxy, keepalived, pgbouncer, pgbouncer-ro, gecikme bekcisi (dugum basina)",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "{__name__=~\"mmv_ha_lb_servis_.+\", kume=\"$kume\"}",
+     "legendFormat": "{{dugum}} {{__name__}}",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 11,
+    "x": 7,
+    "y": 97
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "1": {
+         "text": "calisiyor",
+         "color": "green"
+        },
+        "0": {
+         "text": "DURDU",
+         "color": "red"
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 57
+  },
+  {
+   "type": "stat",
+   "title": "Yazma havuzu (saglikli)",
+   "description": "1 olmali (lider)",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "haproxy_stat_act{kume=\"$kume\", instname=\"pg_primary::BACKEND\"}",
+     "legendFormat": "{{dugum}}",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 3,
+    "x": 18,
+    "y": 97
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 1
+       },
+       {
+        "color": "red",
+        "value": 2
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 58
+  },
+  {
+   "type": "stat",
+   "title": "Okuma havuzu (saglikli)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "haproxy_stat_act{kume=\"$kume\", instname=\"pg_replicas::BACKEND\"}",
+     "legendFormat": "{{dugum}}",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 3,
+    "x": 21,
+    "y": 97
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 1
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 59
+  },
+  {
+   "type": "timeseries",
+   "title": "On uc oturum dolulugu (oturum / sinir)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "haproxy_stat_scur{kume=\"$kume\", instname=~\".*::FRONTEND\"} / (haproxy_stat_slim{kume=\"$kume\", instname=~\".*::FRONTEND\"} > 0)",
+     "legendFormat": "{{dugum}} {{instname}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 101
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 60
+  },
+  {
+   "type": "timeseries",
+   "title": "Baglanti hizi ve kuyruk",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "haproxy_stat_rate{kume=\"$kume\", instname=~\".*::FRONTEND\"}",
+     "legendFormat": "{{dugum}} {{instname}} hiz/sn",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "haproxy_stat_qcur{kume=\"$kume\", instname=~\".*::BACKEND\"}",
+     "legendFormat": "{{dugum}} {{instname}} kuyruk",
+     "instant": false,
+     "range": true,
+     "refId": "B"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 101
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 61
+  },
+  {
+   "type": "timeseries",
+   "title": "HAProxy sureci bosta (%)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "haproxy_info_idle_pct{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 101
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percent",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 62
+  },
+  {
+   "type": "timeseries",
+   "title": "Etkin oturum (havuz toplami)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "haproxy_stat_scur{kume=\"$kume\", instname=~\".*::BACKEND\"}",
+     "legendFormat": "{{dugum}} {{instname}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 109
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 63
+  },
+  {
+   "type": "timeseries",
+   "title": "Saglikli sunucu sayisi (havuz)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "haproxy_stat_act{kume=\"$kume\", instname=~\".*::BACKEND\"}",
+     "legendFormat": "{{dugum}} {{instname}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 109
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 64
+  },
+  {
+   "type": "timeseries",
+   "title": "Saglik denetimi dususleri (15 dk)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "increase(haproxy_stat_chkdown{kume=\"$kume\", instname!~\".*::(BACKEND|FRONTEND)\"}[15m])",
+     "legendFormat": "{{dugum}} {{instname}}",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 109
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 65
+  },
+  {
+   "type": "timeseries",
+   "title": "HAProxy sureleri (ortalama, son 1024 istek)",
+   "description": "Kuyrukta bekleme ve arka uca baglanma suresi",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "haproxy_stat_qtime{kume=\"$kume\", instname=~\".*::BACKEND\"}",
+     "legendFormat": "{{dugum}} {{instname}} kuyruk",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "haproxy_stat_ctime{kume=\"$kume\", instname=~\".*::BACKEND\"}",
+     "legendFormat": "{{dugum}} {{instname}} baglanti",
+     "instant": false,
+     "range": true,
+     "refId": "B"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 117
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ms",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 66
+  },
+  {
+   "type": "timeseries",
+   "title": "HAProxy trafigi (bit/sn)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(haproxy_stat_bin{kume=\"$kume\", instname=~\".*::FRONTEND\"}[5m]) * 8",
+     "legendFormat": "{{dugum}} {{instname}} gelen",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(haproxy_stat_bout{kume=\"$kume\", instname=~\".*::FRONTEND\"}[5m]) * 8",
+     "legendFormat": "{{dugum}} {{instname}} giden",
+     "instant": false,
+     "range": true,
+     "refId": "B"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 117
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bps",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 67
+  },
+  {
+   "type": "timeseries",
+   "title": "Yeniden deneme ve yeniden dagitim (15 dk)",
+   "description": "Arka uca baglanti kurulamayinca artar; 0 olmali",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "increase(haproxy_stat_wretr{kume=\"$kume\", instname=~\".*::BACKEND\"}[15m])",
+     "legendFormat": "{{dugum}} {{instname}} yeniden deneme",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "increase(haproxy_stat_wredis{kume=\"$kume\", instname=~\".*::BACKEND\"}[15m])",
+     "legendFormat": "{{dugum}} {{instname}} yeniden dagitim",
+     "instant": false,
+     "range": true,
+     "refId": "B"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 117
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 68
+  },
+  {
+   "type": "row",
+   "title": "PgBouncer havuzlari (ic istatistikler)",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 125
+   },
+   "panels": [],
+   "id": 69
+  },
+  {
+   "type": "stat",
+   "title": "Yonetim konsolu",
+   "description": "PgBouncer ornegi yerel yonetim soketinden yanit veriyor mu (yazma 6432, okuma 6433)",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "{__name__=~\"mmv_ha_pgb_.+_erisim\", kume=\"$kume\"}",
+     "legendFormat": "{{dugum}} {{__name__}}",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 8,
+    "x": 0,
+    "y": 126
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "1": {
+         "text": "yanit veriyor",
+         "color": "green"
+        },
+        "0": {
+         "text": "YANIT YOK",
+         "color": "red"
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 70
+  },
+  {
+   "type": "stat",
+   "title": "Bekleyen istemci",
+   "description": "Arka uc baglantisi icin sirada bekleyen istemci sayisi; 0 olmali",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "{__name__=~\"mmv_ha_pgb_.+_istemci_bekleyen\", kume=\"$kume\"}",
+     "legendFormat": "{{dugum}} {{__name__}}",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 8,
+    "x": 8,
+    "y": 126
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 71
+  },
+  {
+   "type": "stat",
+   "title": "En uzun bekleme",
+   "description": "Sirada en uzun bekleyen istemcinin bekleme suresi",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "{__name__=~\"mmv_ha_pgb_.+_azami_bekleme_ms\", kume=\"$kume\"}",
+     "legendFormat": "{{dugum}} {{__name__}}",
+     "instant": true,
+     "range": false,
+     "refId": "A"
+    }
+   ],
+   "gridPos": {
+    "h": 4,
+    "w": 8,
+    "x": 16,
+    "y": 126
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ms",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 1000
+       },
+       {
+        "color": "red",
+        "value": 5000
+       }
+      ]
+     },
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "auto",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto"
+   },
+   "id": 72
+  },
+  {
+   "type": "timeseries",
+   "title": "Istemciler (aktif ve bekleyen)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "mmv_ha_pgb_yazma_istemci_aktif{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}} yazma aktif",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "mmv_ha_pgb_okuma_istemci_aktif{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}} okuma aktif",
+     "instant": false,
+     "range": true,
+     "refId": "B"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "mmv_ha_pgb_yazma_istemci_bekleyen{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}} yazma bekleyen",
+     "instant": false,
+     "range": true,
+     "refId": "C"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "mmv_ha_pgb_okuma_istemci_bekleyen{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}} okuma bekleyen",
+     "instant": false,
+     "range": true,
+     "refId": "D"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 130
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 73
+  },
+  {
+   "type": "timeseries",
+   "title": "Arka uc baglantilari (aktif ve bosta)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "mmv_ha_pgb_yazma_sunucu_aktif{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}} yazma aktif",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "mmv_ha_pgb_okuma_sunucu_aktif{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}} okuma aktif",
+     "instant": false,
+     "range": true,
+     "refId": "B"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "mmv_ha_pgb_yazma_sunucu_bosta{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}} yazma bosta",
+     "instant": false,
+     "range": true,
+     "refId": "C"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "mmv_ha_pgb_okuma_sunucu_bosta{kume=\"$kume\"}",
+     "legendFormat": "{{dugum}} okuma bosta",
+     "instant": false,
+     "range": true,
+     "refId": "D"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 130
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 74
+  },
+  {
+   "type": "timeseries",
+   "title": "Doluluk (istemci siniri ve arka uc siniri)",
+   "description": "istemci: bagli istemci / max_client_conn; arka uc: en dolu veritabaninin baglantisi / max_db_connections",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "mmv_ha_pgb_yazma_istemci_doluluk_binde{kume=\"$kume\"} / 1000",
+     "legendFormat": "{{dugum}} yazma istemci",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "mmv_ha_pgb_okuma_istemci_doluluk_binde{kume=\"$kume\"} / 1000",
+     "legendFormat": "{{dugum}} okuma istemci",
+     "instant": false,
+     "range": true,
+     "refId": "B"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "mmv_ha_pgb_yazma_db_doluluk_binde{kume=\"$kume\"} / 1000",
+     "legendFormat": "{{dugum}} yazma arka uc",
+     "instant": false,
+     "range": true,
+     "refId": "C"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "mmv_ha_pgb_okuma_db_doluluk_binde{kume=\"$kume\"} / 1000",
+     "legendFormat": "{{dugum}} okuma arka uc",
+     "instant": false,
+     "range": true,
+     "refId": "D"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 130
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 75
+  },
+  {
+   "type": "timeseries",
+   "title": "Islem ve sorgu hizi (saniyede)",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(mmv_ha_pgb_yazma_toplam_islem{kume=\"$kume\"}[5m])",
+     "legendFormat": "{{dugum}} yazma islem",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(mmv_ha_pgb_okuma_toplam_islem{kume=\"$kume\"}[5m])",
+     "legendFormat": "{{dugum}} okuma islem",
+     "instant": false,
+     "range": true,
+     "refId": "B"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(mmv_ha_pgb_yazma_toplam_sorgu{kume=\"$kume\"}[5m])",
+     "legendFormat": "{{dugum}} yazma sorgu",
+     "instant": false,
+     "range": true,
+     "refId": "C"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(mmv_ha_pgb_okuma_toplam_sorgu{kume=\"$kume\"}[5m])",
+     "legendFormat": "{{dugum}} okuma sorgu",
+     "instant": false,
+     "range": true,
+     "refId": "D"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 138
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 76
+  },
+  {
+   "type": "timeseries",
+   "title": "Ortalama havuz beklemesi (islem basina)",
+   "description": "Istemcinin arka uc baglantisi icin bekledigi ortalama sure",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(mmv_ha_pgb_yazma_toplam_bekleme_us{kume=\"$kume\"}[5m]) / (rate(mmv_ha_pgb_yazma_toplam_islem{kume=\"$kume\"}[5m]) > 0) / 1000",
+     "legendFormat": "{{dugum}} yazma",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(mmv_ha_pgb_okuma_toplam_bekleme_us{kume=\"$kume\"}[5m]) / (rate(mmv_ha_pgb_okuma_toplam_islem{kume=\"$kume\"}[5m]) > 0) / 1000",
+     "legendFormat": "{{dugum}} okuma",
+     "instant": false,
+     "range": true,
+     "refId": "B"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 138
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ms",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 77
+  },
+  {
+   "type": "timeseries",
+   "title": "Ortalama islem suresi",
+   "description": "",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "__DS_UID__"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(mmv_ha_pgb_yazma_toplam_islem_us{kume=\"$kume\"}[5m]) / (rate(mmv_ha_pgb_yazma_toplam_islem{kume=\"$kume\"}[5m]) > 0) / 1000",
+     "legendFormat": "{{dugum}} yazma",
+     "instant": false,
+     "range": true,
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "__DS_UID__"
+     },
+     "editorMode": "code",
+     "expr": "rate(mmv_ha_pgb_okuma_toplam_islem_us{kume=\"$kume\"}[5m]) / (rate(mmv_ha_pgb_okuma_toplam_islem{kume=\"$kume\"}[5m]) > 0) / 1000",
+     "legendFormat": "{{dugum}} okuma",
+     "instant": false,
+     "range": true,
+     "refId": "B"
+    }
+   ],
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 138
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ms",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 78
+  }
+ ]
+}

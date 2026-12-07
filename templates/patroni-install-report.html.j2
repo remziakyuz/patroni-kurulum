@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<title>Patroni Kurulum Raporu — {{ _report_ts }}</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Segoe UI',Arial,sans-serif;font-size:14px;background:#f0f2f5;color:#222}
+header{background:linear-gradient(135deg,#1a2940 0%,#0d4f8c 100%);color:#fff;padding:24px 40px;display:flex;align-items:center;justify-content:space-between}
+header h1{font-size:20px;font-weight:600}
+header h1 span{display:block;font-size:12px;font-weight:400;opacity:.75;margin-top:4px}
+.header-meta{text-align:right;font-size:12px;opacity:.85;line-height:1.9}
+.container{max-width:1200px;margin:0 auto;padding:24px 20px}
+.cards{display:grid;grid-template-columns:repeat(5,1fr);gap:14px;margin-bottom:22px}
+.card{background:#fff;border-radius:8px;padding:18px;box-shadow:0 1px 4px rgba(0,0,0,.08);text-align:center;border-top:4px solid #ddd}
+.card.blue{border-top-color:#3a7bd5}.card.green{border-top-color:#28a745}.card.orange{border-top-color:#fd7e14}.card.red{border-top-color:#dc3545}.card.purple{border-top-color:#6f42c1}
+.card-val{font-size:28px;font-weight:700;line-height:1.2}
+.card.blue .card-val{color:#3a7bd5}.card.green .card-val{color:#28a745}.card.orange .card-val{color:#fd7e14}.card.red .card-val{color:#dc3545}.card.purple .card-val{color:#6f42c1}
+.card-label{font-size:11px;color:#666;margin-top:5px;font-weight:500;text-transform:uppercase;letter-spacing:.5px}
+.section{background:#fff;border-radius:8px;box-shadow:0 1px 4px rgba(0,0,0,.08);margin-bottom:20px;overflow:hidden}
+.section-header{background:#f7f9fc;border-bottom:2px solid #e2e8f0;padding:12px 20px;display:flex;align-items:center;gap:8px}
+.section-header h2{font-size:14px;font-weight:600;color:#1a2940}
+.section-body{padding:18px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{background:#1a2940;color:#fff;padding:9px 12px;text-align:left;font-size:12px;font-weight:600}
+td{padding:8px 12px;border-bottom:1px solid #eef0f3;vertical-align:top}
+tr:nth-child(even) td{background:#fafbfc}
+tr:hover td{background:#f0f4ff}
+.badge{display:inline-block;padding:3px 9px;border-radius:10px;font-size:11px;font-weight:700}
+.badge.ok{background:#d4edda;color:#155724}.badge.warn{background:#fff3cd;color:#856404}
+.badge.err{background:#f8d7da;color:#721c24}.badge.info{background:#d1ecf1;color:#0c5460}
+.badge.primary{background:#cce5ff;color:#004085}.badge.replica{background:#e2e3e5;color:#383d41}
+pre{background:#1a1a2e;color:#e0e0e0;padding:14px;border-radius:6px;font-size:11px;line-height:1.6;overflow-x:auto;white-space:pre-wrap;word-break:break-all;max-height:320px;overflow-y:auto}
+footer{text-align:center;color:#999;font-size:11px;padding:16px}
+.three-col{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+.two-col{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.node-card{background:#fff;border-radius:8px;box-shadow:0 1px 4px rgba(0,0,0,.08);overflow:hidden}
+.node-card .node-header{padding:10px 16px;font-weight:600;font-size:13px;display:flex;align-items:center;justify-content:space-between}
+.node-card .node-body{padding:0 16px 12px}
+.node-primary .node-header{background:linear-gradient(135deg,#155724,#1e7e34);color:#fff}
+.node-replica .node-header{background:linear-gradient(135deg,#2c3e50,#3d5166);color:#fff}
+.node-body pre{margin-top:8px;font-size:10.5px;max-height:260px}
+.topo-table td:first-child{font-weight:600;color:#1a2940;width:160px}
+.checklist-section{padding:18px}
+.checklist-section h3{font-size:13px;font-weight:700;color:#1a2940;margin:16px 0 8px;border-left:3px solid #3a7bd5;padding-left:8px}
+.checklist-section h3:first-child{margin-top:0}
+.checklist-section ol{padding-left:20px}
+.checklist-section ol li{margin-bottom:6px;line-height:1.6;font-size:13px}
+.checklist-section code{background:#f1f3f5;padding:1px 5px;border-radius:3px;font-size:12px;font-family:monospace}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>&#128202; Patroni HA Kümesi — Kurulum Raporu
+      <span>Küme: {{ patroni_scope }} &nbsp;|&nbsp; PostgreSQL {{ postgres_version }} &nbsp;|&nbsp; etcd DCS</span>
+    </h1>
+  </div>
+  <div class="header-meta">
+    <div><strong>Tarih:</strong> {{ _report_ts }}</div>
+    <div><strong>Küme:</strong> {{ patroni_scope }}</div>
+    <div><strong>PG Sürüm:</strong> {{ postgres_version }}</div>
+    <div><strong>WAL Diski:</strong> {{ 'Ayrı (/var/lib/pgwal)' if separate_wal else 'PGDATA içinde' }}</div>
+  </div>
+</header>
+
+<div class="container">
+
+{# ── Durum kartları ──────────────────────────────────────────────────────── #}
+{# Sayım patronictl JSON çıktısından yapılır: rol adları sürüme göre değişir
+   (Replica / Sync Standby / Quorum Standby) — regex bu yüzden güvenilmezdi.
+   JSON boşsa (yakınsama kapısı hiç çıktı alamadıysa) regex'e düşülür. #}
+{% if _cluster_json | length > 0 %}
+{% set leader_count = _cluster_json | selectattr('Role', 'equalto', 'Leader') | list | length %}
+{% set replica_count = _cluster_json | rejectattr('Role', 'equalto', 'Leader')
+                       | selectattr('State', 'in', ['running', 'streaming']) | list | length %}
+{% else %}
+{% set leader_count = _patronictl_out | regex_findall('Leader') | length %}
+{% set replica_count = _patronictl_out | regex_findall('Replica|Standby') | length %}
+{% endif %}
+{% set etcd_ok = _etcd_health_out | regex_findall('is healthy') | length %}
+{% set etcd_total = nodes | length %}
+{% set pg_short = _pg_ver | regex_search('PostgreSQL ([0-9.]+)', '\\1') %}
+
+{% if not (_converged | bool) %}
+<div style="background:#f8d7da;color:#721c24;border:1px solid #f5c6cb;border-radius:8px;padding:14px 18px;margin-bottom:18px;font-weight:600">
+  &#9888; UYARI: Küme, rapor üretilmeden önce beklenen sürede (10 dk) yakınsamadı —
+  aşağıdaki tablolar geçici durumu gösteriyor olabilir. Güncel durum için:
+  <code>patronictl -c /etc/patroni/patroni.yml list</code>
+</div>
+{% endif %}
+
+<div class="cards">
+  <div class="card {{ 'green' if leader_count == 1 else 'red' }}">
+    <div class="card-val">{{ '&#10003;' if leader_count == 1 else '&#10007;' }}</div>
+    <div class="card-label">Leader Durumu</div>
+  </div>
+  <div class="card {{ 'green' if replica_count == (nodes | length - 1) else 'warn' }}">
+    <div class="card-val">{{ replica_count }}/{{ nodes | length - 1 }}</div>
+    <div class="card-label">Aktif Replica</div>
+  </div>
+  <div class="card {{ 'green' if etcd_ok == etcd_total else 'red' }}">
+    <div class="card-val">{{ etcd_ok }}/{{ etcd_total }}</div>
+    <div class="card-label">etcd Sağlıklı</div>
+  </div>
+  <div class="card blue">
+    <div class="card-val">{{ nodes | length }}</div>
+    <div class="card-label">Toplam Düğüm</div>
+  </div>
+  <div class="card purple">
+    <div class="card-val">{{ pg_short[0] if pg_short else postgres_version }}</div>
+    <div class="card-label">PostgreSQL</div>
+  </div>
+</div>
+
+{# ── Küme topolojisi ─────────────────────────────────────────────────────── #}
+<div class="section">
+  <div class="section-header"><h2>&#127757; Küme Topolojisi</h2></div>
+  <div class="section-body">
+    <table class="topo-table">
+      <tr><td>Küme Adı</td><td>{{ patroni_scope }}</td></tr>
+      <tr><td>PostgreSQL</td><td>{{ _pg_ver | trim }}</td></tr>
+      <tr><td>DCS</td><td>etcd ({{ nodes | length }} üye, cluster ağı: {{ networks.cluster.subnet }}/{{ networks.cluster.prefix }})</td></tr>
+      <tr><td>WAL Diski</td><td>{{ 'Ayrı disk (/var/lib/pgwal)' if separate_wal else 'PGDATA içinde' }}</td></tr>
+      <tr><td>Düğümler</td>
+        <td>
+{% for n in nodes %}
+          <code>{{ n.name }}</code> &nbsp; pub=<code>{{ n.public_ip }}</code> &nbsp; cluster=<code>{{ n.cluster_ip }}</code><br>
+{% endfor %}
+        </td>
+      </tr>
+    </table>
+  </div>
+</div>
+
+{# ── patronictl list ─────────────────────────────────────────────────────── #}
+<div class="section">
+  <div class="section-header"><h2>&#9881; PostgreSQL Kümesi (patronictl list)</h2></div>
+  <div class="section-body">
+    {% if _converged | bool %}
+    <p style="margin-bottom:10px"><span class="badge ok">YAKINSAMA TAMAM</span>
+      Tüm üyeler running/streaming, tek leader —
+      {{ _converge_attempts }}. denemede doğrulandı (kontrol aralığı 10 sn).</p>
+    {% else %}
+    <p style="margin-bottom:10px"><span class="badge err">YAKINSAMADI</span>
+      Aşağıdaki tablo geçici durumu gösteriyor olabilir.</p>
+    {% endif %}
+    <pre>{{ _patronictl_out }}</pre>
+  </div>
+</div>
+
+{# ── etcd sağlık + üye listesi ───────────────────────────────────────────── #}
+<div class="two-col" style="margin-bottom:20px">
+  <div class="section" style="margin:0">
+    <div class="section-header"><h2>&#9989; etcd DCS Sağlık</h2></div>
+    <div class="section-body">
+{% for line in _etcd_health_out.splitlines() %}
+{% if line | trim != '' and not line | trim | regex_search('^\\{') %}
+      <div style="padding:4px 0;font-size:13px">
+{% if 'is healthy' in line %}
+        <span class="badge ok">SAĞLIKLI</span>
+{% elif 'is unhealthy' in line or 'failed' in line | lower %}
+        <span class="badge err">SORUNLU</span>
+{% else %}
+        <span class="badge warn">BİLGİ</span>
+{% endif %}
+        &nbsp; {{ line | trim }}
+      </div>
+{% endif %}
+{% endfor %}
+    </div>
+  </div>
+  <div class="section" style="margin:0">
+    <div class="section-header"><h2>&#128101; etcd Üye Listesi</h2></div>
+    <div class="section-body">
+      <pre>{{ _etcd_members_out | regex_replace('(?m)^\\{"level.*\\}\n?', '') | trim }}</pre>
+    </div>
+  </div>
+</div>
+
+{# ── Replikasyon durumu — primary düğümden veri al ───────────────────────── #}
+{% set repl_ns = namespace(lines=[], source='', found=false) %}
+{% for h in groups['patroni'] %}
+{% if not repl_ns.found and hostvars[h]._repl_stats.stdout | trim not in ['', '(replikasyon verisi alınamadı)'] %}
+{% set repl_ns.lines = hostvars[h]._repl_stats.stdout_lines %}
+{% set repl_ns.source = h %}
+{% set repl_ns.found = true %}
+{% endif %}
+{% endfor %}
+<div class="section">
+  <div class="section-header"><h2>&#128257; Replikasyon Durumu — pg_stat_replication{% if repl_ns.source %} (kaynak: {{ repl_ns.source }}){% endif %}</h2></div>
+  <div class="section-body" style="padding:0">
+    <table>
+      <tr><th>Replica</th><th>State</th><th>Write Lag</th><th>Replay Lag</th><th>Sync State</th></tr>
+{% set repl_found = namespace(count=0) %}
+{% for line in repl_ns.lines %}
+{% if line | trim != '' %}
+{% set cols = line.split('|') %}
+{% set repl_found.count = repl_found.count + 1 %}
+      <tr>
+        <td><code>{{ cols[0] | default('') | trim }}</code></td>
+        <td><span class="badge {{ 'ok' if (cols[1]|default('')|trim) == 'streaming' else 'warn' }}">{{ cols[1] | default('') | trim }}</span></td>
+        <td>{{ cols[2] | default('yok') | trim }}</td>
+        <td>{{ cols[3] | default('yok') | trim }}</td>
+        <td>{{ cols[4] | default('') | trim }}</td>
+      </tr>
+{% endif %}
+{% endfor %}
+{% if not repl_ns.found %}
+      <tr><td colspan="5" style="color:#888;text-align:center;padding:16px">Replikasyon verisi bulunamadı — lider düğümde aktif replikasyon yok</td></tr>
+{% endif %}
+    </table>
+  </div>
+</div>
+
+{# ── Düğüm durumları ─────────────────────────────────────────────────────── #}
+<div class="section">
+  <div class="section-header"><h2>&#128187; Düğüm Durumları</h2></div>
+  <div class="section-body">
+    <div class="three-col">
+{# N-node — hardcoded 3'lü liste yerine groups['patroni'] üzerinde döngü #}
+{% for h in groups['patroni'] %}
+{% set _nsobj = hostvars[h]._node_summary | default({}) %}
+{% set ns = _nsobj.stdout | default('') %}
+{% set is_leader = 'PRIMARY' in ns | upper %}
+      <div class="node-card {{ 'node-primary' if is_leader else 'node-replica' }}">
+        <div class="node-header">
+          <span>{{ h }}</span>
+          <span class="badge {{ 'primary' if is_leader else 'replica' }}">{{ 'PRIMARY' if is_leader else 'REPLICA' }}</span>
+        </div>
+        <div class="node-body">
+          <pre>{{ ns }}</pre>
+        </div>
+      </div>
+{% endfor %}
+    </div>
+  </div>
+</div>
+
+{# ── Kurulum sonrası kontrol listesi ─────────────────────────────────────── #}
+<div class="section">
+  <div class="section-header"><h2>&#128203; Kurulum Sonrası Yapılacaklar</h2></div>
+  <div class="checklist-section">
+
+    <h3>&#128196; Veritabanı Yöneticisi</h3>
+    <ol>
+      <li>PostgreSQL kullanıcı parolalarını değiştirin (<code>ALTER USER postgres PASSWORD '...'</code>) ve Vault'u güncelleyin: <code>ansible-vault edit group_vars/all/vault.yml</code></li>
+      <li>Uygulama için ayrı PostgreSQL kullanıcısı ve veritabanı oluşturun; HAProxy VM'lerinde PgBouncer <code>userlist.txt</code>'e ekleyin.</li>
+      <li><code>pg_hba.conf</code>'u uygulama subnet'iyle kısıtlayın: <code>patronictl -c /etc/patroni/patroni.yml edit-config</code></li>
+      <li>Yedekleme stratejisi kurun: pgBackRest (önerilir) veya pg_basebackup + WAL arşivleme.</li>
+      <li>Replikasyon gecikmesini izleyin: <code>SELECT client_addr, state, pg_size_pretty(sent_lsn - replay_lsn) AS lag FROM pg_stat_replication;</code></li>
+      <li>Düzenli failover testi yapın (ayda bir): <code>patronictl switchover {{ patroni_scope }}</code></li>
+      <li>PostgreSQL parametrelerini ortama göre ayarlayın (<code>shared_buffers</code>, <code>effective_cache_size</code>, <code>work_mem</code>).</li>
+    </ol>
+
+    <h3>&#128295; Sistem Yöneticisi</h3>
+    <ol start="8">
+      <li>Ansible Vault şifrelerini üretim değerleriyle güncelleyin. <code>.vault_pass</code> dosyasını <code>chmod 0400</code> yapın.</li>
+{% if infra_tls_enabled | bool %}
+      <li>TLS <strong>ETKİN</strong> (infra_ssl_tls=enable): etcd (mTLS), PostgreSQL (sunucu-TLS + replikasyon mTLS), Patroni REST (HTTPS) — dört katman uçtan uca şifreli. Ek işlem gerekmez.</li>
+{% else %}
+      <li>TLS'i etkinleştir: vars.yml → <code>infra_ssl_tls: enable</code>, sonra 01+02 playbook'unu yeniden çalıştır (tek anahtar, dört katman otomatik).</li>
+{% endif %}
+      <li>Log rotasyonu ve merkezi log: rsyslog/fluentd → ELK / Graylog / Loki.</li>
+      <li>İzleme kurun: Prometheus + <code>postgres_exporter</code> (9187) + <code>node_exporter</code> (9100). Alertmanager: replica lag &gt; 100MB, etcd quorum kaybı, leader yok, disk &gt; %80.</li>
+      <li>etcd snapshot cron'u otomatik kurulur (04:00). Manuel: <code>etcdctl snapshot save /backup/etcd-$(date +%F).db</code>; 14 günden eski snapshot'lar silinir.</li>
+      <li>Patroni TTL ve watchdog değerlerini ayarlayın: <code>ttl: 30</code>, <code>loop_wait: 10</code>, <code>retry_timeout: 10</code>.</li>
+      <li>Self-fencing testi yapın: leader'da Patroni'yi durdurun, yeni leader seçildiğini doğrulayın, eski leader'ı replica olarak geri getirin.</li>
+      <li>Yeni servisler için kaynak limitleri tanımlayın: <code>/etc/systemd/system/&lt;svc&gt;.service.d/limits.conf</code></li>
+      <li>Disaster recovery tatbikatı: etcd quorum kaybı, tam cluster çöküşü, split-brain senaryolarını test edin (6 ayda bir).</li>
+    </ol>
+
+  </div>
+</div>
+
+</div>
+<footer>
+  Patroni HA Kurulum Raporu &nbsp;|&nbsp; {{ _report_ts }} &nbsp;|&nbsp;
+  Küme: {{ patroni_scope }} &nbsp;|&nbsp; PostgreSQL {{ postgres_version }}
+</footer>
+</body>
+</html>

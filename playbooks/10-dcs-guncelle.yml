@@ -1,0 +1,549 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  10-dcs-guncelle.yml — Çalışan kümenin DCS yapılandırma yakınsaması
+#
+#  SORUN: patroni.yml'deki bootstrap.dcs bölümü YALNIZCA İLK bootstrap'ta
+#  DCS'e yazılır. Sonradan vars.yml/auto_tune değişiklikleri 01-patroni.yml
+#  ile yeniden koşulsa bile ÇALIŞAN kümenin DCS config'ine YANSIMAZ
+#  (örnek: vars.yml checkpoint_timeout=20min iken DCS'te 15min,
+#  effective_io_concurrency 1000 iken 200 duruyordu — sessiz drift).
+#
+#  BU PLAYBOOK: istenen durumu (vars.yml + auto_tune → patroni.yml şablonu)
+#  çalışan kümenin DCS config'iyle karşılaştırır ve farkları
+#  'patronictl edit-config --apply' (merge/patch; kaynak: patroni/ctl.py
+#  apply_yaml_file → patch_config) ile uygular.
+#
+#  GÜVENLİK MODELİ (patroni-iyilestirme-uygula.sh deseninden uyarlandı):
+#    - Varsayılan DRY-RUN: hiçbir şey değiştirilmez, yalnız fark gösterilir.
+#    - Uygulamadan önce küme sağlığı doğrulanır (1 leader + tüm üyeler
+#      running/streaming; lag'i bilinmeyen replika UYARI üretir).
+#    - Uygulamadan önce mevcut DCS config controller'a yedeklenir
+#      (logs/dcs-yedek/). Geri alma: yedekten ilgili değerleri geri patch'leyin.
+#    - Yalnızca İSTENEN anahtarlar patch'lenir; DCS'te olup şablonda olmayan
+#      (operatörün elle eklediği) anahtarlara DOKUNULMAZ.
+#    - RESTART gerektiren parametreler pg_settings.context='postmaster'
+#      sorgusuyla CANLI tespit edilir (elle liste değil); değişiklik
+#      listesinde [RESTART] olarak işaretlenir.
+#    - RESTART gereken değişiklikler sonrası pending-restart üyeler sırayla
+#      (replikalar önce, leader EN SON) yeniden başlatılır — 08-backup.yml'deki
+#      desenle aynı. Kapatmak için: -e dcs_rolling_restart=false
+#      (bakım penceresinde elle: patronictl restart <scope> --pending)
+#
+#  Kullanım:
+#    ansible-playbook playbooks/10-dcs-guncelle.yml                # DRY-RUN
+#    ansible-playbook playbooks/10-dcs-guncelle.yml -e dcs_apply=true
+#    ansible-playbook playbooks/10-dcs-guncelle.yml -e dcs_apply=true \
+#        -e dcs_rolling_restart=false      # restart'ı bakım penceresine bırak
+#
+#  patroni-infra-kur.yml bu playbook'u 08-backup'tan sonra DRY-RUN olarak
+#  içerir (tag: dcs): sıfırdan kurulumda "Değişiklik yok" çıktısı, kurulum
+#  tutarlılık KANITIDIR. Master koşuda uygulamak için: -e dcs_apply=true
+#
+#  NOT: Arşivleme AÇ/KAPAT modu değişimi için 08-backup.yml kullanın (repo
+#  kapısı + stanza akışı oradadır); bu playbook arşiv parametrelerini yalnız
+#  mevcut modla tutarlı biçimde yakınsar.
+# =====================================================================
+
+# --- 0) Ön kontrol ----------------------------------------------------
+# AIDE onaylı değişiklik aralığının başı (yalnız denetleyicide değişken)
+- name: AIDE onaylı değişiklik aralığı başlangıcı
+  ansible.builtin.import_playbook: ortak/aide-onay-baslangic.yml
+
+- name: Ön kontroller
+  hosts: patroni
+  gather_facts: false
+  tags: [always]
+  tasks:
+    - name: SSH erişimini doğrula
+      ansible.builtin.ping:
+
+    - name: Patroni kurulu olmalı
+      ansible.builtin.stat:
+        path: /etc/patroni/patroni.yml
+      register: _patroni_cfg
+
+    - name: Patroni kurulmamış — durdur
+      ansible.builtin.fail:
+        msg: >-
+          /etc/patroni/patroni.yml yok — önce 01-patroni.yml koşulmalı.
+          Bu playbook yalnızca ÇALIŞAN kümenin DCS config'ini günceller.
+      when: not _patroni_cfg.stat.exists
+
+# --- 1) Donanım bazlı hesap (01-patroni.yml ile birebir aynı) ---------
+#  İstenen durum auto_tune çıktısıyla üretilmek ZORUNDA; yoksa şablon
+#  vars.yml fallback değerleriyle render edilir ve yanlış fark çıkar.
+- name: Donanım bazlı otomatik tuning — PostgreSQL parametreleri
+  hosts: patroni
+  become: false
+  gather_facts: true
+  tags: [always, auto_tune]
+  roles:
+    - auto_tune
+
+# --- 2) DCS yapılandırma yakınsaması ----------------------------------
+- name: DCS yapılandırmasını istenen durumla yakınsa
+  hosts: patroni
+  become: false
+  gather_facts: false
+  vars:
+    dcs_apply: false            # -e dcs_apply=true → gerçekten uygula
+    dcs_rolling_restart: true   # RESTART parametreleri sonrası otomatik rolling restart
+    dcs_force: false            # sağlıksız kümede bile devam (ÖNERİLMEZ)
+    dcs_backup_dir: "{{ proje_kok }}/logs/dcs-yedek"
+    # Boyut (MB/GB) değerlerinde bu yüzdenin ALTINDAKİ farklar yok sayılır.
+    # Neden: auto_tune, RAM/df fact'lerinden türetir; MemTotal reboot'lar
+    # arasında birkaç MB oynar (crashkernel/kernel rezervi) → 2420MB↔2421MB
+    # gibi formül gürültüsü anlamsız bir shared_buffers RESTART'ı önerirdi.
+    # Gerçek tuning değişiklikleri (>%1) her zaman raporlanır.
+    # 0 = tolerans kapalı (birebir kıyas).
+    dcs_size_tolerance_pct: 1
+  tasks:
+    # ── KURAL ÖNCE, RENDER SONRA ─────────────────────────────────────
+    # Kural denetimi patroni.yml render'ından SONRA koşsaydı, ihlalli
+    # değer (ör. -e patroni_ttl=10) dosyaya YAZILIR, koşu sonra dururdu
+    # (bootstrap.dcs kirlenir; çalışan DCS etkilenmez). Denetim bu yüzden
+    # DEĞİŞKENLER üzerinde ve render'dan ÖNCE koşar — ihlalde hiçbir
+    # dosyaya dokunulmaz.
+    - name: "DCS zamanlama kuralı (değişkenler): loop_wait + 2×retry ≤ ttl"
+      ansible.builtin.assert:
+        that:
+          - (patroni_loop_wait | int) + 2 * (patroni_retry_timeout | int)
+            <= (patroni_ttl | int)
+        fail_msg: >-
+          KURAL İHLALİ — vars.yml değerleri Patroni kuralını bozuyor:
+          loop_wait={{ patroni_loop_wait }} + 2×retry_timeout={{ patroni_retry_timeout }}
+          > ttl={{ patroni_ttl }}. patroni.yml YAZILMADI, uygulama DURDURULDU.
+        success_msg: >-
+          Kural OK (değişkenler): {{ patroni_loop_wait }} + 2×{{ patroni_retry_timeout }}
+          = {{ (patroni_loop_wait | int) + 2 * (patroni_retry_timeout | int) }}
+          ≤ ttl={{ patroni_ttl }} → gözcü süresi {{ (patroni_ttl | int) - 5 }} sn
+      run_once: true
+
+    # patroni.yml her düğümde güncel şablonla render edilir (yerel dosya da
+    # drift'lemesin); değişiklik SIGHUP reload'la kesintisiz uygulanır.
+    - name: patroni.yml güncelle (istenen durumun kaynağı)
+      ansible.builtin.template:
+        src: "{{ proje_kok }}/roles/patroni/templates/patroni.yml.j2"
+        dest: /etc/patroni/patroni.yml
+        owner: postgres
+        group: postgres
+        mode: "0600"
+      no_log: true              # süper/replikasyon parolaları içerir
+      register: _patroni_yml
+
+    # Handler DEĞİL: handler play sonunda koşar; reload, aşağıdaki DCS
+    # işlemlerinden ÖNCE tamamlanmak zorunda (bilinçli sıralama).
+    - name: Patroni yapılandırmasını yeniden yükle (SIGHUP — kesintisiz)  # noqa: no-handler
+      ansible.builtin.command: >-
+        patronictl -c /etc/patroni/patroni.yml reload {{ patroni_scope }}
+        {{ node_name }} --force
+      when: _patroni_yml.changed
+      changed_when: true
+
+    # ── Küme sağlığı ön kontrolü ─────────────────────────────────────
+    # Ders (patroni-iyilestirme-uygula.sh): kopuk replikalarda lag sayı
+    # değil "unknown" string'i gelir — sayısal karşılaştırmaya sokulmaz.
+    - name: Küme sağlığını doğrula (1 leader + tüm üyeler running/streaming)
+      ansible.builtin.shell: |
+        set -o pipefail
+        python3 - <<'PYEOF'
+        import json, subprocess, sys
+
+        ZORLA = {{ '1' if dcs_force | bool else '0' }}
+        uyeler = json.loads(subprocess.run(
+            ['patronictl', '-c', '/etc/patroni/patroni.yml',
+             'list', '--format', 'json'],
+            capture_output=True, text=True, check=True).stdout)
+        lider = [u for u in uyeler if u.get('Role') == 'Leader']
+        bozuk = [u['Member'] for u in uyeler
+                 if u.get('State') not in ('running', 'streaming')]
+        # Ders 1: kopuk replikada lag alanina sayi yerine "unknown" gelir;
+        # int olmayan lag sayisal karsilastirmaya sokulmaz (TypeError).
+        # Ders 2: alan adi surume gore degisir — quorum modda "Replay Lag",
+        # klasik modda "Lag in MB" (canli JSON ciktisiyla dogrulandi).
+        def lag(u):
+            return u.get('Replay Lag', u.get('Lag in MB'))
+        belirsiz = [u['Member'] for u in uyeler
+                    if u.get('Role') != 'Leader'
+                    and not isinstance(lag(u), int)]
+        for u in uyeler:
+            print(f"  {u['Member']:24} {u.get('Role',''):16} "
+                  f"{u.get('State',''):10} lag={lag(u) if lag(u) is not None else '-'}")
+        hata = []
+        if len(lider) != 1:
+            hata.append(f"tam 1 leader bekleniyordu, {len(lider)} bulundu")
+        if bozuk:
+            hata.append(f"sağlıksız üye(ler): {bozuk}")
+        if belirsiz:
+            print(f"UYARI: lag değeri bilinmeyen replika(lar): {belirsiz} "
+                  "(replikasyon kopuk olabilir)", file=sys.stderr)
+        if hata:
+            print(('UYARI (dcs_force=true ile devam): ' if ZORLA else 'HATA: ')
+                  + '; '.join(hata), file=sys.stderr)
+            sys.exit(0 if ZORLA else 2)
+        print(f"  Küme sağlıklı: 1 leader + {len(uyeler) - 1} replika.")
+        PYEOF
+      register: _saglik
+      changed_when: false
+      run_once: true
+
+    - name: Küme durumu
+      ansible.builtin.debug:
+        msg: "{{ _saglik.stdout_lines + (_saglik.stderr_lines | default([])) }}"
+      run_once: true
+
+    # ── İstenen ve mevcut durumu oku ─────────────────────────────────
+    - name: İstenen durumu oku (patroni.yml → bootstrap.dcs)
+      ansible.builtin.slurp:
+        src: /etc/patroni/patroni.yml
+      register: _yml_raw
+      no_log: true              # dosya bütünüyle okunur; parola içerir
+      run_once: true
+
+    - name: bootstrap.dcs bölümünü ayıkla (parola içermez)
+      ansible.builtin.set_fact:
+        _istenen_dcs: "{{ (_yml_raw.content | b64decode | from_yaml).bootstrap.dcs }}"
+      run_once: true
+
+    # ── DCS ZAMANLAMA KURALI ──────────────────────────────
+    # Patroni dinamik yapılandırma kuralı: loop_wait + 2×retry_timeout
+    # ≤ ttl. İhlalde Patroni kilidi yenileyemeden ttl dolabilir → gereksiz
+    # failover; ayrıca gözcü süresi (ttl - safety_margin) kuralın altına
+    # düşerse lider sıfırlanma riski artar. Kaynak playbook (olay incelemesi)
+    # ihlalde uygulamayı REDDEDER — aynı davranış burada da zorunludur.
+    - name: "DCS zamanlama kuralı (dosya): loop_wait + 2×retry_timeout ≤ ttl"
+      ansible.builtin.assert:
+        that:
+          - (_istenen_dcs.loop_wait | int) + 2 * (_istenen_dcs.retry_timeout | int)
+            <= (_istenen_dcs.ttl | int)
+        fail_msg: >-
+          KURAL İHLALİ — istenen DCS değerleri Patroni kuralını bozuyor:
+          loop_wait={{ _istenen_dcs.loop_wait }} +
+          2×retry_timeout={{ _istenen_dcs.retry_timeout }} >
+          ttl={{ _istenen_dcs.ttl }}. Uygulama DURDURULDU.
+          vars.yml → patroni_ttl / patroni_loop_wait / patroni_retry_timeout
+          değerlerini düzeltin.
+        success_msg: >-
+          Kural OK: {{ _istenen_dcs.loop_wait }} + 2×{{ _istenen_dcs.retry_timeout }}
+          = {{ (_istenen_dcs.loop_wait | int) + 2 * (_istenen_dcs.retry_timeout | int) }}
+          ≤ ttl={{ _istenen_dcs.ttl }} (gözcü süresi
+          {{ (_istenen_dcs.ttl | int) - 5 }} sn)
+      run_once: true
+      when:
+        - _istenen_dcs.ttl is defined
+        - _istenen_dcs.loop_wait is defined
+        - _istenen_dcs.retry_timeout is defined
+
+    - name: Mevcut DCS yapılandırmasını oku (patronictl show-config)
+      ansible.builtin.command: patronictl -c /etc/patroni/patroni.yml show-config
+      register: _dcs_show
+      changed_when: false
+      run_once: true
+
+    # RESTART gerektiren parametreler canlı tespit edilir (kaynak: pg_settings)
+    - name: Parametre bağlamlarını oku (pg_settings.context)
+      ansible.builtin.command: >-
+        su -s /bin/bash -c
+        "psql -XtAc \"SELECT name||'='||context FROM pg_settings\"" postgres
+      register: _pg_ctx
+      changed_when: false
+      run_once: true
+
+    # ── Farkları hesapla ─────────────────────────────────────────────
+    # Ders (patroni-iyilestirme-uygula.sh): bool→on/off normalizasyonu —
+    # bootstrap "on" yazar, patronictl YAML bool true saklar; ikisi AYNI
+    # değerdir (ör. DCS'teki wal_compression: true = eski "on" bootstrap'ı).
+    - name: İstenen ↔ mevcut farklarını hesapla
+      ansible.builtin.shell: |
+        set -o pipefail
+        python3 - <<'PYEOF'
+        import json, os
+        istenen = json.loads(os.environ["ISTENEN_JSON"])
+        mevcut  = json.loads(os.environ["MEVCUT_JSON"])
+        ctx = dict(s.split("=", 1) for s in
+                   os.environ["PG_CONTEXTS"].splitlines() if "=" in s)
+
+        def norm(v):
+            if isinstance(v, bool):
+                return "on" if v else "off"
+            s = str(v).strip()
+            try:
+                return repr(float(s))   # 45 ve 45.0 eşit sayılır
+            except ValueError:
+                return s
+
+        import re
+        TOLERANS = float(os.environ.get("BOYUT_TOLERANS_PCT") or 0)
+
+        def boyut_mb(v):
+            """'2420MB'/'8GB' gibi boyutları MB'a çevirir; boyut değilse None."""
+            m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(kB|MB|GB|TB)", str(v).strip())
+            if not m:
+                return None
+            carpan = {"kB": 1 / 1024.0, "MB": 1, "GB": 1024, "TB": 1048576}
+            return float(m.group(1)) * carpan[m.group(2)]
+
+        def tolerans_icinde(eski, yeni):
+            """Yalnız boyut-tipli değerlerde: fark yüzdesi tolerans altındaysa
+            formül gürültüsü say (int/str/bool değerlere UYGULANMAZ)."""
+            if TOLERANS <= 0:
+                return False
+            e, y = boyut_mb(eski), boyut_mb(yeni)
+            if e is None or y is None or e <= 0:
+                return False
+            return abs(e - y) / e * 100.0 <= TOLERANS
+
+        degisiklikler, patch = [], {}
+
+        def yerlestir(yol, deger):
+            d = patch
+            for p in yol[:-1]:
+                d = d.setdefault(p, {})
+            d[yol[-1]] = deger
+
+        def karsilastir(yol, eski, yeni, nasil):
+            if eski is not None and norm(eski) == norm(yeni):
+                return
+            if eski is not None and tolerans_icinde(eski, yeni):
+                return
+            yerlestir(yol, yeni)
+            degisiklikler.append({
+                "yol": ".".join(yol),
+                "eski": "(yok)" if eski is None else str(eski),
+                "yeni": str(yeni), "nasil": nasil})
+
+        for k in ("ttl", "loop_wait", "retry_timeout",
+                  "maximum_lag_on_failover", "synchronous_mode"):
+            if k in istenen:
+                karsilastir([k], mevcut.get(k), istenen[k], "aninda")
+
+        ipg = istenen.get("postgresql") or {}
+        mpg = mevcut.get("postgresql") or {}
+        for k in ("use_pg_rewind", "use_slots"):
+            if k in ipg:
+                karsilastir(["postgresql", k], mpg.get(k), ipg[k], "aninda")
+
+        iparam = ipg.get("parameters") or {}
+        mparam = mpg.get("parameters") or {}
+        for ad in sorted(iparam):
+            nasil = "RESTART" if ctx.get(ad) == "postmaster" else "reload"
+            karsilastir(["postgresql", "parameters", ad],
+                        mparam.get(ad), iparam[ad], nasil)
+
+        print(json.dumps({
+            "degisiklikler": degisiklikler,
+            "patch": patch,
+            "restart_var": any(d["nasil"] == "RESTART" for d in degisiklikler),
+            "tablo": [f"{d['yol']:52} {d['eski']:>22}  ->  "
+                      f"{d['yeni']:<22} [{d['nasil']}]"
+                      for d in degisiklikler],
+        }))
+        PYEOF
+      environment:
+        ISTENEN_JSON: "{{ _istenen_dcs | to_json }}"
+        MEVCUT_JSON: "{{ _dcs_show.stdout | from_yaml | to_json }}"
+        PG_CONTEXTS: "{{ _pg_ctx.stdout }}"
+        BOYUT_TOLERANS_PCT: "{{ dcs_size_tolerance_pct }}"
+      register: _fark_raw
+      changed_when: false
+      run_once: true
+
+    - name: Fark sonuçlarını ayrıştır
+      ansible.builtin.set_fact:
+        _fark: "{{ _fark_raw.stdout | from_json }}"
+      run_once: true
+
+    # Önceki (yarıda kalmış) bir uygulamadan bekleyen restart bayrağı
+    # kalmış olabilir — DCS uyumlu görünse bile yakınsama tamam DEĞİLDİR.
+    - name: Bekleyen restart bayraklarını oku
+      ansible.builtin.command: >-
+        patronictl -c /etc/patroni/patroni.yml list --format json
+      register: _list_json
+      changed_when: false
+      run_once: true
+
+    - name: Bekleyen üyeleri ayıkla
+      ansible.builtin.set_fact:
+        _bekleyen_uyeler: >-
+          {{ _list_json.stdout | from_json
+             | selectattr('Pending restart', 'defined')
+             | map(attribute='Member') | list }}
+      run_once: true
+
+    - name: "Değişiklik tablosu"
+      ansible.builtin.debug:
+        msg: >-
+          {{ (_fark.degisiklikler | length == 0)
+             | ternary(['Değişiklik yok — DCS istenen durumla zaten uyumlu.'],
+                       _fark.tablo) }}
+      run_once: true
+
+    - name: "DRY-RUN — hiçbir şey değiştirilmedi"
+      ansible.builtin.debug:
+        msg: >-
+          {{ _fark.degisiklikler | length }} değişiklik{{
+          (', ' ~ (_bekleyen_uyeler | length) ~
+           ' üyede bekleyen restart bayrağı') if _bekleyen_uyeler else '' }}
+          uygulanmayı bekliyor.
+          Uygulamak için: ansible-playbook playbooks/10-dcs-guncelle.yml
+          -e dcs_apply=true {{ '(RESTART işaretli parametreler rolling restart
+          gerektirir — varsayılan otomatik; kapatmak için
+          -e dcs_rolling_restart=false)' if _fark.restart_var else
+          '(tüm değişiklikler reload/anında — restart GEREKMEZ)' }}
+      run_once: true
+      when:
+        - not dcs_apply | bool
+        - (_fark.degisiklikler | length > 0) or (_bekleyen_uyeler | length > 0)
+
+    - name: Yapılacak iş yoksa veya dry-run ise burada bitir
+      ansible.builtin.meta: end_play
+      when: >-
+        (not dcs_apply | bool)
+        or (_fark.degisiklikler | length == 0
+            and _bekleyen_uyeler | length == 0)
+
+    # ── UYGULAMA (yalnızca -e dcs_apply=true) ────────────────────────
+    # DCS zaten uyumluysa (yalnız bayrak kaldıysa) patch adımları atlanır.
+    - name: DCS patch adımları
+      when: _fark.degisiklikler | length > 0
+      run_once: true
+      block:
+        - name: Yedek dizinini oluştur (controller)
+          ansible.builtin.file:
+            path: "{{ dcs_backup_dir }}"
+            state: directory
+            mode: "0755"
+          delegate_to: localhost
+
+        - name: Mevcut DCS config'i yedekle (controller)
+          ansible.builtin.copy:
+            content: "{{ _dcs_show.stdout }}\n"
+            dest: "{{ dcs_backup_dir }}/dcs-config-{{ ansible_date_time.date }}-{{ ansible_date_time.hour }}{{ ansible_date_time.minute }}{{ ansible_date_time.second }}.yml"
+            mode: "0644"
+          delegate_to: localhost
+
+        - name: Patch dosyasını düğüme yaz
+          ansible.builtin.copy:
+            content: "{{ _fark.patch | to_nice_json }}\n"
+            dest: /etc/patroni/dcs-guncelleme-patch.json
+            owner: postgres
+            group: postgres
+            mode: "0600"
+
+        # --apply = MERGE/patch (yalnız verilen anahtarlar değişir; kaynak:
+        # patroni/ctl.py apply_yaml_file → patch_config). JSON geçerli YAML.
+        - name: "DCS'e uygula (patronictl edit-config --apply)"
+          ansible.builtin.command: >-
+            patronictl -c /etc/patroni/patroni.yml edit-config
+            {{ patroni_scope }}
+            --force --apply /etc/patroni/dcs-guncelleme-patch.json
+          changed_when: true
+
+        - name: Patch dosyasını kaldır
+          ansible.builtin.file:
+            path: /etc/patroni/dcs-guncelleme-patch.json
+            state: absent
+
+    # ── RESTART gerektiren parametreler: rolling restart ─────────────
+    # Paylaşılan betik (08-backup.yml ile ortak): controldata-bağlı
+    # parametre DÜŞÜYORSA leader ÖNCE, yoksa replikalar önce/leader en
+    # son; üye başına 2 restart tavanı; hata sıfır-olmayan çıkış koduyla
+    # görünür. Ayrıntı: roles/patroni/files/patroni-rolling-restart.py
+    - name: Pending-restart üyeleri sırayla yeniden başlat (yakınsayana dek)
+      ansible.builtin.script:
+        cmd: >-
+          {{ proje_kok }}/roles/patroni/files/patroni-rolling-restart.py
+          --scope {{ patroni_scope }}
+          --devir-zaman-asimi {{ (patroni_timeout_stop_sec | int) + 60 }}
+          --zaman-asimi {{ 600 + (patroni_timeout_stop_sec | int) + 60 }}
+          {{ '--bayrak-bekle' if _fark.restart_var else '' }}
+      register: _rolling
+      run_once: true
+      changed_when: "'yeniden başlatılıyor' in _rolling.stdout or 'SWITCHOVER=' in _rolling.stdout"
+      when: dcs_rolling_restart | bool
+
+    - name: Rolling restart çıktısı
+      ansible.builtin.debug:
+        msg: "{{ _rolling.stdout_lines }}"
+      run_once: true
+      when: dcs_rolling_restart | bool
+
+    - name: "UYARI: rolling restart kapalı — bakım penceresinde elle uygulayın"
+      ansible.builtin.debug:
+        msg: >-
+          RESTART işaretli parametre(ler) DCS'e yazıldı; üyeler 'pending
+          restart' bayrağı taşıyor. Bakım penceresinde:
+          patronictl -c /etc/patroni/patroni.yml restart {{ patroni_scope }} --pending --force
+          (replikaları önce, leader'ı en son sırayla başlatın)
+      run_once: true
+      when:
+        - not dcs_rolling_restart | bool
+        - _fark.restart_var or (_bekleyen_uyeler | length > 0)
+
+    # ── Yakınsama KANITI ─────────────────────────────────────────────
+    - name: DCS config'i yeniden oku (doğrulama)
+      ansible.builtin.command: patronictl -c /etc/patroni/patroni.yml show-config
+      register: _dcs_show2
+      changed_when: false
+      run_once: true
+
+    - name: Uygulanan her patch değeri DCS'te doğrulanır
+      ansible.builtin.shell: |
+        set -o pipefail
+        python3 - <<'PYEOF'
+        import json, os, sys
+        patch  = json.loads(os.environ["PATCH_JSON"])
+        mevcut = json.loads(os.environ["MEVCUT_JSON"])
+
+        def norm(v):
+            if isinstance(v, bool):
+                return "on" if v else "off"
+            s = str(v).strip()
+            try:
+                return repr(float(s))
+            except ValueError:
+                return s
+
+        def duz(d, onek=()):
+            for k, v in d.items():
+                if isinstance(v, dict):
+                    yield from duz(v, onek + (k,))
+                else:
+                    yield onek + (k,), v
+
+        eksik = []
+        for yol, deger in duz(patch):
+            m = mevcut
+            for p in yol:
+                m = m.get(p) if isinstance(m, dict) else None
+            if m is None or norm(m) != norm(deger):
+                eksik.append(f"{'.'.join(yol)}: beklenen={deger!r} mevcut={m!r}")
+        if eksik:
+            sys.exit("DOGRULAMA HATASI - patch DCS icine yansimadi:\n  "
+                     + "\n  ".join(eksik))
+        print(f"Dogrulandi: {len(list(duz(patch)))} deger DCS icinde istenen durumda.")
+        PYEOF
+      environment:
+        PATCH_JSON: "{{ _fark.patch | to_json }}"
+        MEVCUT_JSON: "{{ _dcs_show2.stdout | from_yaml | to_json }}"
+      register: _dogrula
+      changed_when: false
+      run_once: true
+
+    - name: Sonuç
+      ansible.builtin.debug:
+        msg:
+          - "{{ _dogrula.stdout }}"
+          - "Yedek: {{ dcs_backup_dir }}/ altında (geri alma için)"
+          - "Doğrulama: patronictl -c /etc/patroni/patroni.yml show-config"
+      run_once: true
+
+# Bu playbook /etc ya da /usr altını değiştirir; gece AIDE taraması
+# tabanı bu işarete göre ek okuma yapmadan günceller (playbooks/ortak/aide-onay-isareti.yml).
+- name: AIDE onaylı değişiklik işareti
+  ansible.builtin.import_playbook: ortak/aide-onay-isareti.yml
+  vars:
+    aide_onay_hedef: patroni
+    aide_onay_kaynak: 10-dcs-guncelle

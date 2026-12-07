@@ -1,0 +1,17 @@
+module my-pmdaproc 1.0;
+
+require {
+	type acct_data_t;
+	type pcp_pmcd_t;
+	type kmod_exec_t;
+	class file read;
+	class capability sys_pacct;
+	class file getattr;
+}
+
+#============= pcp_pmcd_t ==============
+allow pcp_pmcd_t acct_data_t:file read;
+allow pcp_pmcd_t self:capability sys_pacct;
+allow pcp_pmcd_t kmod_exec_t:file getattr;
+
+

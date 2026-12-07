@@ -1,0 +1,409 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  preflight — Kurulum öncesi fail-fast doğrulama
+#
+#  Yanlış yapılandırmayı kurulumun ORTASINDA belirsiz bir hatayla değil,
+#  EN BAŞTA net bir mesajla yakalar. Yan etkisi yoktur (yalnızca okuma).
+#  Kapatmak için: -e preflight_enabled=false
+# =====================================================================
+
+- name: preflight devre dışı — atlanıyor
+  ansible.builtin.debug:
+    msg: "preflight_enabled=false — doğrulama atlandı."
+  when: not preflight_enabled | bool
+
+# Depo statik denetimi: AWX bir dalı çeker; o dalda tuzak varsa kurulum
+# 90 dakika sonra sessiz yanlış sonuçla biter. Saniyeler süren bu kontrol
+# koşumun EN BAŞINDA yapılır. Kapatma: -e preflight_tuzak_check=false
+- name: "Depo tuzak denetimi (kabuk tırnağı, delegasyon bağlamı, self-match)"
+  ansible.builtin.command: >-
+    python3 {{ proje_kok }}/tools/ansible-tuzak-denetle.py {{ proje_kok }}
+  register: _tuzak
+  changed_when: false
+  failed_when: _tuzak.rc != 0
+  delegate_to: localhost
+  run_once: true
+  check_mode: false
+  when:
+    - preflight_tuzak_check | default(true) | bool
+    - (proje_kok + '/tools/ansible-tuzak-denetle.py') is exists
+
+- name: Preflight doğrulamaları
+  when: preflight_enabled | bool
+  block:
+    # ══════════════════════════════════════════════════════════════
+    #  CONTROLLER ÖN KOŞULU — İLK KONTROL
+    #  Kök neden: envanterde localhost YOKSA (ya da AWX'te
+    #  devre dışıysa) Ansible ÖRTÜK localhost kullanır. Örtük localhost
+    #  HİÇBİR GRUPTA değildir → group_vars/all UYGULANMAZ ve magic
+    #  değişkenler (inventory_dir) tanımsızdır. Controller tarafında
+    #  koşan her play (preflight, yedekleme modu kararı, DCS farkı,
+    #  kurulum raporu, stack manifest) group_vars/all okur; bu durumda
+    #  kurulum SAATLER sonra, anlaşılmaz "undefined variable" hatalarıyla
+    #  düşer. Bu kontrol sorunu İLK SANİYEDE ve açık mesajla yakalar.
+    # ══════════════════════════════════════════════════════════════
+    - name: "Controller ön koşulu — localhost envanterde ve değişkenler görünür mü?"
+      ansible.builtin.assert:
+        that:
+          - "'localhost' in (groups['all'] | default([]))"
+          - patroni_scope is defined
+          - nodes is defined
+          - (proje_kok | default('')) | length > 0
+        fail_msg: >-
+          CONTROLLER ÖN KOŞULU KARŞILANMADI.
+          {{ "Envanterde 'localhost' tanımlı DEĞİL (ya da AWX'te devre dışı)."
+             if "'localhost' not in (groups['all'] | default([]))" else "" }}
+          Ansible bu durumda ÖRTÜK localhost kullanır; örtük localhost hiçbir
+          gruba ait olmadığı için group_vars/all UYGULANMAZ ve controller
+          tarafındaki tüm play'ler (preflight, yedekleme kararı, DCS farkı,
+          kurulum raporu, stack manifest) değişkenleri göremez.
+          YAPILACAK: inventory/infra.yml içindeki 'localhost' girdisini
+          koruyun (ansible_connection: local) ve AWX envanterinde host'u
+          ENABLED bırakın. Tespit: groups['all'] = {{ groups['all'] | default([]) }},
+          proje_kok = '{{ proje_kok | default('') }}'.
+        success_msg: >-
+          Controller ön koşulu OK (localhost envanterde, group_vars görünür,
+          proje kökü {{ proje_kok | default('?') }}).
+      run_once: true
+
+
+    # ── 1. Zorunlu değişkenler tanımlı ve boş değil ──────────────────
+    - name: Zorunlu değişkenler tanımlı mı?
+      ansible.builtin.assert:
+        that:
+          - vars[item] is defined
+          - vars[item] is not none
+          - (vars[item] | string | length) > 0
+        fail_msg: >-
+          Zorunlu değişken eksik/boş: '{{ item }}'.
+          inventory/group_vars/all/vars.yml içinde tanımlayın.
+        success_msg: "{{ item }} ✓"
+        quiet: true
+      loop: "{{ preflight_required_vars }}"
+
+    # ── 2. Node listesi tipi ve sayısı ───────────────────────────────
+    - name: nodes bir liste ve yeterli sayıda mı?
+      ansible.builtin.assert:
+        that:
+          - nodes is iterable
+          - nodes | length >= preflight_min_nodes
+        fail_msg: >-
+          'nodes' en az {{ preflight_min_nodes }} öğe içermeli
+          (şu an: {{ nodes | length | default(0) }}). etcd quorum için gereklidir.
+        success_msg: "nodes sayısı = {{ nodes | length }} ✓"
+        quiet: true
+
+    - name: Node sayısı tek mi? (etcd quorum)
+      ansible.builtin.assert:
+        that:
+          - (nodes | length) is odd
+        fail_msg: >-
+          Node sayısı ÇİFT ({{ nodes | length }}). etcd quorum için TEK sayı
+          (3, 5, 7...) kullanın; çift sayı fazladan tolerans getirmez ve
+          split-brain riskini artırır. Zorunluluğu kaldırmak için:
+          -e preflight_require_odd_nodes=false
+        success_msg: "Node sayısı tek ({{ nodes | length }}) ✓"
+        quiet: true
+      when: preflight_require_odd_nodes | bool
+
+    - name: Node sayısı çift — UYARI (zorunlu değil)
+      ansible.builtin.debug:
+        msg: >-
+          UYARI: Node sayısı çift ({{ nodes | length }}). etcd quorum için tek
+          sayı önerilir.
+      when:
+        - not preflight_require_odd_nodes | bool
+        - (nodes | length) is even
+
+    # ── 3. Envanter ↔ vars tutarlılığı ───────────────────────────────
+    - name: Envanter 'patroni' grubu ile nodes listesi tutarlı mı?
+      ansible.builtin.assert:
+        that:
+          - groups['patroni'] | default([]) | length == nodes | length
+        fail_msg: >-
+          Envanter 'patroni' grubu ({{ groups['patroni'] | default([]) | length }})
+          ile vars.yml 'nodes' ({{ nodes | length }}) sayısı UYUŞMUYOR.
+          İkisi de aynı düğüm kümesini tanımlamalı.
+        success_msg: "Envanter/nodes tutarlı ({{ nodes | length }}) ✓"
+        quiet: true
+      when: groups['patroni'] is defined
+
+    # ── 4. node alanları eksiksiz mi? ────────────────────────────────
+    - name: Her node için name/public_ip/cluster_ip tanımlı mı?
+      ansible.builtin.assert:
+        that:
+          - item.name is defined
+          - item.public_ip is defined
+          - item.cluster_ip is defined
+        fail_msg: "nodes[] öğesinde name/public_ip/cluster_ip eksik: {{ item }}"
+        quiet: true
+      loop: "{{ nodes }}"
+      loop_control:
+        label: "{{ item.name | default('?') }}"
+
+    # ── 4b. Üretim ortamı: lab kolaylıkları yasak ─────────────────────
+    # Lab'da bilinçli kabul: envanterde düz metin root parolası ve kapalı
+    # host key doğrulaması. Üretimde ikisi de kabul edilemez: parola depoda
+    # açık kalır; host key doğrulanmazsa ilk bağlantı ortadaki adama açıktır.
+    - name: Üretim — düz metin ansible_password ve host key denetimi
+      vars:
+        _parolali: >-
+          {{ groups['all'] | reject('equalto', 'localhost')
+             | map('extract', hostvars) | selectattr('ansible_password', 'defined')
+             | map(attribute='inventory_hostname') | list }}
+        _ssh_args: "{{ lookup('ansible.builtin.config', 'ssh_args', plugin_type='connection', plugin_name='ssh') }}"
+        _hkc: "{{ lookup('ansible.builtin.config', 'HOST_KEY_CHECKING') | bool }}"
+      ansible.builtin.assert:
+        that:
+          - _parolali | length == 0
+          - _hkc
+          - "'StrictHostKeyChecking=no' not in _ssh_args"
+          - "'UserKnownHostsFile=/dev/null' not in _ssh_args"
+        fail_msg: >-
+          kurulum_ortami=uretim fakat lab kolaylıkları açık:
+          ansible_password tanımlı düğümler={{ _parolali }} ·
+          host_key_checking={{ _hkc }} · ssh_args={{ _ssh_args }}.
+          Üretimde anahtarla bağlanın ve known_hosts kullanın
+          (ansible.cfg: host_key_checking = True, ssh_args'tan
+          StrictHostKeyChecking=no ve UserKnownHostsFile=/dev/null çıkarılır).
+        success_msg: "Üretim bağlantı güvenliği ✓"
+        quiet: true
+      when: (kurulum_ortami | default('lab')) == 'uretim'
+
+    # ── 5. Varsayılan parola tespiti (uyarı veya hata) ───────────────
+    - name: Kullanımdaki parolaları topla
+      ansible.builtin.set_fact:
+        preflight_used_passwords: >-
+          {{ [vault_repl_password | default(''),
+              vault_super_password | default(''),
+              vault_vbmc_password | default(''),
+              vault_keepalived_auth_pass | default(''),
+              vault_haproxy_stats_pass | default('')] }}
+      no_log: true
+
+    - name: Varsayılan parola kullanılıyor mu?
+      ansible.builtin.set_fact:
+        preflight_default_pw_found: >-
+          {{ preflight_used_passwords | reject('equalto', '')
+             | map('hash', 'sha256')
+             | select('in', preflight_known_default_password_hashes)
+             | list | length > 0 }}
+      no_log: true
+
+    - name: Varsayılan parola UYARISI
+      ansible.builtin.debug:
+        msg: >-
+          UYARI: inventory/group_vars/all/vault.yml içinde en az bir VARSAYILAN
+          (şablon) parola kullanılıyor. Üretime almadan önce değiştirin ve
+          'ansible-vault encrypt' ile şifreleyin. Zorunlu kılmak için:
+          -e preflight_default_password_action=fail
+      when:
+        - preflight_default_pw_found | bool
+        - preflight_default_password_action == "warn"
+
+    - name: Varsayılan parola — üretim modunda dur
+      ansible.builtin.fail:
+        msg: >-
+          Varsayılan (şablon) parola tespit edildi ve
+          preflight_default_password_action=fail (kurulum_ortami={{
+          kurulum_ortami | default('lab') }}). Üretim parolalarını DB ekibinden
+          alıp vault.yml'ye 'ansible-vault encrypt_string' ile yazın.
+      when:
+        - preflight_default_pw_found | bool
+        - preflight_default_password_action == "fail"
+
+# ── YEDEKLEME MODU TUTARLILIĞI (çift modlu kurulum) ─────────────────
+    # Mod, inventory'deki 'backup' grubuyla seçilir; -e backup_enabled=false
+    # geçici yazılım-seviyesi kapatmadır. Grup TANIMLI + mod ETKİN iken repo
+    # host'a erişilemiyorsa kurulum BAŞLAMADAN durulur: aksi halde küme
+    # archive_command'ı ölü repoya yönlenmiş kurulur → arşivlenemeyen WAL
+    # segmentleri pg_wal'da birikir (max_wal_size bekleyenleri SİLEMEZ)
+    # → zamanla disk dolar.
+    - name: Yedekleme modu — backup_enabled=true için backup grubu şart
+      ansible.builtin.assert:
+        that: (groups['backup'] | default([])) | length > 0
+        fail_msg: >-
+          backup_enabled=true ama inventory'de 'backup' grubu yok/boş.
+          Ya inventory/infra.yml'e backup grubunu ekleyin ya da bayrağı
+          geçmeyin (grup yokken otomatik false türetilir).
+      when: backup_enabled | default(false) | bool
+
+    - name: "Yedekleme repo host'u erişilebilir mi? (SSH {{ preflight_backup_ssh_port | default(22) }})"
+      ansible.builtin.wait_for:
+        host: "{{ hostvars[item].ansible_host | default(item) }}"
+        port: "{{ preflight_backup_ssh_port | default(22) }}"
+        timeout: 10
+      loop: "{{ groups['backup'] | default([]) }}"
+      when: backup_enabled | default(false) | bool
+      register: preflight_backup_reach
+      # wait_for hatası kriptiktir — rescue'suz anlamlı mesajla saralım
+      ignore_errors: true
+
+    - name: Yedekleme repo host'u ERİŞİLEMEZ — kurulum durduruldu
+      ansible.builtin.fail:
+        msg: >-
+          Yedekleme modu ETKİN (inventory'de backup grubu tanımlı) ama repo
+          host'a ulaşılamıyor: {{ preflight_backup_reach.results
+            | selectattr('failed', 'defined') | selectattr('failed')
+            | map(attribute='item') | join(', ') }}.
+          SEÇENEKLER: (1) VM'i açın/ağı düzeltin ve tekrar deneyin,
+          (2) yedeksiz kurulum için inventory'de backup grubunu
+          yorumlayın/silin (önerilen — tüm play'ler tutarlı atlar),
+          (3) host inventory'de kalacaksa: -e backup_enabled=false
+          [+ VM tamamen kapalıysa --limit 'all:!backup' ekleyin].
+      when:
+        - backup_enabled | default(false) | bool
+        - preflight_backup_reach.results | default([])
+          | selectattr('failed', 'defined') | selectattr('failed')
+          | list | length > 0
+
+# ── SEÇENEK 3: MERKEZİ YEDEKLEME (repo2) TAMLIK KONTROLÜ ────────────
+    # repo2 hibrittir (repo1 üzerine eklenir) ve karşı taraf hazır olmadan
+    # etkinleştirilirse istemciler erişilemeyen repoya arşiv kuyruklar —
+    # archive-async sayesinde küme çalışır ama kuyruk şişer. Tamlık burada,
+    # sıralama sorumluluğu operatörde (vars.yml BÖLÜM G'deki 3 adım).
+    - name: "repo2 (merkezi yedekleme) yapılandırma tamlığı"
+      ansible.builtin.assert:
+        that:
+          - backup_enabled | default(false) | bool
+          - pgbackrest_repo2_host | default('') | length > 0
+          - pgbackrest_repo2_host is match('^\d{1,3}(\.\d{1,3}){3}$')
+          - pgbackrest_repo2_host_cn | default('') | length > 0
+        fail_msg: >-
+          pgbackrest_repo2_enabled=true ama yapılandırma eksik/yanlış.
+          Gerekenler: (1) inventory'de backup grubu tanımlı olmalı (repo2
+          HİBRİTTİR — repo1/patroni-backup01 üzerine eklenir, onun yerine
+          geçmez), (2) pgbackrest_repo2_host IPv4 ADRESİ olmalı (firewalld
+          kuralı hostname kabul etmez; mevcut: '{{ pgbackrest_repo2_host
+          | default('') }}'), (3) pgbackrest_repo2_host_cn dolu olmalı
+          (merkezi sunucu sertifikasının CN'i — teslim paketi bu CN'e
+          sertifika üretir). Bkz. vars.yml BÖLÜM G / SEÇENEK 3.
+      when: pgbackrest_repo2_enabled | default(false) | bool
+
+    # ══════════════════════════════════════════════════════════════
+    #  YÜK DENGELEYİCİ (LB) DOĞRULAMALARI
+    #  Kök neden: preflight rolü patroni/yedekleme merkezliydi; LB
+    #  tarafından yalnız 'haproxy_vip ve keepalived_vrid tanımlı mı'
+    #  denetleniyordu. VIP yanlış alt ağda, VRID geçersiz ya da portlar
+    #  çakışık olsa kurulum saatler sonra, 02-haproxy'de düşerdi.
+    # ══════════════════════════════════════════════════════════════
+
+    # (1) LB grubu — yoksa kurulum LB'siz yapılır (bilinçli olabilir),
+    #     tek üye varsa VIP devri YOKTUR (uyarı; durdurmaz).
+    - name: "LB grubu — üye sayısı"
+      ansible.builtin.debug:
+        msg: >-
+          {{ 'BİLGİ: envanterde haproxy grubu yok/boş — yük dengeleyici
+             kurulmayacak (02-haproxy atlanır).'
+             if (groups['haproxy'] | default([]) | length) == 0
+             else ('UYARI: haproxy grubunda tek üye var
+                   (' ~ (groups['haproxy'] | join(', ')) ~ ') — keepalived
+                   kurulur ama VIP DEVRİ olmaz; LB tek arıza noktasıdır.'
+                   if (groups['haproxy'] | default([]) | length) == 1
+                   else 'LB grubu: ' ~ (groups['haproxy'] | join(', ')) ~ ' (VIP devri mümkün).') }}
+
+    # (2) VIP geçerli mi ve LB düğümleriyle AYNI ALT AĞDA mı?
+    #     Alt ağ karşılaştırması harici filtre/koleksiyon gerektirmeden
+    #     tamsayı bölmesiyle yapılır: blok = 2^(32-prefix); iki adres
+    #     aynı bloğa düşüyorsa aynı alt ağdadır (maskelemeye eşdeğer).
+    - name: "VIP — biçim ve alt ağ tutarlılığı"
+      ansible.builtin.assert:
+        that:
+          - haproxy_vip | regex_search('^([0-9]{1,3}\.){3}[0-9]{1,3}$')
+          - (haproxy_vip.split('.') | map('int') | select('>', 255) | list | length) == 0
+          - (haproxy_vip_prefix | int) >= 8
+          - (haproxy_vip_prefix | int) <= 30
+          - _lb_farkli_agda | length == 0
+        fail_msg: >-
+          VIP yapılandırması tutarsız. haproxy_vip={{ haproxy_vip }}/{{ haproxy_vip_prefix }}.
+          {{ 'Aynı alt ağda OLMAYAN LB düğümleri: ' ~ (_lb_farkli_agda | join(', '))
+             if _lb_farkli_agda | length > 0 else '' }}
+          VIP, LB düğümlerinin public adresleriyle aynı alt ağda olmalıdır;
+          aksi hâlde keepalived adresi atar ama istemciler erişemez.
+        success_msg: >-
+          VIP {{ haproxy_vip }}/{{ haproxy_vip_prefix }} geçerli ve LB
+          düğümleriyle aynı alt ağda.
+      vars:
+        _blok: "{{ 2 ** (32 - (haproxy_vip_prefix | int)) }}"
+        _vip_int: >-
+          {{ (haproxy_vip.split('.')[0] | int) * 16777216
+             + (haproxy_vip.split('.')[1] | int) * 65536
+             + (haproxy_vip.split('.')[2] | int) * 256
+             + (haproxy_vip.split('.')[3] | int) }}
+        _lb_farkli_agda: >-
+          {%- set out = [] -%}
+          {%- for h in (groups['haproxy'] | default([])) -%}
+          {%-   set a = (hostvars[h].ansible_host | default('')) -%}
+          {%-   if a | regex_search('^([0-9]{1,3}\.){3}[0-9]{1,3}$') -%}
+          {%-     set ai = (a.split('.')[0] | int) * 16777216
+                           + (a.split('.')[1] | int) * 65536
+                           + (a.split('.')[2] | int) * 256
+                           + (a.split('.')[3] | int) -%}
+          {%-     if (ai // (_blok | int)) != ((_vip_int | int) // (_blok | int)) -%}
+          {%-       set _ = out.append(h ~ ' (' ~ a ~ ')') -%}
+          {%-     endif -%}
+          {%-   endif -%}
+          {%- endfor -%}
+          {{ out }}
+      when: (groups['haproxy'] | default([]) | length) > 0
+
+    # (4) VRRP router id — geçerli aralık ve tamsayı
+    - name: "keepalived VRID — 1-255 aralığı"
+      ansible.builtin.assert:
+        that:
+          - keepalived_vrid | int | string == keepalived_vrid | string
+          - (keepalived_vrid | int) >= 1
+          - (keepalived_vrid | int) <= 255
+        fail_msg: >-
+          keepalived_vrid={{ keepalived_vrid }} geçersiz. VRRP router id
+          1-255 aralığında bir TAM SAYI olmalıdır. Ayrıca aynı L2 ağda
+          başka bir keepalived çifti AYNI VRID'yi kullanıyorsa VIP bölünür —
+          kurumsal ortamda VRID tahsisi kayıt altında olmalıdır.
+        success_msg: "keepalived VRID={{ keepalived_vrid }} geçerli."
+      when: (groups['haproxy'] | default([]) | length) > 0
+
+    # (5) VRRP parolası — protokol gereği İLK 8 KARAKTER etkilidir
+    - name: "keepalived VRRP parolası — tanımlı ve 8 karakter kuralı"
+      ansible.builtin.assert:
+        that:
+          - keepalived_auth_pass | default('') | length > 0
+        fail_msg: "keepalived_auth_pass boş — VRRP kimlik doğrulaması yapılandırılamaz."
+        success_msg: >-
+          VRRP parolası tanımlı ({{ keepalived_auth_pass | length }} karakter).
+          {{ 'BİLGİ: VRRP auth parolası protokolde İLK 8 KARAKTERE kesilir;
+             parolanın geri kalanı etkisizdir (iki düğümde aynı değişken
+             kullanıldığı için işlevsel sorun yoktur, ancak parola gücü
+             8 karakterle sınırlıdır).'
+             if (keepalived_auth_pass | length) > 8 else '' }}
+      when: (groups['haproxy'] | default([]) | length) > 0
+
+    # (6) LB üzerinde dinlenecek portlar benzersiz olmalı
+    - name: "LB port çakışması denetimi"
+      ansible.builtin.assert:
+        that:
+          - (_lb_portlar | length) == (_lb_portlar | unique | length)
+        fail_msg: >-
+          LB portlarında ÇAKIŞMA var: {{ _lb_portlar | join(', ') }}
+          (haproxy write/read/stats + pgbouncer write/read). Aynı düğümde
+          iki servis aynı portu dinleyemez; ikincisi başlamaz.
+        success_msg: "LB portları benzersiz: {{ _lb_portlar | join(', ') }}"
+      vars:
+        _lb_portlar:
+          - "{{ haproxy_write_port | int }}"
+          - "{{ haproxy_read_port | int }}"
+          - "{{ haproxy_stats_port | int }}"
+          - "{{ pgbouncer_write_port | int }}"
+          - "{{ pgbouncer_read_port | int }}"
+      when: (groups['haproxy'] | default([]) | length) > 0
+
+    - name: Preflight tamamlandı
+      ansible.builtin.debug:
+        msg: >-
+          ✓ Preflight doğrulamaları geçti ({{ nodes | length }} node
+          {{ '+ yedekleme: ' ~ (groups['backup'] | join(', '))
+             ~ (' + MERKEZİ repo2: ' ~ pgbackrest_repo2_host
+                if (pgbackrest_repo2_enabled | default(false) | bool) else '')
+             if (backup_enabled | default(false) | bool)
+             else '| yedekleme: KAPALI (backupsız kurulum)' }}).

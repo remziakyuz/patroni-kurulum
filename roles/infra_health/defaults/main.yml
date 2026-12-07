@@ -1,0 +1,66 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  infra_health rol değişkenleri
+#  Ortamınıza göre playbook'tan veya inventory'den override edin.
+# =====================================================================
+
+# ── Rapor ────────────────────────────────────────────────────────────
+health_report_dir: "{{ proje_rapor_dizin | default(proje_kok ~ '/reports') }}"
+health_log_dir:    "{{ proje_kok }}/logs"
+health_log_lines: 100          # Her log çıktısından alınacak satır sayısı
+health_since_hours: 24         # Log analizi geriye gidilecek süre (saat)
+
+# ── HAProxy ──────────────────────────────────────────────────────────
+health_haproxy_write_port: "{{ haproxy_write_port | default(5432) }}"
+health_haproxy_read_port:  "{{ haproxy_read_port  | default(5433) }}"
+health_haproxy_stats_port: "{{ haproxy_stats_port | default(7000) }}"
+
+# ── pgBouncer ─────────────────────────────────────────────────────────
+health_pgbouncer_write_port: "{{ pgbouncer_write_port | default(6432) }}"
+health_pgbouncer_read_port:  "{{ pgbouncer_read_port  | default(6433) }}"
+
+# ── Patroni / PostgreSQL ──────────────────────────────────────────────
+health_patroni_rest_port:  "{{ patroni_rest_port  | default(8008) }}"
+health_patroni_config:     /etc/patroni/patroni.yml
+health_postgres_port:      "{{ patroni_pg_port    | default(5432) }}"
+
+# ── PCP (Performance Co-Pilot) ───────────────────────────────────────
+health_pcp_enabled:   true      # PCP kurulu ise metrik topla
+health_pcp_samples:   5         # pmrep anlık örnek sayısı
+health_pcp_interval:  2         # pmrep örnekleme aralığı (saniye)
+
+# ── Uyarı eşikleri ───────────────────────────────────────────────────
+health_cpu_warn_pct:       80   # CPU kullanım uyarı eşiği (%)
+health_mem_warn_pct:       85   # Bellek kullanım uyarı eşiği (%)
+health_disk_warn_pct:      80   # Disk kullanım uyarı eşiği (%)
+health_load_warn_factor:   2.0  # yük / CPU > bu değer → uyarı
+health_repl_lag_warn_sec:  30   # Replikasyon gecikmesi uyarı eşiği (saniye)
+health_pg_conn_warn_pct:   80   # max_connections yüzdesi uyarı eşiği
+
+# ── PCP arsiv analizi ─────────────────────────────────────────────────
+health_pcp_analysis_hours: 24     # arsivden kac saatlik veri analiz edilsin
+health_pcp_top_n:          10     # kac uygulama listelesin
+health_pcp_analysis_step:  "1min" # top-consumer analizi örnekleme adımı
+                                  # 1min → son 24 saatin HER dakikası incelenir
+                                  # (1440 örnek; daha hassas ortalama). Metrikler
+                                  # pmlogger'da {{ pcp_interval_normal | default(60) }}s aralıkla loglanmalı.
+health_pcp_history_step:   "1min" # ham gecmis CSV dokumu adimi.
+                                  # Kritik sistemlerde kısa süreli anomalileri
+                                  # (spike, latency burst) kaçırmamak için
+                                  # dakika-hassas örnekleme varsayılan.
+                                  # Not: 24h × 1min → 1440 satır/host; raporda
+                                  # kaydırılabilir <pre> blokta gösterilir.
+
+# ── Makine-okunur çıktı ───────────────────────────────────────────────
+# Alerting/otomasyon entegrasyonu için HTML/TXT yanında JSON ve Prometheus
+# textfile çıktısı üretir. Kapatmak için ilgili değişkeni false yapın.
+health_json_enabled:       true   # infra-health-<ts>.json (tam _health verisi)
+health_prometheus_enabled: true   # infra-health-<ts>.prom (node_exporter textfile)
+
+# ── TLS'e göre şema (infra_ssl_tls: enable → https) ───────────────────
+# Patroni REST (8008) ve HAProxy stats (7000) çağrıları TLS açıkken https'e
+# geçer; ca_path ile CA doğrulaması yapılır. infra_tls_enabled global (vars.yml).
+health_rest_scheme:  "{{ 'https' if (infra_tls_enabled | default(false) | bool) else 'http' }}"
+health_stats_scheme: "{{ 'https' if (infra_tls_enabled | default(false) | bool) else 'http' }}"

@@ -1,0 +1,29 @@
+---
+# yamllint — Ansible projesi için gevşetilmiş kurallar
+extends: default
+
+ignore: |
+  collections/
+  reports/
+  logs/
+
+rules:
+  line-length:
+    max: 200          # rapor şablonları uzun satır içerir
+    level: warning
+  comments:
+    min-spaces-from-content: 1   # Ansible yorumları ile uyumlu
+  comments-indentation: disable
+  truthy:
+    allowed-values: ['true', 'false', 'yes', 'no']  # Ansible idiomu
+  braces:
+    max-spaces-inside: 1         # {{ x }} Jinja stili
+  colons:
+    max-spaces-after: -1         # bilinçli sütun hizalama stili (key:    value)
+  commas:
+    max-spaces-after: -1         # inline liste/dict hizalaması
+  octal-values:
+    forbid-implicit-octal: true  # mode: 0644 tırnak içinde olmalı
+  document-start:
+    present: true                # dosyalar --- ile başlamalı
+  trailing-spaces: enable        # gerçek sorun — hata olarak kalsın

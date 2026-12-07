@@ -1,0 +1,1373 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  MASTER DEĞİŞKEN DOSYASI — inventory/group_vars/all/vars.yml
+#
+#  Tüm kurulum bu dosyadan beslenir. Kendi ortamınıza göre düzenleyin.
+#  Buradaki sunucu adları (example.com), IP adresleri ve ağlar ÖRNEKTİR.
+#  All host names, IP addresses and networks in this file are EXAMPLES.
+#
+#  Desteklenen platformlar:
+#    x86_64  →  RHEL 9 / AlmaLinux 9 / Rocky Linux 9   (q35  + rhel9.0)
+#    aarch64 →  Oracle Linux 9 (OEL9)                  (virt + ol9)
+#
+#  Platforma göre değiştirilmesi gereken tek temel değişken: vm_arch
+#  Şifreli değişkenler: inventory/group_vars/all/vault.yml (ansible-vault)
+# =====================================================================
+
+# =====================================================================
+#  BÖLÜM 0 — OTOMATİK DONANIM TUNING (auto_tune rolü)
+# =====================================================================
+# true  → roles/auto_tune her düğümün gerçek RAM/CPU'sunu okuyarak
+#         PG ve HAProxy parametrelerini hesaplar ve override eder.
+# false → aşağıdaki BÖLÜM E/F sabit değerleri kullanılır.
+# ── Kurulum ortamı ──────────────────────────────────────
+# lab    : şablon parolalar / lab kolaylıkları UYARI ile geçer
+# uretim : preflight şablon parolada ve lab kolaylıklarında DURUR
+#          (varsayılan parola, envanterde düz metin ansible_password,
+#          host key doğrulamasının kapalı olması)
+kurulum_ortami: lab
+
+auto_tune_enabled: true
+
+# =====================================================================
+#  BÖLÜM A — PATRONI DÜĞÜMLERİ
+# =====================================================================
+vm_arch: x86_64
+vm_machine_type: "{{ 'q35' if vm_arch == 'x86_64' else 'virt' }}"
+os_variant: "{{ 'rhel9.0' if vm_arch == 'x86_64' else 'ol9' }}"
+libvirt_pool_dir: /var/lib/libvirt/images
+base_image: "{{ libvirt_pool_dir }}/{{ 'rhel9-base' if vm_arch == 'x86_64' else 'ol9-base' }}.qcow2"
+ssh_key_path: /root/.ssh/id_ed25519
+vm_user: root
+domain_suffix: example.com
+# ── Ad çözümleme (DNS — resolver rolü, TÜM düğüm tipleri) ────────────
+# Tüm düğümlerde DNS sunucuları aşağıdaki listedir; yönetilmezse düğümler
+# imaj şablonundan gelen NetworkManager değeriyle kalır. resolver rolü
+# listeyi public arayüzün NM bağlantısına yazar ve 'nmcli device reapply' ile
+# bağlantıyı DÜŞÜRMEDEN uygular; çözümleme doğrulanamazsa eski değere döner.
+# Boş liste ([]) = DNS yönetilmez.
+dns_servers:
+  - 10.10.1.10
+  - 10.10.1.11
+  - 10.10.1.12
+# Proje kararı: arama alanı example.com (domain_suffix ile aynı).
+dns_search: example.com
+# Yazımdan sonra bu ad çözülmezse eski DNS geri yazılır ve görev düşer
+# (ortama göre ayarlayın; çözülmeyen bir ad HER düğümü düşürür).
+resolver_dogrulama_adi: idm01.example.com
+
+# ── Zaman senkronu (chrony — common rolü) ────────────────────────────
+# Küme genelinde ORTAK NTP kaynağı. IdM/FreeIPA sunucusu (idm01) hem DNS
+# hem NTP sağlar; tüm düğümler AYNI kaynağa senkronlanınca etcd'nin
+# "prober found high clock drift" uyarısı ortadan kalkar (peer'lar arası
+# fark < 1s). common rolü bu değerden /etc/chrony.conf'u OTOMATİK üretir.
+# Tasarım kararı: ÜÇ kaynak + minsources 2.
+# Tek kaynağın (idm01) hatası tüm düğümleri birden adımlatabilirdi; üç
+# kaynakla chrony çoğunluk seçimi yapar ("falseticker" eleme). IP yazılır,
+# ad DEĞİL: chronyd DNS'ten önce başlar ve DNS sunucuları da aynı
+# adresler (dns_servers) — ad çözümlemeye bağımlılık döngüsü olmasın.
+# Üçü de lab'da sınandı ('chronyd -Q', ofset < 4 ms).
+# ÖLÇEK (400 / 1000 / 1400 / 2000 VM): minpoll 0 -> düğüm başına kaynak başına
+# 1 UDP/sn -> NTP sunucusu başına en çok ~400 / 1000 / 1400 / 2000 istek/sn. chronyd sunucu tarafında
+# on binlerce istek/sn'yi kaldırır; yine de bu üç sunucunun yükü ilk
+# dalgada ölçülür (etkisi bu ölçekte ölçülmedi).
+ntp_servers:
+  - 10.10.1.10
+  - 10.10.1.11
+  - 10.10.1.12
+# En az bu kadar kaynak SEÇİLEBİLİR olmadan chrony saati düzeltmez
+# (makestep dahil). Takas: üç kaynaktan ikisi düşerse saat serbest kayar
+# (drift ~ppm, saatte en fazla birkaç ms — gözcü için tehlike değil); tek
+# yanlış kaynağın adım yaptırması ise engellenir. 1 = eski davranış.
+# chrony rolü bu değerin ntp_servers sayısını aşmadığını doğrular.
+ntp_minsources: 2
+# chronyd |offset| > eşik ise saati yavaş kaydırmak (slew) yerine anında
+# SIÇRATIR (step). Limit -1 = SINIRSIZ: yalnız başlangıçta değil ÇALIŞMA
+# SIRASINDA da — hipervizör saati 40-50 sn sıçratsa bile bir sonraki
+# ölçümde adımlanır. Gerekçe (sahada yaşanmış olay):
+# 'makestep 1.0 3' + hiç eşitlenmemiş chrony → 31 sn birikmiş sapma,
+# 4 lider gözcüyle sıfırlandı. ttl 20 ile gözcü toleransı 15 sn'dir;
+# sapmanın hiç birikmemesi ve anında adımlama erişilebilirlik ön koşuludur.
+ntp_makestep_threshold: 1.0
+ntp_makestep_limit: -1
+# Poll aralığı 2^n sn (0=1s, 2=4s). İki süre birbirini tamamlar:
+# - TESPİT gecikmesi maxpoll'a bağlıdır (kararlı durumda chrony maxpoll'a
+#   tırmanır; sıçrama ancak bir sonraki yoklamada görülür) → maxpoll 2 = 4 sn.
+# - Tespit SONRASI yeniden ölçüm/kaynak seçimi örnekleri minpoll aralığıyla
+#   toplanır → minpoll 0 = 1 sn. Toplam toparlanma: ~6-9 sn
+#   (minpoll 4/maxpoll 6 ile tatbikatta ~76 sn ölçülmüştü).
+# Gerekçe: gözcü 15 sn — saat toparlanması
+# dakikalar sürerse hayati risk; NTP kaynağı İÇ sunucu (idm01) olduğundan
+# 1 sn'lik kontrol kabul. Yük: düğüm başına saniyede 1 küçük UDP isteği
+# (patroni/haproxy'ye ölçülebilir yük yok; idm01'e toplam 6 istek/sn).
+# Genel internet havuzlarına karşı bu değerleri KULLANMAYIN (minpoll ≥ 6).
+ntp_minpoll: 0
+ntp_maxpoll: 2
+
+# ── Saat adımı güvenlik kapısı ───────────────────────────────────────
+# chronyd'yi yeniden başlatmak (ve makestep) büyük ofsette saati ADIMLAR.
+# Gözcü YALNIZ liderde kuruludur ve zaman aşımı ttl-safety_margin = 15
+# sn'dir; liderde ≈10 sn'yi aşan GERİ adım (15 − loop_wait − döngü süresi)
+# lideri SIFIRLATIR.
+# EŞİK HESABI (Patroni 4.1.5 kodundan):
+# Patroni uykuyu DUVAR saatiyle hesaplar (__main__.py schedule_next_run:
+# nap = next_run − time.time(), üst sınır yok) ve lider bu uykuyu tam
+# uyur. X sn GERİ adımda iki gözcü beslemesi arası ≈ loop_wait + X +
+# döngü süresi olur → gözcü 15 sn iken X ≳ 10 sn (15 − loop_wait 5 −
+# döngü) lideri SIFIRLATIR; "15 sn'yi aşan" ifadesi yanlıştı. Lab
+# tatbikatı REPLİKADA yapıldığı için bunu göstermedi. LİDERDE
+# DOĞRULANDI (14-kesinti-olcumu saat_geri): 11 sn geri
+# adım → gözcü lideri SIFIRLADI (boot_id değişti), yazma kesintisi 22,69 sn.
+# EK (3 ölçüm): sıfırlanan lider etcd RAFT lideri de ise
+# raft seçimi lease TTL'lerini uzatır → kilit eski liderde kalır, failover
+# OLMAZ, eski lider dönüp yeniden yükselir (23,41 sn); raft lideri başka
+# düğümdeyse kilit süresinde dolar, failover 9,26 sn. Karar işletmecidedir.
+# Kapı: rol tespit edilir, ofset 'chronyd -Q' ile
+# ÖLÇÜLÜR (saat değişmez); lider + (|ofset| > eşik VEYA ölçülemedi) ise
+# chronyd'ye DOKUNULMAZ, yapılandırma yine de yazılır.
+chrony_step_guard_enabled: true
+chrony_safe_offset_sec: 1.0
+# Açık operatör kararı — yalnız bakım penceresinde / switchover sonrası:
+#   ansible-playbook ... -e chrony_leader_force=true
+chrony_leader_force: false
+
+# ── Tek saat düzenleyici ─────────────────────────────────────────────
+# Linux'ta saati YALNIZ chronyd düzenler. İkinci düzenleyici habersiz ve
+# periyodik adımlama üretir: sahada kök neden Centrify adclient'ın kendi
+# zaman eşitlemesiydi; bu KVM ortamında karşılığı
+# qemu-guest-agent'ın 'guest-set-time' RPC'sidir — hipervizör
+# (virsh domtime --sync, snapshot/suspend-resume sonrası libvirt)
+# misafir saatini doğrudan adımlayabilir. RPC izin listesinden çıkarılır;
+# 'guest-get-time' (salt okuma) korunur, ajanın diğer işlevleri etkilenmez.
+chrony_single_regulator_enforce: true
+chrony_mask_timesyncd: true
+chrony_block_qemu_ga_settime: true
+# Sistem saat dilimi — TÜM düğümlerde tutarlı olmalı (cron/timer
+# zamanlamaları + rapor/journal damgaları için). Boş ("") bırakılırsa
+# yönetilmez. İmajlar karışık TZ ile gelebiliyor
+# (PG düğümleri EDT, LB'ler +03) — kurulum burada hizalar.
+system_timezone: "Europe/Istanbul"
+vm_vcpus: 2
+vm_memory_mb: 4096
+vm_os_disk_gb: 25
+vm_data_disk_gb: 20
+vm_wal_disk_gb: 10
+separate_wal: true
+# Disk aygıt yolları — ortama göre DEĞİŞİR, buradan ayarlanır:
+#   virtio (KVM/libvirt) : /dev/vdb, /dev/vdc
+#   SCSI  (VMware vb.)   : /dev/sdb, /dev/sdc
+#   NVMe                 : /dev/nvme1n1, /dev/nvme2n1
+# SCSI disklerde: sdb/sdc adları BOOT SIRASINA BAĞLI
+# taze reset'te patroni01 scsi1(20G)→sdc, scsi2(10G)→sdb verdi; diğer iki
+# düğümde tersi. Kararlı by-path yolu kullanılır (lvg/stat sembolik bağı
+# çözer; LVM ikinci koşuda realpath ile eşleştirir — idempotent).
+# !!! UYARI - KURULUMDAN ÖNCE KENDİ ORTAMINIZA GÖRE DEĞİŞTİRİN !!!
+# Aşağıdaki iki yol ÖRNEKTİR; belirli bir sanal makine düzenine aittir ve sizin
+# sunucularınızda başka bir diske (işletim sistemi, takas, başka veri diski)
+# denk gelebilir. Her veritabanı düğümünde doğru diskleri bulun:
+#     lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT
+#     ls -l /dev/disk/by-path/
+# Etki: storage rolü bu disklerde LVM kurar ve mkfs.xfs çalıştırır.
+#  - pgdata_disk ve pgwal_disk: dolu disk (dosya sistemi, takas, bölüm tablosu,
+#    yabancı LVM) verilirse çalıştırma diske dokunmadan durur.
+#  - İkisinde de BOŞ ama yanlış bir disk verilirse o disk BİÇİMLENDİRİLİR.
+# Bağlama noktası zaten bağlıysa (/var/lib/pgsql, /var/lib/pgwal) ilgili diske
+# dokunulmaz. Diskler düğümler arasında farklı yoldaysa host_vars kullanın.
+pgdata_disk: /dev/disk/by-path/pci-0000:01:02.0-scsi-0:0:0:1   # scsi1 20G → vg_pgdata → /var/lib/pgsql
+pgwal_disk: /dev/disk/by-path/pci-0000:01:03.0-scsi-0:0:0:2    # scsi2 10G → vg_pgwal  → /var/lib/pgwal
+# Storage kurulum modu — ortamdan bağımsız otomatik karar:
+#   auto  (varsayılan) : /var/lib/pgsql zaten mount ise ATLA, değilse
+#                        pgdata_disk/pgwal_disk aygıtlarından LVM+XFS kur.
+#                        Mount'lu golden image de çıplak disk de çalışır.
+#   true               : auto ile aynı (mount-guard mount'lu diski asla biçimlendirmez).
+#   false              : storage'a hiç dokunma (harici/manuel yönetiliyorsa).
+setup_storage: auto
+
+# Ağ (prebuilt mod gerçek ağ adresleri)
+networks:
+  public:
+    name: patroni-public
+    subnet: 10.10.0.0
+    prefix: 23
+    netmask: 255.255.254.0
+    gateway: 10.10.1.247
+  cluster:
+    name: patroni-cluster
+    subnet: 10.20.0.0
+    prefix: 24
+    netmask: 255.255.255.0
+    gateway: ""
+
+# Küme düğümleri — name alanı inventory/patroni.yml'deki node_name ile eşleşmeli
+nodes:
+  - name: patroni01.example.com
+    public_ip: 10.10.0.44
+    cluster_ip: 10.20.0.54
+    public_mac: "bc:24:11:2e:9a:ad"
+    cluster_mac: "bc:24:11:03:d4:d2"
+  - name: patroni02.example.com
+    public_ip: 10.10.0.45
+    cluster_ip: 10.20.0.55
+    public_mac: "bc:24:11:64:dd:05"
+    cluster_mac: "bc:24:11:7e:3d:78"
+  - name: patroni03.example.com
+    public_ip: 10.10.0.46
+    cluster_ip: 10.20.0.56
+    public_mac: "bc:24:11:f3:04:0f"
+    cluster_mac: "bc:24:11:a5:6d:1b"
+
+patroni_scope: pg-cluster
+postgres_version: 18
+
+# ── Harici depo kurulumu (PGDG/EPEL) — auto|true|false ───────────────
+#   auto  (varsayılan) : gerekli paketler MEVCUT depolardan sağlanabiliyorsa
+#                        (ör. Satellite kayıtlı sunucu — pgdg/epel içeriği
+#                        Satellite'tan gelir) harici depo KURULMAZ; eksikse
+#                        internetten PGDG + EPEL kurulur.
+#   true               : her zaman kur (eski davranış).
+#   false              : asla kurma — depolar tamamen harici/Satellite yönetimli.
+#                        Paket eksikse dnf kurulum adımında net hata alınır.
+setup_repos: auto
+
+# ── Ortam donanımı: donanım watchdog YOK (example.com VM'leri) ────
+# /sys/class/watchdog identity = "Software Watchdog" (yalnız softdog).
+# self_fencing panic-sysctl katmanı yine kurulur (ADMIN-HANDBOOK §7.9c).
+self_fencing_hw_watchdog_enabled: false
+
+# ── Beklenen paket ANA sürümleri — preflight fail-fast ────────────────
+# Sessiz major-sürüm yükseltmesi koruması: bir repo (ör. pgdg-rhel9-extras)
+# beklenenden yüksek bir ana sürüm sunarsa 'dnf' otomatik onu seçer ve
+# davranış sessizce değişebilir. Örnek: HAProxy 2.4 → 3.4
+# yükselince chroot dizini mode 0700 oldu → keepalived VIP arızası + REST
+# chroot izni. Bu kontrol, kurulacak/kurulu paketlerin ANA sürümünü hedefte
+# doğrular; beklenenle eşleşmezse HİÇBİR işleme başlamadan durur (fail-fast).
+# major alanı prefix'tir: repo sürümünün ilk N bileşeni major'a eşit olmalı
+# ("3.4" → "3.4.2" OK, "3.6.1" RET). Atlamak: -e preflight_pkg_version_check=false
+# ── Sürüm SABİTLEME ──────────────────────────────────────────────────
+# SORUN: kurulum paketleri ÇIPLAK adla ('etcd') kuruyordu → dnf her zaman
+# repodaki EN YENİ sürümü seçer. PGDG deposu etcd 3.7.0/3.7.1 yayınlayınca
+# taze kurulum, projenin DOĞRULANMADIĞI bir ana sürümü kuracaktı;
+# preflight sürüm koruması bunu yakalayıp kurulumu durdurdu (doğru davranış,
+# ama kurulum da ilerlemiyordu).
+# ÇÖZÜM: burada listelenen paketler dnf'e 'ad-sürüm*' biçiminde verilir →
+# kurulum HER ZAMAN doğrulanmış ana sürümü kurar, repo yeni sürüm sunsa
+# bile. Yeni ana sürüme geçiş BİLİNÇLİ bir karardır: önce laboratuvarda
+# doğrulanır, sonra hem bu sabitleme hem expected_pkg_major_versions
+# güncellenir. Sabitlemeyi kaldırmak için ilgili satırı silin.
+# Not: repo daha yeni bir ana sürüm sunuyorsa preflight bunu BİLGİ olarak
+# raporlar (kurulumu DURDURMAZ — kurulacak sürüm zaten sabitlenmiştir).
+# ── As-built paket seti manifesti (13-stack-manifest.yml) ────────────
+# "Bu küme hangi yığınla kuruldu?" sorusunun kanıtı kurulum anında
+# kaydedilir (depo içeriği zamanla kayar — bir depo senkronunda etcd
+# 3.7.1 gelmişti). Aşağıdaki liste, expected_pkg_major_versions'daki
+# kritik paketlere EK olarak kaydedilecek bileşenlerdir: olay analizinde
+# çekirdek/systemd/chrony sürümü kritik girdidir.
+# Dinamik/çalışma-anı grupları manifest kaydına GİRMEZ: 'backup_active'
+# yalnız 08-backup.yml koşarken doldurulur; kaydedilirse düğüm dosyası
+# tam kurulum ile tekil manifest koşumu arasında gidip gelir (sahte
+# 'changed').
+stack_manifest_ignored_groups:
+  - backup_active
+  - ungrouped
+
+# ── Preflight zaman kontrolleri (00-preflight.yml → ZAMAN-01..04) ────
+# Kurulum ÖNCESİ ölçüm; hiçbir şey değiştirilmez. Saat farkı bu eşiği
+# aşarsa kurulum başlamaz: etcd 'high clock drift', Patroni ttl/gözcü
+# penceresinde kayma ve TLS 'henüz geçerli değil' hataları bu farkın
+# sonucudur ve kurulumdan saatler sonra ortaya çıkar.
+# Depo statik tuzak denetimi (tools/ansible-tuzak-denetle.py): kurulumun
+# EN BAŞINDA koşar. Canlıda bedeli ödenmiş dört tuzağı yakalar; saniyeler
+# sürer. Kapatmak için false.
+preflight_tuzak_check: true
+
+preflight_saat_check: true
+preflight_saat_sapma_max_sn: 5      # düğümler ARASI kabul edilen en büyük fark
+preflight_saat_offset_uyari_sn: 1.0 # chronyd sapması — uyarı (durdurmaz)
+
+# ── Teslim belgeleri (16-teslim-belgeleri.yml) ───────────────────────
+# Kurulum sonu raporu ve teslim/kabul formunun başlık bilgileri.
+# Çok kelimeli değerler BURADA tutulur; `-e` ile geçmek gerekirse JSON
+# biçimi kullanılır (ansible `-e` metnini boşluktan böler).
+teslim_kurum: "Akyuz Labs"
+teslim_proje: "Patroni PostgreSQL HA Kümesi"
+teslim_ortam: "test"
+# teslim_belge_no: tanımsızsa TSL-<tarih>-01 olarak üretilir
+
+stack_manifest_extra_packages:
+  - kernel
+  - systemd
+  - chrony
+  - qemu-guest-agent
+  - openssl
+  - python3-psycopg2
+
+# Proje sürümü — TEK KAYNAK SURUM.md; buradan OKUNUR (kopyalanmaz ki
+# iki yerde birbirinden sapmasın).
+# NOT: desende ters bölü YOK — group_vars'ta '>-' bloğundan geçen
+# '\*' kaçışları şablonlamada bozuluyor; yıldızlar
+# '..' ile eşleştiriliyor ('**Sürüm:** v2.3.6').
+# ── Proje kök dizini — TEK YOL DEĞİŞKENİ ────────────────
+# SORUN: 'playbook_dir' ve 'inventory_dir' bağlama göre DEĞİŞİR
+#   ad-hoc          : playbook_dir = çalışılan dizin (depo kökü)
+#   playbook koşumu : playbook_dir = playbooks/  → kök bir üst
+#   AWX/EE          : playbook_dir = /runner/project/playbooks
+#   örtük localhost : inventory_dir HİÇ TANIMLI DEĞİL (bir AWX koşumu bu
+#                     yüzden 1 sa 34 dk sonra son play'de düştü)
+# ÇÖZÜM: kök, aday yollar arasında SURUM.md aranarak bulunur; hiçbir
+# aşamada tanımsız değişkene doğrudan dokunulmaz. Playbook'lar yol
+# kurarken YALNIZ bu değişkeni kullanır (playbook_dir/inventory_dir
+# doğrudan kullanılmaz).
+proje_kok: >-
+  {%- set adaylar = [
+       (playbook_dir  | default('', true)) ~ '/..',
+       (playbook_dir  | default('', true)),
+       (inventory_dir | default('', true)) ~ '/..',
+       (inventory_dir | default('', true))] -%}
+  {%- set ns = namespace(kok='') -%}
+  {%- for a in adaylar if ns.kok == '' -%}
+  {%-   if a not in ['', '/..'] and
+          (lookup('file', a ~ '/SURUM.md', errors='ignore') | default('', true)) != '' -%}
+  {%-     set ns.kok = a | realpath -%}
+  {%-   endif -%}
+  {%- endfor -%}
+  {{ ns.kok }}
+
+# Rapor dizini (controller tarafı). AWX/EE'de bu dizin GEÇİCİDİR; kalıcı
+# kopya ilk patroni düğümüne yazılır (bkz. rapor_yayin rolü).
+proje_rapor_dizin: "{{ proje_kok }}/reports"
+
+# Proje sürümü — TEK KAYNAK SURUM.md (proje_kok üzerinden okunur).
+proje_surum: >-
+  {{ ((lookup('file', (proje_kok | default('', true)) ~ '/SURUM.md',
+        errors='ignore') | default('', true))
+      | regex_search('Sürüm:.. v([0-9][0-9.]*)')
+      | default('', true)).split(' v') | last | default('bilinmiyor', true) }}
+
+pkg_version_pins:
+  # TÜM kritik bileşenler SERİ düzeyinde sabitlenir.
+  # Seri sabitlemesi "bu serinin EN YENİSİ" demektir → güvenlik yamaları
+  # gelmeye devam eder (tam sürüm kilidi onları engellerdi). Hangi tam
+  # sürümün kurulduğu SURUM.md tablosunda ve stack.json manifestinde
+  # KAYITLIDIR; kilit "ne kurulacak", manifest "ne kuruldu" sorusunudur.
+  # Seri değişimi BİLİNÇLİ karardır: önce lab doğrulaması, sonra bu liste
+  # + expected_pkg_major_versions birlikte güncellenir ve sürüm çıkarılır.
+  etcd: "3.7"          # 3.6 -> 3.7 (yeni kurulumlar
+                       # doğrudan 3.7 kurar — "önce 3.6 sonra yükselt"
+                       # yöntemi sıfırdan kurulumda yanlıştır: etcd 3.7 upgrade
+                       # belgesi karışık sürüm penceresi, snapshot yedeği
+                       # ve geri dönülemezlik getirir; yeni kurulan kümede
+                       # bunların bir yararı yoktur)
+  patroni: "4"
+  # patroni-etcd paketi "patroni = <sürüm>" bağımlılığı taşır; sabitlenmezse
+  # dnf en yeni patroni-etcd'yi seçip sabitlenmiş patroni ile ÇAKIŞIR.
+  patroni-etcd: "4"
+  # pgBackRest dugumde ve yedek sunucusunda AYNI surum olmalidir. Yedek sunucusu
+  # baska bir kumeyle ORTAKSA ve zaten kuruluysa buraya onun tam surumu yazilir
+  # (ornek: "2.59.1"); yalniz ana surum ("2") depodaki en yeniyi kurar ve
+  # arsivleme calismaz. Preflight bu esligi kurulumdan once denetler
+  # (atlamak: -e preflight_pgbackrest_surum_check=false).
+  pgbackrest: "2"
+  haproxy: "3.4"
+  keepalived: "2.4"
+  # PgBouncer PGDG deposundan kurulur. Desen bilerek PGDG yapisiyla sinirlidir:
+  # EPEL de ayni surumu (ornek: 1.26.1-1.el9) sunuyorsa yalniz "1.26" yazildiginda
+  # dnf EPEL yapisini secer (surum siralamasinda ".el9" yapisi "PGDG" yapisinin
+  # ustundedir; lab'da dnf repoquery ile goruldu). Depoda yalniz PGDG yapisi
+  # varsa "1.26" yazmak da yeterlidir.
+  pgbouncer: "1.26.*PGDG"
+
+# Sabitlemelerden türetilen dnf spec sözlüğü — TEK kaynak pkg_version_pins.
+# Roller paket adını buradan alır:  name: "{{ pkg_spec.haproxy | default('haproxy') }}"
+# Sabitleme yoksa anahtar da yoktur ve rol çıplak adı kullanır.
+pkg_spec: >-
+  {%- set d = {} -%}
+  {%- for p in (pkg_version_pins | default({})) -%}
+  {%-   set _ = d.update({p: p ~ '-' ~ pkg_version_pins[p] ~ '*'}) -%}
+  {%- endfor -%}
+  {{ d }}
+
+expected_pkg_major_versions:
+  - { pkg: "haproxy",                               major: "3.4",                   group: "haproxy" }
+  - { pkg: "keepalived",                            major: "2.4",                   group: "haproxy" }
+  - { pkg: "pgbouncer",                             major: "1.26",                  group: "haproxy" }
+  - { pkg: "postgresql{{ postgres_version }}-server", major: "{{ postgres_version }}", group: "patroni" }
+  - { pkg: "patroni",                               major: "4",                     group: "patroni" }
+  - { pkg: "etcd",                                  major: "3.7",                   group: "patroni" }
+  - { pkg: "pgbackrest",                            major: "2",                     group: "patroni" }
+  # Repo host da pgBackRest kurar; bu satır olmadan yedek
+  # sunucudaki sürüm hiçbir denetimde görünmez.
+  - { pkg: "pgbackrest",                            major: "2",                     group: "backup" }
+
+# ── Kontrollü OS yamasında (19) dışlanan bileşen (yığın) paketleri ───
+# İşletim sistemi yaması bu paketlere DOKUNMAZ; onlar
+# ayrı bileşen güncellemesiyle, grup grup ve küme sırasıyla yapılır
+# (ADMIN-HANDBOOK 17.2 / 17.4, docs/tr/patroni-mimari-ve-guncelleme-rehberi.md).
+# Nedenler (lab'da rpm -q ile doğrulandı):
+#  - patroni RPM'i güncellemede 'systemctl try-restart patroni.service'
+#    çalıştırır: lider üzerinde switchover'sız PostgreSQL yeniden başlar.
+#  - patroni-etcd tam patroni sürümünü ister; Patroni Python 3.12 ile çalışır
+#    (python3.12* AppStream + PGDG python3.12-* derlenmiş modüller): birlikte.
+#  - pgBackRest yedek sunucusu ve tüm DB düğümlerinde aynı sürüm olmalı.
+# Dışlanan paketin güvenlik yaması BEKLER; 19 özetinde "yığına kalan" sayısı
+# olarak raporlanır (python3.12 düzenli Important duyuru alır - takip edin).
+# Python 3.9 (python3, python3-libs) dnf/ansible dilidir: DIŞLANMAZ.
+yama_yigin_haric:
+  - "patroni*"
+  - "python3.12*"
+  - "py-consul"
+  - "python3-ydiff"
+  - "python3-psycopg2"
+  - "postgresql{{ postgres_version }}*"
+  - "pgaudit*"
+  - "etcd"
+  - "pgbackrest*"
+  - "haproxy"
+  - "keepalived"
+  - "pgbouncer"
+
+# 'needs-restarting -s' (güncellenen kütüphaneyi eski haliyle kullanan
+# servisler) her sürecin /proc/<pid>/smaps dosyasını okur: büyük bellekli
+# süreçlerde mmap_lock + sayfa tablosu dolaşımı; ETKİSİ ÖLÇÜLMEDİ.
+# Varsayılan KAPALI. Açılsa bile DB (patroni) düğümlerinde KOŞMAZ.
+yama_servis_taramasi: false
+
+# ── Patroni DCS zamanlama + replikasyon modu ─────────────────────────
+# Kural: ttl ≥ loop_wait + 2×retry_timeout (20 ≥ 5+2×5=15 ✓).
+# Kesinti ≤5 sn hedefi (lab testiyle doğrulandı):
+# 45/10/10 → 20/5/5. loop_wait 5: geçiş ve çökme tespiti 2× hızlanır;
+# ttl 20: düğüm kaybında devralma tabanı 45→20 sn. BEDELİ: gözcü süresi
+# ttl-5=15 sn'ye iner → liderde ≈10 sn'yi aşan GERİ saat adımı lideri
+# sıfırlatır (15 − loop_wait 5 − döngü süresi, yukarıdaki not).
+# Ön koşul AYNI sürümde karşılanır: chrony
+# rolü tüm düğümlerde sınırsız makestep + 1-4 sn poll (minpoll 0 /
+# maxpoll 2) ile sapmayı hiç biriktirmez (bkz. ntp_makestep_limit).
+# Saat kaynağı güvensizse önce
+# ttl'i 45'e geri alın (10-dcs-guncelle ile canlı uygulanır).
+# DİKKAT: bu değerler bootstrap.dcs'e yazılır → YALNIZ ilk
+# bootstrap'ta uygulanır. Çalışan kümede değişiklik için:
+#   ansible-playbook playbooks/10-dcs-guncelle.yml -e dcs_apply=true
+# Uygulandıktan sonra restart gerekmez (Patroni DCS'ten canlı okur).
+patroni_ttl: 20
+# ── Gözcü (watchdog) kipi — KARAR: required ─────────────
+#   off       : gözcü hiç kullanılmaz (ÖNERİLMEZ).
+#   automatic : gözcü aygıtı açılabiliyorsa kullanılır; AÇILAMAZSA düğüm
+#               uyarı yazıp yine LİDER OLUR → koruma sessizce kaybolur.
+#   required  : gözcü açılamazsa düğüm LİDER OLMAZ. Split-brain güvencesi
+#               garantilidir; bedeli, üç düğümde de aygıt yoksa kümenin
+#               LİDERSİZ kalması (yazma tamamen durur, okuma sürer).
+# Bu kararın ön koşulu: aygıtın her düğümde bulunması. 00-preflight
+# GÖZCÜ-01 kapısı bunu kurulumdan ÖNCE doğrular (aygıtı AÇMADAN).
+# Bu ortamda softdog /etc/modules-load.d/softdog.conf ile kalıcıdır.
+# NOT: 'required' yazılım gözcüsüyle de anlamlıdır; "tam koruma"
+# (donanım gözcüsü) ayrı bir katmandır — ADMIN-HANDBOOK §7.9d.
+patroni_watchdog_mode: required
+patroni_loop_wait: 5
+patroni_retry_timeout: 5
+# Failover adayı seçiminde kabul edilebilir en fazla replikasyon gecikmesi
+# (bayt). Aday bu değerden daha gerideyse lider seçilmez. TÜM modlarda
+# uygulanır. Quorum kipinde İKİ replika da quorum standby'dır (canlı:
+# synchronous_standby_names = ANY 1 (patroni02, patroni03); eski "1 üye
+# async" iddiası yanlıştı). strict olmadığından tüm
+# replikalar düşünce hiçbir üye senkron değildir — bu sınır o durumda
+# veri kaybına karşı tek korumadır.
+patroni_maximum_lag_on_failover: 1048576   # 1MB
+
+# ── Patroni loglama ──────────────────────────────────────────────────
+# deduplicate_heartbeat_logs (Patroni >= 4.0): her loop_wait'te (10s)
+# tekrarlanan "no action. I am ..." heartbeat satırını yalnızca içerik
+# değiştiğinde yazar → journal günde ~8.600 satır yerine yalnızca durum
+# değişikliklerini tutar; önemli olaylar (promote/demote) kaybolmaz.
+# SIGHUP reload ile devreye girer; restart gerekmez.
+patroni_log_level: INFO
+patroni_log_dedup_heartbeat: true
+# Replikasyon modu: "quorum" = commit en az BİR replikaya ulaşmadan dönmez.
+# NORMAL koşullarda RPO=0; ancak strict DEĞİL: tüm replikalar düşerse Patroni
+# async'e geri döner (yazma durmaz) ve o pencerede RPO>0 olur — yani bu,
+# "koşulsuz RPO=0 garantisi" değil, bilinçli erişilebilirlik tercihidir
+# (koşulsuz RPO=0 için synchronous_mode_strict
+# gerekir — o zaman replikasız kalınca YAZMA DURUR). Yerel cluster ağında
+# yazmaya ~1-2ms ekler. "false" = async (RPO>0). "true" = tek sync standby.
+# NOT: bootstrap.dcs yalnızca İLK bootstrap'ta uygulanır; mevcut kümede
+# değişiklik için: patronictl edit-config --set synchronous_mode=quorum
+# NOT: synchronous_commit=on durability verir; replikada OKUMA görünürlüğü
+# için uygulama remote_apply veya LSN-bazlı bekleme deseni kullanmalıdır
+#
+patroni_synchronous_mode: "quorum"
+repl_user: replicator
+repl_password: "{{ vault_repl_password }}"
+super_password: "{{ vault_super_password }}"
+patroni_rest_port: 8008
+
+# ── Lider kaydı servisi ──────────────────────────────────
+# Her patroni düğümünde iç döngülü servis; liderde, tablodaki kayıt güncel
+# lideri göstermiyorsa TEK satırı günceller, replikada hiçbir şey yapmaz.
+# Amaç: boşta kümede geri dönen düğümün "starting" durumunda beklemesini
+# önlemek. VARSAYILAN KAPALI: etkisi lab dışında ölçülmedi; sıra lab ->
+# küçük test grubu -> dalgalar. Yük: düğüm başına aralıkta bir yerel HTTP
+# isteği; veritabanına yazma yalnız lider değişiminde (boşta kümede yazma
+# başına archive_timeout sonunda bir WAL parçası, 16 MB).
+patroni_lider_kaydi_enabled: false
+patroni_lider_kaydi_aralik_sn: 60         # yerel Patroni REST'ine sorma aralığı (en az 30)
+patroni_lider_kaydi_db: postgres
+patroni_lider_kaydi_sema: ha_izleme
+# Bekleyen üye dürtmesi: bir üye art arda N turda "starting" ise lider aynı satırı
+# bir kez daha günceller (olay başına en çok SINIR kez). Varsayılan kapalı.
+patroni_lider_kaydi_durtme_enabled: false
+patroni_lider_kaydi_durtme_tur: 2
+patroni_lider_kaydi_durtme_sinir: 3
+
+# ── Patroni REST API kimlik doğrulama ────────────────────────────────
+# Mutasyon endpoint'leri (switchover/failover/restart/reload/edit-config
+# POST-PATCH-DELETE) HTTP Basic auth ister; GET sağlık endpoint'leri
+# (/patroni, /health, /cluster, /leader, /replica) auth'suz kalır →
+# HAProxy health-check ve pg-replica-lag-guard ETKİLENMEZ.
+# patronictl kimlik bilgisini patroni.yml restapi.authentication
+# bölümünden otomatik okur — ekstra bayrak gerekmez.
+# SIGHUP reload ile devreye girer (restart/failover oluşmaz).
+patroni_restapi_auth_enabled: true
+patroni_restapi_user: patroni
+patroni_restapi_password: "{{ vault_patroni_rest_pass }}"
+
+# ── PCP postgresql PMDA izleme rolü (pcp_setup + patroni pg_hba) ─────
+# PMDA, UNIX socket üzerinden bu rolle bağlanır (pg_monitor üyesi,
+# salt-izleme). pg_hba'da 'local all pcp_monitor scram-sha-256' satırı
+# 'local all all peer'den ÖNCE gelir (ilk eşleşme kazanır).
+pcp_monitor_user: pcp_monitor
+pcp_monitor_password: "{{ vault_pcp_monitor_password }}"
+
+# =====================================================================
+#  BÖLÜM A2 — TLS / SSL  (dört katman: etcd · PostgreSQL · Patroni REST · HAProxy)
+# =====================================================================
+#  TEK ANAHTAR:
+#    enable  → tüm altyapı uçtan uca şifreli (iç kümede mTLS)
+#    disable → hiç TLS kullanılmaz (mevcut düz-metin yapı, byte-identik)
+#
+#  Bu envanterde 'enable' seçilidir (uçtan uca mTLS). Değer yalnız KURULUMDA
+#  seçilir: çalışan kümede değiştirilemez (etcd rolü koşuyu durdurur). Test
+#  kümesinde geçiş denendiğinde etcd çoğunluğu düştü ve yazma kesildi.
+#  (eski "varsayılan disable bilinçlidir" cümlesi değerle
+#  çelişiyordu — burası varsayılan değil, ortam tercihi.)
+# =====================================================================
+infra_ssl_tls: "enable"           # enable | disable
+
+# Türetilen boolean — kod içinde daima 'infra_tls_enabled | bool' kullanılır.
+infra_tls_enabled: "{{ (infra_ssl_tls | string | lower) in ['enable', 'enabled', 'true', 'yes', 'on', '1'] }}"
+
+# Şema kısayolu (etcd URL'leri, endpoint listesi vb. için)
+etcd_scheme: "{{ 'https' if (infra_tls_enabled | bool) else 'http' }}"
+
+# Sertifika kaynağı:
+#   generated → playbook iç CA kurar ve tüm sertifikaları üretir (test/geliştirme)
+#   provided  → operatör kendi (kurumsal CA imzalı) sertifikalarını tls_local_dir'e
+#               koyar; playbook üretmez, yalnızca dağıtır ve yapılandırır (canlı)
+tls_cert_source: "generated"      # generated | provided
+
+# Controller (Ansible makinesi) üzerinde CA + sertifikaların tutulduğu YEREL dizin.
+# .gitignore'a eklidir. CA ÖZEL ANAHTARI bu dizinden çıkmaz (düğümlere kopyalanmaz).
+tls_local_dir: "{{ proje_kok }}/tls"
+
+# Düğümlerde sertifikaların kurulacağı yollar (servis bazlı — izin ayrımı için)
+tls_dir_etcd: /etc/etcd/tls
+tls_dir_patroni: /etc/patroni/tls
+tls_dir_haproxy: /etc/haproxy/tls
+tls_dir_pgbouncer: /etc/pgbouncer/tls
+
+# CA / sertifika kimliği ve ömrü
+tls_ca_common_name: "{{ patroni_scope }} Internal CA"
+tls_ca_validity_days: 3650        # 10 yıl (CA değişimi tüm düğümlere güven kökü dağıtımı gerektirir)
+tls_cert_validity_days: 825       # ~2.25 yıl (düğüm sertifikaları — ömrü 30 günün altına düşünce olağan koşuda yenilenir; bilerek: --tags tls -e tls_yenile=true)
+
+# pg_hba 'clientcert=' sıkılığı (SUNUCU, istemci sertifikasını doğrular):
+#   verify-ca   → istemci sertifikası CA imzalı olmalı
+#   verify-full → ek olarak sertifika CN'i = VERİTABANI KULLANICI ADI olmalı
+#                 (düğüm sertifikasının CN'i hostname'dir → replikasyon KIRILIR)
+tls_pg_client_verify: "verify-ca"
+# Replikasyon İSTEMCİSİNİN sslmode'u (replika → lider): verify-full, liderin
+# küme IP'sini sunucu sertifikasının SAN'ında arar.
+tls_pg_repl_sslmode: "verify-full"
+
+# etcd client endpoint listesi — nodes listesinden OTOMATİK türetilir (N-node).
+# Eskiden nodes[0..2] sabit indeksle 3 node'a hardcoded'du; artık 3/5/7...
+# node ile çalışır. etcdctl birden fazla endpoint'i kabul edip çalışanı seçer.
+# TLS açıkken şema otomatik https olur (etcd_scheme).
+etcd_client_endpoints: >-
+  {{ nodes | map(attribute='cluster_ip')
+     | map('regex_replace', '^(.+)$', etcd_scheme ~ '://\1:2379') | join(',') }}
+
+# etcdctl TLS bayrakları — TLS açıkken --cacert/--cert/--key eklenir (mTLS client-cert-auth).
+# Kapalıyken boş string → komutlar değişmeden çalışır. inventory_hostname'in
+# sertifikası ilgili düğümde tls_dir_etcd altında bulunur.
+etcdctl_tls_flags: >-
+  {{ ('--cacert ' ~ tls_dir_etcd ~ '/ca.crt --cert ' ~ tls_dir_etcd ~ '/server.crt --key ' ~ tls_dir_etcd ~ '/server.key')
+     if (infra_tls_enabled | bool) else '' }}
+
+# =====================================================================
+#  BÖLÜM A3 — cgroup BELLEK YALITIMI (ha_slice rolü — 01 ve 02 playbook'ları)
+#
+#  Habersiz kurulan izleme/güvenlik ajanları bellek tüketince
+#  vm.panic_on_oom=1 (self_fencing) düğümü PANİK ettirir — OOMScoreAdjust
+#  o yolda hiçbir şey yapmaz. Çözüm: kritik yığın kendi slice'ında
+#  (MemoryMin/Low korumalı), system.slice'a MemoryHigh/Max tavanı →
+#  sızan ajan KENDİ cgroup'unda ölür (CONSTRAINT_MEMCG panik üretmez),
+#  düğüm ve veritabanı ayakta kalır. Sıra kuralı ve taşıma yöntemi:
+#  roles/ha_slice.
+#
+#  Yüzdeler düğüm RAM'inden hesaplanır (64M katına yuvarlanır). Açık değer
+#  vermek için ha_slice_memory_min/low veya system_slice_memory_high/max
+#  ("3G" gibi) -e ile veya buradan override edilebilir.
+# =====================================================================
+ha_slice_enabled: true
+
+# Patroni düğümleri — db.slice (16 GiB düğümde ≈ 3,1G / 3,9G; 3,0G / 3,0G)
+# Dayanak: patroni.service zirvesi 3,12 GiB (shared_buffers hugepages'te,
+# cgroup muhasebesine girmez); system.slice anon zirvesi ~259 MB, pmlogger
+# 643 MiB. Farklı profilde memory.peak OKUYARAK yeniden türetin.
+# high == max BİLİNÇLİ: takas tavanı varken high < max sızıntıyı duvara
+# varmadan saatlerce süründürür ve sshd dahil tüm system.slice'ı boğar
+# (testle ölçüldü — bkz. roles/ha_slice/defaults/main.yml açıklaması).
+db_slice_units: [etcd, patroni]
+db_slice_memory_min_pct: 20
+db_slice_memory_low_pct: 25
+db_node_system_slice_memory_high_pct: 19
+db_node_system_slice_memory_max_pct: 19
+
+# HAProxy düğümleri — lb.slice (16 GiB düğümde ≈ 768M / 1,5G; 1,9G / 3,0G)
+# haproxy/pgbouncer/keepalived toplamı yüz MB'ler mertebesindedir; koruma
+# payı geniş tutulur. pg-replica-lag-guard bilinçli DIŞARIDA (kendi
+# MemoryMax=128M + OOMScoreAdjust=800 ile feda edilebilir yardımcı).
+lb_slice_units: [haproxy, keepalived, pgbouncer, pgbouncer-ro]
+lb_slice_memory_min_pct: 5
+lb_slice_memory_low_pct: 10
+lb_node_system_slice_memory_high_pct: 19   # high == max bilinçli (yukarıya bakın)
+lb_node_system_slice_memory_max_pct: 19
+
+# Mevcut kümede taşıma (yeniden başlatma gerektirir): true → playbook
+# küme-bilinçli sırayla taşır (standby'lar → switchover → eski lider;
+# LB'de VIP'siz → VIP'li). false → yalnız dosyalar yazılır, taşıma ve
+# tavan bakım penceresine kalır (tavan, taşınmamış düğümde UYGULANMAZ).
+ha_slice_migrate: true
+ha_slice_leader_switchover: true
+
+# PostgreSQL arka uçlarının OOM skorunu 0'a döndür (plan Aşama 6).
+# İki haftalık memory.events gözlemi temiz geçmeden AÇMAYIN.
+ha_slice_pg_oom_adjust_children: false
+
+# =====================================================================
+#  BÖLÜM B — HAPROXY / KEEPALIVED / PGBOUNCER
+# =====================================================================
+# Patroni backend düğümleri (HAProxy config için)
+#   ip         : public IP — HAProxy backend + Patroni REST API (8008)
+#   cluster_ip : cluster IP — etcd client portu (2379)
+patroni_nodes:
+  - name: patroni01
+    ip: 10.10.0.44
+    cluster_ip: 10.20.0.54
+  - name: patroni02
+    ip: 10.10.0.45
+    cluster_ip: 10.20.0.55
+  - name: patroni03
+    ip: 10.10.0.46
+    cluster_ip: 10.20.0.56
+
+patroni_pg_port: 5432
+
+# Keepalived VIP
+haproxy_vip: 10.10.0.43
+haproxy_vip_prefix: 23
+keepalived_vrid: 51
+keepalived_auth_pass: "{{ vault_keepalived_auth_pass }}"
+
+# HAProxy portlar
+#   write → primary (yazma), read → replikalar (okuma), stats → panel
+haproxy_write_port: 5432
+haproxy_read_port: 5433
+haproxy_stats_port: 7000
+# PCP haproxy PMDA izleme soketi (level user, mode 600 root) — haproxy ve
+# pcp_setup rolleri aynı yolu kullanır.
+pcp_haproxy_socket: /run/haproxy/izleme.sock
+haproxy_stats_user: "admin"
+haproxy_stats_pass: "{{ vault_haproxy_stats_pass }}"
+
+# HAProxy performans ayarları (auto_tune_enabled: true ise override edilir)
+haproxy_maxconn: 4000                # FALLBACK (auto_tune: nbthread × 2000)
+haproxy_nbthread: 2                  # FALLBACK (auto_tune: max(2, min(8, vCPU/4)))
+haproxy_timeout_connect: "5s"
+# client/server: HAProxy İNAKTİVİTE zamanlayıcısıdır — süre boyunca hiç BAYT
+# akmayan bağlantıyı keser. 5m, sessiz uzun DB işlemlerini öldürüyordu:
+# büyük CREATE INDEX, pg_dump/pg_restore'un sessiz fazları, uzun süren
+# transaction'lar, boşta bekleyen uygulama havuzu bağlantıları.
+# DB yük dengeleyici pratiği: yüksek timeout + TCP keepalive
+# (option tcpka — ölü uçları kernel keepalive yakalar, HAProxy timer'ı
+# canlı-ama-sessiz bağlantıları kesmez).
+haproxy_timeout_client: "8h"
+haproxy_timeout_server: "8h"
+# Kesinti ≤5 sn hedefi: 2s/2/3 → 500ms/1/2 (lab ölçümü:
+# 6,7 → 4,5 sn). DOWN tespiti 2×500ms=1 sn; UP tespiti tek
+# başarılı check. DİKKAT: /patroni rolü
+# pg_is_in_recovery()'den gelir, lider kilidinden DEĞİL — iki düğüm aynı anda
+# "primary" görünebilir (eski "yanlış pozitife kapalı" iddiası yanlıştı);
+# pg_primary'de 'balance first' tek yazma hedefi garantisidir. 8008 REST'e
+# 2 backend × 2 LB = düğüm başına 8 istek/sn — ihmal edilebilir.
+# Ağ titrekse muhafazakâr değer: inter 1s.
+# Denetim YANIT zaman aşımı: inter'den bağımsız; bağlantı zaman aşımı
+# min(timeout connect, inter) kalır → ölü düğüm tespiti hızlı kalır, yük
+# altında yavaşlayan REST sağlıklı birincili DOWN yaptırmaz.
+haproxy_timeout_check: "2s"
+# Sunucu maxconn doluyken kuyruk bekleme tavanı — YALNIZ pg_replicas sunucu
+# tavanında anlamlıdır (ön uç kotaları toplamı sunucu tavanına eşit olduğundan
+# pratikte dolmaz). Doğrudan 5432/5433 istemcileri kota aşımında kuyruğa
+# GİRMEZ, anında reddedilir (haproxy.cfg.j2 'tcp-request connection reject';
+# "doğrudan istemci 5 sn bekler" varsayımı yanlıştır).
+haproxy_timeout_queue: "5s"
+
+# ── Bağlantı yalıtımı ────────────────────────────────────────────────
+# PgBouncer HAProxy'ye YALNIZ 127.0.0.1'e bağlı ayrı ön uçlardan bağlanır
+# (kendi kotası); doğrudan 5432/5433 küçük bir kotayla ve kaynak listesiyle
+# sınırlıdır. İki sınıf aynı backend'i (tek sağlık denetimi) paylaşır ama
+# yuvaları ayrı sayılır: doğrudan istemciler kotalarını doldursa bile
+# PgBouncer'ın (uygulama/ödeme yolu) yuvaları etkilenmez.
+haproxy_pgb_write_port: 15432     # yalnız 127.0.0.1 — PgBouncer yazma havuzu
+haproxy_pgb_read_port: 15433      # yalnız 127.0.0.1 — PgBouncer okuma havuzu
+# Doğrudan (PgBouncer dışı) VIP:5432/5433 kotası — LB başına, ön uç başına.
+# Yönetim, izleme, kesinti sondası, db_test ve HA doğrulaması içindir;
+# uygulama trafiği PgBouncer'dan geçer. PgBouncer bütçesi bu kadar azalır.
+haproxy_direct_maxconn: 10
+# Doğrudan 5432/5433'e izinli EK kaynaklar (uygulama ağları vb.). Patroni
+# ve LB düğümleri, VIP ve fw_pg_extra_sources KENDİLİĞİNDEN izinlidir.
+lb_dogrudan_pg_kaynaklari: []
+haproxy_check_interval: "500ms"      # Patroni health check aralığı
+haproxy_check_rise: 1                # kaç başarılı check = UP
+haproxy_check_fall: 2                # kaç başarısız check = DOWN
+haproxy_check_downinter: "250ms"     # DOWN sunucuda check aralığı — yeni
+                                     # primary'nin UP tespitini hızlandırır
+                                     # (promote→UP dilimi T3'te ~1,1 sn idi)
+haproxy_check_fastinter: "250ms"     # durum geçişindeyken (ilk fail sonrası /
+                                     # rise sırasında) check aralığı — DOWN
+                                     # tespitini 1 sn'den 0,75 sn'ye indirir
+# DOWN işaretlenen sunucudaki AÇIK oturumları anında kes (on-marked-down
+# shutdown-sessions): eski primary'ye asılı kalan bağlantılar timeout
+# beklemeden kopar, istemci hemen yeni primary'ye bağlanır.
+haproxy_check_shutdown_sessions: true
+
+# ── Replika lag-guard (pg-replica-lag-guard) ─────────────────────────
+# Geciken replikayı pg_replicas havuzundan DRAIN eder (mevcut bağlantılar
+# sürer, yenisi gelmez); yetişince READY'e döndürür. Health-check'i
+# /replica?lag=... yapmak yerine bu yol seçildi: 503 yanıtları Patroni
+# journal'ında RST/Exception gürültüsü üretir
+# Health Check bölümü) — /cluster endpoint'i her zaman 200 döndürür.
+haproxy_lag_guard_enabled: true
+haproxy_lag_guard_max_lag_mb: 100    # replay lag eşiği (MB) — üstü DRAIN
+haproxy_lag_guard_min_ready: 1       # havuzda en az bu kadar replika READY
+                                     # kalır (0 = hepsi gecikirse hepsi drain
+                                     # → okuma kesilir; finansal tercih ise 0)
+haproxy_lag_guard_interval_sec: 15   # kontrol sıklığı (sürekli daemon döngü aralığı, s)
+
+# etcd MVCC bakımı — periyodik compaction penceresi (kesinlikle açık kalmalı;
+# kapalıysa Patroni'nin 10s'lik DCS yazmaları revizyon geçmişini şişirir ve
+# etcd 2GB quota'da yazma-kapalı moda geçer → küme çapında kesinti)
+etcd_auto_compaction_retention: "1h"
+
+# etcd sağlık kapısı - rol, çalışan bir üyede dosya değiştirmeden ve her üyeyi
+# yeniden başlatmadan önce tüm uç noktaların sağlıklı olduğunu denetler; bir üye
+# sağlıksızsa durur (yarım kalan yeniden başlatma sonraki koşuda tamamlanır).
+# Yalnız bilerek kapatılır (örnek: bozuk üyeyi rolle onarırken).
+etcd_saglik_kapisi: true
+
+# Raft zamanlaması — sanal ortam toleransı (oran 1:10 korunur).
+etcd_heartbeat_interval: 250     # ms (varsayılan 100 — bare-metal ucu)
+etcd_election_timeout: 2500      # ms (≥ 5×heartbeat ve ≥ 10×RTT kuralı)
+
+# etcd fiziksel alan bakımı — haftalık zamanlı DEFRAG.
+# Compaction yalnızca mantıksal geçmişi siler; fiziksel boş alan defrag ile
+# geri kazanılır. Script sağlık-korumalıdır: TÜM endpoint'ler healthy değilse
+# ÇALIŞMAZ; yerel üye raft lideri ise ATLAR (liderlik aktarmaz);
+# yalnız YEREL endpoint'i defrag eder. Düğümler çakışmasın diye timer saati
+# düğüm sırasına göre 20'şer dk kaydırılır (küme kaydırmasının üstüne, aşağıda).
+# Log hijyeni: yalnız hata/eylem loglanır (journalctl -t etcd-defrag).
+# Küme düzeyinde de yayılır - 400-2000 VM'de yüzlerce
+# küme (6 VM'lik kümeyle 400 VM = ~66, 1000 = ~166, 1400 = ~233, 2000 = ~333 küme;
+# 120 dk'ya yayılınca dakikada ortalama ~0,6 / 1,4 / 1,9 / 2,8 küme) aynı Pazar
+# dakikasında defrag yapmasın: saat = taban + md5(küme adı)
+# kaydırması [0..119 dk] + düğüm dizini × 20 dk (küme içi sıra korunur).
+# İLK UYGULAMADA: saat değişince defrag BİR KEZ anında
+# tetiklenir (systemd son tetiklemeden hesaplar) — 01'i küme içinde SIRALI uygulayın.
+# Persistent=false: toplu yeniden başlatmada kaçırılan defrag açılışta üç
+# üyede birden tetiklenmesin (sağlık koruması aynı anda "sağlıklı" görürdü).
+etcd_defrag_enabled: true
+etcd_defrag_calendar_base_hour: 5    # Pazar, 05:00 + küme kaydırması + dizin×20 dk
+
+# ── Zamanlanmış işler için sabit yük kaydırması (kurum ölçek kuralı) ──
+# Aynı saate kilitli iş üretilmez: her sunucu/küme kısa adının md5 özetinden
+# türeyen SABİT bir kaydırma kullanır (RandomizedDelaySec değil — her gece
+# değişmez, yeniden kurulumda aynı kalır). Fact yoksa envanter adının kısa
+# kısmı kullanılır. Kullananlar: AIDE, PG log budama, etcd snapshot/defrag,
+# pgBackRest cron dakikası (pcp_setup kendi eşdeğerini hesaplar).
+yuk_sunucu_ozet: "{{ ((ansible_facts.hostname | default(inventory_hostname.split('.')[0])) | hash('md5'))[:8] | int(base=16) }}"
+yuk_kume_ozet: "{{ (patroni_scope | hash('md5'))[:8] | int(base=16) }}"
+# AYNI özetin farklı modları bağımsız değildir. AIDE (01:00 + h mod 300),
+# etcd snapshot (04:00 + h mod 120) ve PG log budama (03:00 + h mod 60) tek özetten türediği
+# için sunucuların yaklaşık beşte birinde AIDE taraması ile etcd snapshot her gece AYNI
+# dakikada başlıyordu (benzetim: 400 VM'de 77, 1000'de 196, 1400'de 275, 2000'de 406).
+# İş başına ayrı tuz: özet, "kısa ad-<iş>" dizgisinden alınır. AIDE bilerek eski özette
+# kaldı: AIDE zamanlayıcı saatinin değişmesi taramayı her sunucuda bir kez HEMEN tetikler
+# (ağır iş); etcd snapshot cron'dur (anında tetikleme yok), PG log budama hafif iştir.
+# Denetim: tools/izleme-tutarlilik-denetle.py D3 (kalite kapısı).
+yuk_sunucu_ozet_etcd: "{{ (((ansible_facts.hostname | default(inventory_hostname.split('.')[0])) ~ '-etcd') | hash('md5'))[:8] | int(base=16) }}"
+yuk_sunucu_ozet_pglog: "{{ (((ansible_facts.hostname | default(inventory_hostname.split('.')[0])) ~ '-pglog') | hash('md5'))[:8] | int(base=16) }}"
+
+# PgBouncer
+pgbouncer_write_port: 6432
+pgbouncer_read_port: 6433
+pgbouncer_pool_mode: transaction
+# Failover davranışı (kesinti ≤5 sn hedefi): sunucu bağlantısı/
+# login başarısız olunca havuz varsayılanla 15 sn bekler — failover'ın
+# 1-2 sn'lik DOWN penceresine denk gelen istemciler gereksiz +15 sn
+# beklerdi. 1 sn: HAProxy backend'i UP olur olmaz havuz toparlanır.
+pgbouncer_server_login_retry: 0.25   # sn (varsayılan 15; kesirli değer geçerli —
+                                     # T3/T4 ölçümü: 1 sn granül UP→ilk yazma
+                                     # arasına ~1,7 sn, 0,5 granül ~0,75 sn koydu)
+pgbouncer_server_connect_timeout: 3  # sn (varsayılan 15) — ölü hedefe takılma tavanı
+# Transaction pooling'de protokol-seviyesi prepared statement desteği
+# (JDBC/psycopg3 zorunluluğu; 0 = kapalı → "prepared statement does not
+# exist" hataları). PgBouncer >= 1.21.
+pgbouncer_max_prepared_statements: 200
+# Bağlantı fırtınası: accept kuyruğu (varsayılan 128 → SYN drop riski);
+# kernel somaxconn (8192) altında kalmalı.
+# Kernel listen() kuyruğu TEK KAYNAĞI — hem security (80-) hem pg_tune (90-)
+# sysctl şablonları bu değeri yazar.
+sysctl_somaxconn: 16384
+
+pgbouncer_listen_backlog: 4096
+# PgBouncer TEK iş parçacıklıdır — tek çekirdek doygunluğunda (≥ ~10-20k
+# TPS pooler yükü) so_reuseport=true + aynı config'le ek pgbouncer
+# instance'ları yatay ölçek sağlar (bkz. docs/tr/donanim-onerileri.md).
+pgbouncer_so_reuseport: false
+pgbouncer_max_client_conn: 1000      # FALLBACK (auto_tune ile override edilir)
+pgbouncer_default_pool_size: 25      # FALLBACK (auto_tune ile override edilir)
+pgbouncer_reserve_pool_size: 5       # FALLBACK (auto_tune ile override edilir)
+
+# =====================================================================
+#  BÖLÜM C — vBMC (Virtual BMC / IPMI)
+#  vbmc_host ve kvm_host_ip KALDIRILDI — hiçbir rol/playbook
+#  kullanmıyordu (KVM-provision döneminden ölü değişkenler) ve eski ağın
+#  (10.40.0.0/24) adresini taşıyorlardı. vBMC örnek ortamda yok.
+# =====================================================================
+vbmc_base_port: 6431
+vbmc_username: admin
+vbmc_password: "{{ vault_vbmc_password }}"
+
+# =====================================================================
+#  BÖLÜM D — REBOOT VE BEKLEME SÜRELERİ (03-security.yml)
+# =====================================================================
+# REBOOT POLİTİKASI (idempotent koşu):
+#   sec_reboot_policy: auto    → (varsayılan) yalnızca İLK sertleştirmede
+#                                veya canlı durum online uygulanamadığında
+#                                reboot; kurulmuş sistemde tekrar koşu
+#                                REBOOT ÜRETMEZ. Drop-in değişen servisler
+#                                reboot yerine kontrollü rolling restart alır.
+#   sec_reboot_policy: always  → eski davranış (her koşuda seri reboot)
+#   sec_reboot_policy: never   → asla reboot (gerekliyse raporda uyarı)
+# Varsayılan roles/security/defaults/main.yml içindedir; burada veya -e
+# ile ezilebilir. İlgili: sec_svc_restart_enabled, sec_leader_switchover,
+# sec_hardening_version (artırılırsa tek seferlik reboot doğrulaması).
+# Ortama göre ayarlayın:
+#   Hızlı VM (KVM):        varsayılan değerler yeterli
+#   Yavaş/fiziksel:        post_delay: 60  stabilize: 60  timeout: 600
+#   Çok yavaş (RAID/IPMI): post_delay: 90  stabilize: 90  timeout: 900
+sec_reboot_pre_pause: 10        # reboot öncesi operatör geri sayımı (s)
+sec_reboot_pre_delay: 5         # reboot komutu öncesi bekleme (s)
+# SSH'a kadar maksimum bekleme (s). DB düğümünde kapanış (TimeoutStopSec)
+# + açılış payı kadar olmalı: sabit 300, 270 sn'lik durdurmada
+# "timed out" deyip seri akışı yarıda bırakabilirdi.
+sec_reboot_timeout: "{{ [300, (patroni_timeout_stop_sec | int) + 300] | max }}"
+sec_reboot_connect_timeout: 5   # her SSH denemesi timeout (s)
+sec_reboot_post_delay: 30       # SSH sonrası test_command öncesi bekleme (s)
+sec_reboot_stabilize: 30        # AŞAMA 4 servis stabilizasyon bekleme (s)
+
+# ── Opsiyonel güvenlik modülleri (03-security.yml) ───────────────────
+# AIDE dosya bütünlüğü izleme: kritik ikili/konfig değişikliği
+# tespiti. İlk koşuda veritabanı başlatılır (birkaç dakika sürebilir),
+# sonra günlük systemd timer'ı ile kontrol edilir; yalnız FARK bulununca
+# journal'a yazar (log hijyeni). Meşru değişiklik sonrası taban çizgisi:
+#   aide --update && mv /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz
+sec_aide_enabled: true   # KALICI KURAL: AIDE kurulur + günlük kontrol + raporlanır
+# fail2ban: SSH brute-force koruması (EPEL). firewalld
+# entegrasyonu ile çalışır; FreeIPA/IdM erişimini etkilemez.
+# ── Kurumsal izleme (isteğe bağlı) ───────────────────────────────────
+# Merkezi syslog (TCP) + PCP (merkezi pmlogger; Grafana/Prometheus için
+# pmproxy). ÖRNEK ENVANTERDE HEPSİ KAPALIDIR: adresler boş bırakılmıştır,
+# böylece var olmayan sunuculara kayıt/iletim yapılmaz ve güvenlik duvarında
+# yabancı adrese kural açılmaz. Açmak için kendi adreslerinizi yazın.
+izleme_syslog_sunucu: ""                   # ör. 10.10.1.212 (merkezi rsyslog); boş = iletim yok
+izleme_syslog_hazir: false                 # merkez hazır olunca true
+izleme_syslog_port: 514
+izleme_syslog_protokol: tcp
+izleme_pmlogger_kaynaklari: []             # merkezi pmlogger (→ pmcd 44321); ör. [10.30.0.246]
+izleme_pmproxy_kaynaklari: []              # pmproxy 44322'ye erişecek adresler; ör. [10.10.1.211]
+# Grafana/Prometheus hedef kaydı: playbooks/22-grafana-izleme.yml
+izleme_grafana_sunucu: ""                  # ör. 10.10.1.211; boş = merkez kaydı yapılmaz
+# Yedekli izleme: aynı kayıt eş izleme sunucularına da yazılır (her birinde
+# Prometheus çalışır). YÜK: her ek sunucu hedeflere giden çekme isteğini bir
+# kat artırır (2 sunucu = 2 kat). Alanlar: adres (zorunlu), kullanici (root),
+# yetki_yukselt (false), python (/usr/bin/python3). Örnek:
+#   izleme_grafana_ek_sunucular:
+#     - adres: 10.10.1.210
+#       kullanici: sysadmin
+#       yetki_yukselt: true
+izleme_grafana_ek_sunucular: []
+izleme_merkez_alarm_eposta: ""               # Patroni alarm postası alıcısı; boş = sunucunun varsayılan hedefi
+izleme_lb_durum_enabled: true                # LB servis ve VIP durumu (mmv.ha.lb.*); iki rol de okur
+izleme_pgb_durum_enabled: true               # PgBouncer iç havuz istatistikleri (mmv.ha.pgb.*); iki rol de okur
+izleme_sistem_durum_enabled: true            # saat eşitlemesi ve sertifika bitişi (mmv.ha.sistem.*); iki rol de okur
+izleme_grafana_python: /usr/bin/python3.11 # OL 8: sistem Python'u 3.6, ansible için yetersiz
+izleme_patroni_metrik_kaynaklari: []       # Patroni REST /metrics (8008) kaynakları; ör. Prometheus adresleri
+
+# 5432'ye doğrudan erişim (HAProxy/PgBouncer dışı) verilecek ek kaynaklar
+# (ör. DBA sıçrama sunucusu). Boş = yalnız küme ve LB düğümleri.
+fw_pg_extra_sources: []
+
+# SSH hız sınırı muafiyeti: Ansible controller / AWX / sıçrama sunucusu
+# adresleri. DİKKAT: NAT arkasından gelen tüm trafik tek adresle görünür.
+sec_ssh_rate_limit_exempt_sources: []
+sec_fail2ban_enabled: false
+sec_fail2ban_bantime: "1h"
+sec_fail2ban_maxretry: 5
+sec_fail2ban_findtime: "10m"
+# Güvenilir ağlar fail2ban'dan muaf (yönetim ağı + cluster ağı önerilir)
+sec_fail2ban_ignoreip: "127.0.0.1/8 10.10.0.0/23 10.20.0.0/24"
+
+# =====================================================================
+#  BÖLÜM E — POSTGRESQL 18 TUNING
+#
+#  ÖNEMLİ: auto_tune_enabled: true (varsayılan) ise aşağıdaki bellek
+#  ve CPU değerleri YOKSAYILIR; roles/auto_tune donanımı okuyarak
+#  hesaplar ve set_fact ile override eder.
+#
+#  auto_tune_enabled: false yapılırsa bu değerler geçerli olur.
+#  Formüller (referans):
+#    shared_buffers        = RAM × 0.25
+#    effective_cache_size  = RAM × 0.75
+#    work_mem              = (shared_buffers / max_connections / 4) MB
+#    maintenance_work_mem  = RAM × 0.05  (max 2GB)
+#    max_worker_processes  = vCPU sayısı
+#    max_parallel_workers  = vCPU / 2
+#
+#  Sabit değerler (auto_tune kapalıyken veya fallback olarak):
+# =====================================================================
+
+# ── Bağlantı ve Bellek ───────────────────────────────────────────────
+pg_max_connections: 250               # PgBouncer pool yönetir; PG bağlantısı düşük kalır
+pg_superuser_reserved_connections: 5
+pg_shared_buffers: "16GB"             # FALLBACK (auto_tune ile override edilir)
+# patroni.service TimeoutStopSec: kapanış checkpoint'i
+# en kötü durumda shared_buffers'ın TAMAMINI diske indirir. Süre =
+# shared_buffers / asgari yazma hızı × 1,5 pay + 30 sn (Patroni/etcd işleri),
+# en az 120 sn. Asgari hız lab ölçümüdür (CHECKPOINT: 276 MB / 10,4 sn ≈
+# 26 MB/s) — üretim diskinde ölçülüp artırılabilir (süre kısalır).
+patroni_stop_min_write_mbps: 25
+# TAVAN: süre shared_buffers ile doğrusal büyür (64 GB → ~66 dk);
+# reboot/yama akışlarının zaman aşımlarını ve systemd reboot.target 30 dk
+# sınırını aşmasın diye 1200 sn ile sınırlanır. Büyük RAM'de planlı
+# akışlar durdurmadan ÖNCE CHECKPOINT alır (kume-db-checkpoint.yml) —
+# kapanış checkpoint'i neredeyse boş gelir. Reboot zaman aşımları bu
+# değerden türetilir (sec_reboot_timeout, 19 yama reboot_timeout).
+# NOT: değer auto_tune'un pg_shared_buffers'ından türer; auto_tune
+# kapalıysa 16GB fallback'i kullanılır (1013 sn).
+patroni_timeout_stop_sec: >-
+  {{ [[120, (((pg_shared_buffers | human_to_bytes) / 1048576
+              / (patroni_stop_min_write_mbps | int) * 1.5) | int) + 30] | max,
+      patroni_timeout_stop_max_sec | int] | min }}
+patroni_timeout_stop_max_sec: 1200
+pg_huge_pages: "try"                  # FALLBACK: auto_tune RAM≥64GB→"on", <64GB→"try" (güvenli fallback)
+# temp_buffers: 32 MB → 8 MB
+# (PostgreSQL varsayılanı). Oturum başına YEREL tampondur; overcommit=2
+# altında 250 bağlantıda teorik taahhüt 32 MB ile CommitLimit'in %136'sı,
+# 8 MB ile %95'i. Kademeli test: sığan geçici tabloda fark yok,
+# taşmada −%3-7 TPS.
+# Büyük geçici tablo kullanan rapor/ETL rolleri rol düzeyinde artırır:
+#   ALTER ROLE rapor SET temp_buffers = '32MB';   (DB ekibi)
+pg_temp_buffers: "8MB"
+pg_work_mem: "16MB"                   # FALLBACK (auto_tune ile override edilir)
+pg_maintenance_work_mem: "1GB"        # FALLBACK (auto_tune ile override edilir)
+pg_effective_cache_size: "48GB"       # FALLBACK (auto_tune ile override edilir)
+pg_shared_preload_libraries: "pg_stat_statements"
+
+# ── WAL ve Checkpoint ────────────────────────────────────────────────
+pg_wal_level: "replica"               # replica (HA zorunlu)
+pg_wal_buffers: "128MB"               # PG auto (-1) değeri 1 WAL segmentiyle (16MB)
+                                      # TAVANLIDIR (eski "%3=1.9GB olur" iddiası
+                                      # yanlıştı —); 128MB, çok yüksek
+                                      # WAL üretimi için BİLİNÇLİ yükseltmedir
+pg_wal_compression: "lz4"            # PG 15+: pglz|lz4|zstd  (lz4 en iyi denge)
+pg_wal_log_hints: "on"               # pg_rewind için zorunlu
+pg_wal_keep_size: "2GB"              # yüksek yük replikasyon gecikmesi güvenlik tamponu
+pg_min_wal_size: "2GB"
+pg_max_wal_size: "16GB"              # NVMe hızlı checkpoint yapar; büyük WAL segmenti OK
+# KRİTİK — replication slot WAL tavanı (FALLBACK; auto_tune WAL diskinden hesaplar):
+# use_slots=true iken düşen/geride kalan bir replica'nın slot'u WAL'i SINIRSIZ
+# biriktirir (varsayılan -1) → WAL diski dolarsa PRIMARY YAZAMAZ ve DURUR.
+# Tavan aşılırsa Patroni slot'u 'lost' işaretler; replica reinit edilir —
+# replica kaybı, primary kaybından iyidir. auto_tune: WAL_fs − max_wal − 3GB.
+pg_max_slot_wal_keep_size: "8GB"
+pg_checkpoint_timeout: "20min"       # daha seyrek checkpoint (NVMe burst kaldırır)
+pg_checkpoint_completion_target: "0.9"
+pg_checkpoint_warning: "30s"
+pg_track_wal_io_timing: "on"         # PG 14+ WAL IO istatistikleri
+
+# ── Replikasyon (HA) ──────────────────────────────────────────────────
+pg_max_wal_senders: 10
+pg_max_replication_slots: 10
+pg_hot_standby: "on"
+pg_hot_standby_feedback: "on"        # long-running replica sorgularını koru
+pg_wal_receiver_status_interval: "5s"
+pg_max_standby_streaming_delay: "30s"
+pg_recovery_prefetch: "on"           # PG 15+ varsayılanı 'try'dır ('on' değil);
+                                     # 'on' fadvise yoksa hata verir — bilinçli
+
+# ── Sorgu Planlayıcı ─────────────────────────────────────────────────
+# Eski 4.0 değeri kendi lejantında HDD değeriydi ve dosyanın geri kalanı
+# (checkpoint/WAL/io yorumları) SSD-NVMe varsayıyordu — planlayıcıyı gereksiz
+# seq scan'e itiyordu. Sanal/SSD-arkalı ortam için 1.1; gerçek değeri
+# 11-disk-kalibrasyon ölçümüyle doğrulayın.
+pg_random_page_cost: "1.1"           # NVMe: 1.0 | SSD/sanal: 1.1 | HDD: 4.0
+# PG 18 notu: io_method=io_uring ile bu parametrenin anlamı
+# değişti — artık backend-başına AIO eşzamanlılığıdır (PG18 varsayılanı 16);
+# eski "NVMe: 1000" kademesi PG≤17 posix_fadvise dönemine aittir. 100,
+# io_uring altında makul bir orta değerdir.
+pg_effective_io_concurrency: 100
+pg_maintenance_io_concurrency: 100  # VACUUM/ANALYZE eşzamanlılığı (aynı not geçerli)
+pg_default_statistics_target: 100
+pg_enable_partitionwise_join: "on"
+pg_enable_partitionwise_aggregate: "on"
+
+# ── Paralel Sorgu ────────────────────────────────────────────────────
+pg_max_worker_processes: 8           # FALLBACK (auto_tune ile override edilir)
+pg_max_parallel_workers: 4           # FALLBACK (auto_tune ile override edilir)
+pg_max_parallel_workers_per_gather: 2
+pg_max_parallel_maintenance_workers: 2
+
+# ── JIT ──────────────────────────────────────────────────────────────
+pg_jit: "on"
+pg_jit_above_cost: 100000
+pg_jit_inline_above_cost: 500000
+pg_jit_optimize_above_cost: 500000
+
+# ── PostgreSQL 18 Yeni Parametreler ──────────────────────────────────
+# io_uring: Linux 5.1+ (RHEL 9: 5.14) — asenkron I/O backend
+# worker: geleneksel worker thread I/O | sync: senkron (en basit)
+pg_io_method: "io_uring"
+# WAL özetleme — artımlı yedekleme (pg_basebackup --incremental) için gerekli
+pg_summarize_wal: "off"
+# ALTER SYSTEM: Patroni-yönetimli kümede 'off' önerilir — kullanıcılar DCS
+# dışında parametre değiştirip küme tutarlılığını bozamaz. Tüm parametre
+# değişiklikleri patronictl edit-config (DCS) üzerinden yapılır.
+pg_allow_alter_system: "off"
+
+# ── Autovacuum ───────────────────────────────────────────────────────
+pg_autovacuum: "on"
+pg_autovacuum_max_workers: 3         # FALLBACK (auto_tune ile override edilir)
+pg_autovacuum_vacuum_cost_delay: "2ms"       # PG 13+ varsayılanı (eski: 20ms)
+pg_autovacuum_vacuum_cost_limit: 800         # NVMe: daha yüksek I/O bütçesi
+pg_autovacuum_vacuum_scale_factor: "0.05"    # tablo × %5 = vacuum tetikle
+pg_autovacuum_analyze_scale_factor: "0.02"  # tablo × %2 = analyze tetikle
+pg_autovacuum_vacuum_insert_scale_factor: "0.05"
+pg_autovacuum_vacuum_threshold: 50
+pg_autovacuum_analyze_threshold: 50
+pg_vacuum_cost_page_hit: 1
+pg_vacuum_cost_page_miss: 2
+pg_vacuum_cost_page_dirty: 20
+
+# ── Loglama ──────────────────────────────────────────────────────────
+pg_log_min_duration_statement: 1000   # ms: yavaş sorguları logla
+pg_log_checkpoints: "on"
+pg_log_connections: "off"             # yüksek bağlantı ortamında kapat
+pg_log_disconnections: "off"
+pg_log_lock_waits: "on"
+pg_log_temp_files: 0                  # tüm geçici dosyaları logla (0=hepsi)
+pg_log_autovacuum_min_duration: 1000
+pg_log_line_prefix: "'%m [%p] %q%u@%d '"
+pg_log_timezone: "UTC"
+# DDL denetim izi: tüm şema değişiklikleri (CREATE/ALTER/DROP)
+# loglanır. "none"=kapalı | "ddl" | "mod" (ddl+INSERT/UPDATE/DELETE) | "all"
+# (all yüksek hacimde log üretir — denetim için pgaudit tercih edin).
+pg_log_statement: "ddl"
+
+# ── Log dizini — PGDATA'DAN AYRI (pgaudit + PG logları buraya) ───────
+# pgaudit varsayılan açık olduğundan, log_directory PGDATA'dan
+# ayrılır — aksi halde denetim logları PGDATA LV'sini doldurup lideri
+# düşürebilir (mount ayrımı ilkesi). pgaudit'in ayrı log
+# dizini olmadığından hem PG hem pgaudit logları BU dizine yazılır;
+# denetim satırları log_line_prefix ile ayırt edilir (aynı dosya modeli).
+# CANLI/PROD: bu yol kurulum ÖNCESİ ayrı LV olarak mount edilir; storage
+# rolü mount durumunu doğrular. log_directory reload ile uygulanır (restart
+# gerekmez); logging_collector zaten on.
+pg_log_dir: "/var/lib/pgsql/log-audit"
+# Log dosyası boyut tavanı — log FS taşmasını önler;
+# PG bu boyuta ulaşınca yeni dosyaya döner (age=günlük ile birlikte).
+pg_log_rotation_size: "100MB"
+# PROD: log dizini AYRI LV mount DEĞİLSE storage rolü kurulumu DURDURUR
+# (fail-fast — canlıda log seli PGDATA'yı düşürmesin). Lab/esnek ortamda
+# false: dizin PGDATA LV'sinde oluşturulur ve yalnız UYARI verilir.
+pg_log_require_separate_mount: false
+
+# ── Güvenlik ─────────────────────────────────────────────────────────
+pg_password_encryption: "scram-sha-256"
+# pgaudit (oturum/nesne denetimi, KVKK denetim izi):
+# VARSAYILAN AÇIK. Kapsam 'ddl, role' bilinçli seçildi — DÜŞÜK
+# hacim (nadir olaylar: şema + yetki değişiklikleri), YÜKSEK güvenlik/uyum
+# değeri, ihmal edilebilir performans etkisi. 'write'/'read'/'all' ASLA
+# varsayılan yapılmamalı (OLTP'de log seli → log FS + performans riski).
+# DİKKAT: shared_preload_libraries restart ister — sıfırdan kurulumda
+# bootstrap'ta yazıldığından ek maliyet YOK; mevcut kümede etkinleştirme
+# bakım penceresinde 'patronictl restart --pending' gerektirir.
+# NOT: pgaudit'in bağımsız log dizini yoktur — çıktısı PG log altyapısına
+# (log_directory) gider; bu yüzden log_directory ayrı mount'a taşınır (aşağı).
+pg_pgaudit_enabled: true
+pg_pgaudit_log: "ddl, role"           # en az 'ddl, role' (denetim izi için)
+pg_ssl: "off"                         # TLS: patroni TLS konfigürasyonu ile etkinleştirin
+
+# ── İzleme ───────────────────────────────────────────────────────────
+pg_track_io_timing: "on"
+pg_track_functions: "all"
+pg_track_activity_query_size: 2048
+pg_pg_stat_statements_max: 10000
+pg_pg_stat_statements_track: "all"
+
+# ── OS Tuning (pg_tune rolü) ─────────────────────────────────────────
+pg_os_sysctl_enabled: true
+pg_os_thp_mode: "never"               # PG önerisi NEVER: explicit
+                                      # HugeTLB (vm.nr_hugepages + huge_pages=try/on)
+                                      # THP'den bağımsızdır — never PG'yi ETKİLEMEZ;
+                                      # madvise'da khugepaged + madvise'lı kütüphaneler
+                                      # latency spike üretebilir
+# Eski değerler (none/0) "NVMe" gerekçeliydi ama ortam sanal
+# SCSI+LVM; NVMe istisnası zaten io_scheduler.yml'de per-device ele alınıyor.
+# readahead=0, seq scan prefetch'ini kapatıyordu.
+pg_os_io_scheduler: "mq-deadline"    # sanal/SCSI disk: mq-deadline (NVMe per-device none)
+pg_os_readahead_kb: 128              # sanal/SCSI+LVM: 128KB (NVMe per-device 0)
+# Huge pages: 0 = shared_buffers'dan otomatik hesapla
+# 64GB shared_buffers → 64×1024MB/2MB × 1.15 ≈ 37683 huge page (~73.6 GB ayrılır)
+pg_os_nr_hugepages: 0
+
+# Dirty page politikası (büyük RAM'e göre):
+#   auto  → RAM ≥ eşik ise MUTLAK BAYT (512MB/64MB — RHEL tuned 'postgresql'
+#           profiliyle aynı), altında klasik ORAN (%15/%5).
+#           Neden: 1TB RAM'de %15 = 157GB kirli sayfa → checkpoint I/O fırtınası.
+#   bytes → her zaman mutlak bayt   |   ratio → her zaman oran
+# pg_tune sysctl şablonu ve os_tune tuned profili AYNI değerleri yazar.
+pg_os_dirty_policy: auto
+pg_os_dirty_ram_threshold_mb: 32768   # 32GB
+pg_os_dirty_bytes_mb: 512             # PLP'li enterprise NVMe bunu <1sn'de boşaltır
+pg_os_dirty_background_bytes_mb: 64
+pg_os_dirty_ratio: 15                 # oran modu değerleri (küçük RAM)
+pg_os_dirty_background_ratio: 5
+
+# ── OS Tuning (os_tune rolü — tuned + KSM) ───────────────────────────
+# RHEL tuned profil yönetimi: PG düğümleri 'patroni-postgresql'
+# (tuned-profiles-postgresql tabanlı), LB düğümleri 'patroni-haproxy'
+# (network-throughput tabanlı). KSM/ksmtuned DB sunucusunda kapatılır.
+# ── vm.swappiness hedefi (KESİN KURAL) ───────────────────────────────
+# TÜM sunucular (patroni + haproxy + backup) = 1. Tek kaynak: 80-ha-
+# security.conf (security), 90-postgresql.conf (pg_tune) ve iki tuned
+# proje profili (os_tune) bu değeri kullanır. Kurum kararı: 1 —
+# "mecbur kalmadıkça anonim sayfa süpürme" (POSTGRESQL-MEMORY
+# -GUIDE 4.4). /etc/sysctl.conf sysctl'in EN SON okuduğu dosyadır ve
+# sysctl.d'yi ezer; proje dışı tanımlar os_tune tarafından yedeklenip
+# yoruma alınır ve ETKİN değer doğrulanır.
+# ── vm.watermark_scale_factor — VARSAYILANDA BIRAKILIR ──
+#
+# KARAR: çekirdek varsayılanı (10) korunur; bu dosya sysctl satırı YAZMAZ.
+# GEREKÇE — üretim ölçümü (sosreport, /proc/vmstat):
+#   Üretim sunucusu (125 GB, 10 GÜN uptime): allocstall=0, pgscan_direct=0,
+#     pgscan_kswapd=0, kswapd_low_wmark_hit_quickly=0
+#     → 10 gün boyunca kswapd HİÇ çalışmamış; bellek baskısı yok.
+#   125 GB'lık Patroni düğümleri (üretim): aynı şekilde HEPSİ SIFIR.
+#   Yoğun sunucu (62 GB, 54 gün uptime, yük ort. 13): allocstall ~28/gün,
+#     direct reclaim payı %0,01 → geri kazanımın %99,99'u kswapd'de.
+# Çekirdek belgesi bu parametreyi "allocstall yüksek" VEYA
+# "kswapd_low_wmark_hit_quickly yüksek" olduğunda artırmayı önerir.
+# Bizim PG düğümlerimizde iki sinyal de YOK → artırmak, olmayan bir
+# soruna karşılık RAM'i page cache yerine boş tutmak olurdu.
+#
+# Kademeli değerler HAZIR ama KAPALI: ölçüm (MEM-02 + PSI) direct reclaim
+# payının kalıcı olarak yükseldiğini gösterirse aşağıdaki anahtar açılır.
+#   ansible-playbook ... -e pg_os_watermark_kademeli=true
+pg_os_watermark_kademeli: false
+pg_os_watermark_kademeler:
+  - { ust_mb: 32768,  deger: 50 }     # ≤ 32 GB  → bant 164 MB
+  - { ust_mb: 131072, deger: 100 }    # ≤ 128 GB → bant 655 MB - 1,3 GB
+pg_os_watermark_ust_kademe: 200       # > 128 GB → bant 5,1 GB (256 GB)
+
+pg_os_swappiness: 1
+swappiness_fix_conflicting: true
+os_tune_enabled: true
+os_tune_disable_ksm: true
+
+# ── Log Yönetimi (logging rolü — journald + rsyslog + logrotate) ─────
+# journald: kalıcı depolama + boyut tavanı (disk taşması imkânsız)
+# KANIT PENCERESİ KARARI (alan boyutundan türetilir):
+#  • /var/log/journal KENDİ LV'sindeyse: journald alanın %70'ini kullanır,
+#    %25 boş bırakır; zaman üst sınırı (MaxRetentionSec) da yazılır.
+#  • Ayrı LV YOKSA journal alanı paylaşır (/var/log, /var ya da /). O
+#    durumda journal "misafir"dir: alanın yalnız %10'u (mutlak tavan
+#    2048 MiB), %15 boş bırakılır ve aynı zaman üst sınırı uygulanır.
+#    Bu şekil systemd'nin kendi varsayılan politikasıyla aynıdır
+#    (MaxUse %10 / KeepFree %15); fark, tavanın ve zaman sınırının
+#    bizim kararımız olmasıdır. İşletim sistemini bizim kurmadığımız
+#    ortamda / ya da /var küçük olabilir — sabit 2G yazmak o alanı
+#    PGDATA/denetim loglarıyla paylaşan sunucuda haksız pay demektir.
+#  • Hesaplanan tavan 256 MiB'in altına düşerse SORUN raporlanır
+#    (kanıt penceresi kısa kalır → ayrı LV ya da merkezi log önerilir).
+#  • systemd 252 SystemMaxUse için YÜZDE kabul etmez (günlük iletisi:
+#    "Failed to parse size value, ignoring: 85%") → rol MiB'e çevirir.
+#  • DÜZELTME: keep_free "1G%" yazılmıştı → journald satırı ayrıştıramayıp
+#    SESSİZCE yok sayıyordu; KeepFree koruması fiilen YOKTU.
+# Pay %85 -> %70, boş %10 -> %25. Adanmış bölüm tavana dayanınca dosya sistemi
+# doluluğu %85-90 oluyor ve "Dosya sistemi doluyor" (%80, kurum kuralı) alarmı sürekli ateşliyordu.
+logging_journald_dedicated_pct: 70       # adanmış LV'de journald payı (%)
+logging_journald_keep_free_pct: 25       # adanmış LV'de boş bırakılacak (%)
+logging_journald_shared_pct: 10          # paylaşımlı alanda pay (%)
+logging_journald_shared_keep_free_pct: 15  # paylaşımlı alanda boş (%)
+logging_journald_shared_max_mb: 2048     # paylaşımlı alanda mutlak tavan
+logging_journald_min_mb: 64              # alt sınır
+logging_journald_uyari_mb: 256           # altında SORUN raporlanır
+logging_journald_min_retention_days: 8   # EN AZ (ölçümle doğrulanır)
+logging_journald_max_retention_days: 28  # alan yetiyorsa üst sınır (her iki kipte yazılır)
+logging_journald_max_retention: "{{ logging_journald_max_retention_days }}day"
+logging_journald_max_file_sec: "1day"    # her gün ayrı dosya
+logging_journald_rate_interval_sec: 30  # rate limit penceresi
+logging_journald_rate_burst: 50000      # pencere başına mesaj (patroni heartbeat yoğun)
+# HAProxy trafik logu ayrıştırma + rotasyon (yalnız haproxy grubunda)
+logging_haproxy_rotate_keep: 14         # gün
+logging_haproxy_maxsize: "500M"         # boyut aşımında beklemeden döndür
+logging_pgbouncer_rotate_keep: 14
+logging_pgbouncer_maxsize: "200M"
+
+# =====================================================================
+#  BÖLÜM G — YEDEKLEME (pgBackRest + PITR) — OPSİYONEL
+# =====================================================================
+# İnventory'de 'backup' grubu TANIMLIYSA otomatik etkinleşir:
+#   - Repo host (backup grubu): pgBackRest deposu + TLS server (8432)
+#   - PG düğümleri: archive_mode=on + archive-push (async) + repodan
+#     replika reinit (create_replica_methods: pgbackrest)
+# Grup yoksa: backup_enabled=false → arşivleme kapalı, mimari yedeksiz.
+# Plan/tatbikat runbook: docs/tr/yedekleme-pgbackrest-plani.md
+backup_enabled: "{{ (groups['backup'] | default([])) | length > 0 }}"
+
+pgbackrest_stanza: "{{ patroni_scope }}"
+# Yedek trafiği PUBLIC ağda akar (cluster ağı etcd/replikasyona ayrılmıştır)
+pgbackrest_repo_host: >-
+  {{ hostvars[groups['backup'][0]].node_public_ip
+     if (backup_enabled | bool) else '' }}
+pgbackrest_repo_host_cn: >-
+  {{ hostvars[groups['backup'][0]].node_name
+     if (backup_enabled | bool) else '' }}
+pgbackrest_tls_port: 8432          # PG düğümlerinin TLS kapısı (yedek sunucusu buraya bağlanır)
+# Bu kümenin YEDEK SUNUCUSUNDAKİ TLS kapısı. Yedek sunucusu birden çok kümeye
+# hizmet veriyorsa her kümeye AYRI kapı verilir (8432, 8433, ...); kurulum
+# kapının başka bir stanzaya ait olmadığını denetler.
+pgbackrest_repo_tls_port: "{{ pgbackrest_tls_port }}"
+pgbackrest_repo_path: /var/lib/pgbackrest
+# Repo diski (example.com: 100G SCSI, kararlı by-path — bkz. pgdata_disk notu)
+pgbackrest_repo_disk: /dev/disk/by-path/pci-0000:01:02.0-scsi-0:0:0:1
+pgbackrest_spool_path: /var/spool/pgbackrest   # PG düğümü async arşiv tamponu
+
+# Retention: 2 full = PITR penceresi (haftalık full ile ~14 gün)
+pgbackrest_retention_full: 2
+pgbackrest_process_max_repo: 3      # repo host paralelliği (4 vCPU'da 3)
+pgbackrest_process_max_client: 2    # PG düğümü arşiv paralelliği
+pgbackrest_archive_timeout: 60      # sn — RPO tavanı (≤1 dk)
+
+# Repo şifreleme (AES-256-CBC) — parola vault'ta
+pgbackrest_cipher_pass: "{{ vault_pgbackrest_cipher_pass }}"
+
+# Zamanlama (cron, repo host): full Pazar 01:00, diff Pzt-Cmt 01:00, check 06:00
+pgbackrest_cron_full_dow: "0"
+pgbackrest_cron_diff_dow: "1-6"
+pgbackrest_cron_backup_hour: "1"
+pgbackrest_cron_check_hour: "6"
+
+# ── SEÇENEK 3: MERKEZİ YEDEKLEME SİSTEMİ (repo2 — OPSİYONEL) ─────────
+# Kurumsal/merkezi pgBackRest sunucusu İKİNCİ repo olarak eklenir
+# (repo1 = patroni-backup KALIR — hibrit Model B). Resmi davranış
+# (user guide "Multiple Repositories" [K9]): archive-push TÜM repolara
+# iter; biri erişilemezse diğerine devam eder (archive-async=y şart:
+# pgbackrest_archive_async: true yapın, varsayılan kapalıdır); pg_wal ancak HİÇBİR repoya itilemezse büyür; yedekler
+# repo başına AYRI zamanlanır (merkezi taraf kendi cron'unu koşar).
+#
+# Etkinleştirme SIRASI (yanlış sıra = arşiv kuyruğu birikir):
+#   1) Teslim paketini üret: ansible-playbook playbooks/08-backup.yml
+#      --tags repo2 -e pgbackrest_repo2_enabled=true  (host/cn dolu olmalı)
+#   2) Paketi yedekleme sorumlusuna GÜVENLİ kanaldan ilet; karşı taraf
+#      yapılandırmayı uygular + stanza-create koşar (paket README'sinde).
+#   3) Burada pgbackrest_repo2_enabled: true yap ve 08-backup'ı çalıştır
+#      → istemciler repo2'ye arşiv itmeye başlar.
+pgbackrest_repo2_enabled: false
+pgbackrest_repo2_host: ""            # merkezi sunucu adresi (IP/FQDN)
+pgbackrest_repo2_host_cn: ""         # merkezi sunucunun TLS sertifika CN'i
+                                     # (paketle bu CN'e sertifika ÜRETİLİR)
+pgbackrest_repo2_tls_port: 8432      # merkezi taraf ayrı instance kurarsa değiştirin (ör. 8433)
+
+# =====================================================================
+#  BÖLÜM F — DB TEST (pgbench)
+# =====================================================================
+db_test_haproxy_host: "{{ haproxy_vip }}"
+db_test_write_port: "{{ haproxy_write_port }}"
+db_test_read_port: "{{ haproxy_read_port }}"
+db_test_db_user: postgres
+db_test_db_password: "{{ super_password }}"
+db_test_db_name: pgbench_test
+db_test_scale: 100
+db_test_clients: 15
+db_test_threads: 2
+db_test_duration: 90
+db_test_cleanup: false
+db_test_report_dir: "{{ proje_rapor_dizin }}"
+
+# =====================================================================
+#  BÖLÜM F — HEALTH (Altyapı sağlık raporu)
+# =====================================================================
+health_report_dir: "{{ proje_rapor_dizin }}"
+health_log_dir: "{{ proje_kok }}/logs"
+health_log_lines: 100
+health_since_hours: 24
+health_pcp_enabled: true
+health_pcp_samples: 5
+health_pcp_interval: 2
+health_cpu_warn_pct: 80
+health_mem_warn_pct: 85
+health_disk_warn_pct: 80
+health_load_warn_factor: 2.0
+health_repl_lag_warn_sec: 30
+health_pg_conn_warn_pct: 80
+health_pcp_analysis_hours: 24
+health_pcp_top_n: 10
+
+# =====================================================================
+#  BÖLÜM H — FREEIPA/IdM KİMLİK DOĞRULAMA (ipa_auth rolü — 09-ipa-auth.yml)
+# =====================================================================
+# Test ortamında uçtan uca IPA entegrasyonu
+# sınandı. postgres + replicator DAİMA yerel scram (küme kurtarma IPA'ya
+# bağımlı olamaz — rol tasarım ilkesi). IPA-tarafı nesneler (3 servis
+# hesabı, ipa_dba/ipa_appteam grupları, insan kullanıcılar) IPA'da ELLE
+# yönetilir; bu rol yalnız PG/PgBouncer tarafını eşler.
+ipa_auth_enabled: false   # örnek envanterde kapalı; FreeIPA/IdM ortamınız varsa true
+# PgBouncer IPA HBA dosyası — TEK KAYNAK: ipa_auth yazar, pgbouncer
+# şablonu varlığına bakıp auth_type=hba üretir. İki rolde ayrı tanım yolu
+# ayrıştırıp iki-yazar sorununu geri getirirdi.
+ipa_auth_pgbouncer_hba_file: "/etc/pgbouncer/pgbouncer_hba.conf"
+
+# IPA-tarafı provizyon kimliği (vault'tan —):
+# kinit bu hesapla yapılır; hedef düğümde elle bilet gerekmez.
+# Vault'ta ipa_auth_admin_* YOKSA (yok) boş kalır → rol vault
+# yerine düğümdeki mevcut Kerberos biletini kullanır ('kinit admin'). Eski
+# eşleme tanımsız değişkene gidiyordu ve rolün bilet yolunu hiç açmıyordu.
+ipa_auth_ipa_admin_user: "{{ ipa_auth_admin_user | default('admin') }}"
+ipa_auth_ipa_admin_password: "{{ ipa_auth_admin_password | default('') }}"
+
+# İnsan LOGIN rolleri (IPA kullanıcı adlarıyla birebir; test hesapları)
+ipa_auth_human_users:
+  - { name: "dba1", group: "ipa_dba", options: "CREATEDB CREATEROLE" }
+  - { name: "app1", group: "ipa_appteam" }

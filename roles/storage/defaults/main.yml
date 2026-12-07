@@ -1,0 +1,13 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  storage — varsayılan disk aygıt yolları
+#
+#  Ortama göre inventory/group_vars/all/vars.yml içinden geçersiz kılınır:
+#    virtio  : /dev/vdb, /dev/vdc   (KVM/libvirt varsayılanı)
+#    SCSI    : /dev/sdb, /dev/sdc   (VMware, bazı bulutlar)
+#    NVMe    : /dev/nvme1n1, /dev/nvme2n1
+# =====================================================================
+pgdata_disk: /dev/vdb    # PGDATA fiziksel diski → vg_pgdata → /var/lib/pgsql
+pgwal_disk: /dev/vdc     # WAL fiziksel diski (separate_wal: true ise) → vg_pgwal → /var/lib/pgwal

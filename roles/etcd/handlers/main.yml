@@ -1,0 +1,51 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+- name: reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+# ENTERPRISE DAVRANIŞ: etcd config değişikliğinde restart
+# artık ROLLING yapılır (throttle: 1 → düğümler SIRAYLA) ve her düğümde
+# yerel endpoint sağlığı beklenir → quorum hiçbir anda kaybolmaz.
+# Eski davranış: 3 üye AYNI ANDA restart → kısa süreli quorum kaybı →
+# Patroni DCS erişim hatası / leader-key riski.
+#
+# İlk kurulum özel durumu: servis henüz ÇALIŞMIYORSA restart ATLANIR —
+# başlatma 'etcd başlat ve etkinleştir' görevine bırakılır (3 üye aynı
+# adımda başlamalı ki ilk quorum oluşabilsin).
+- name: restart etcd
+  ansible.builtin.shell: |
+    set -o pipefail
+    if ! systemctl is-active --quiet etcd; then
+      rm -f /run/etcd-yeniden-baslatma-bekliyor
+      echo "SKIPPED: etcd çalışmıyor — başlatma start görevine bırakıldı"
+      exit 0
+    fi
+    # Saglik kapisi: throttle yalniz eszamanliligi sinirlar; bir dugumde
+    # isleyici dusse de Ansible siradaki dugumde surdurur (any_errors_fatal
+    # bunu onlemez, yerel sinamayla goruldu). Bu yuzden her uye yeniden
+    # baslatilmadan ONCE tum uc noktalarin saglikli oldugunu kendisi denetler:
+    # onceki uye saglikli donmediyse bu uye yeniden BASLATILMAZ.
+    {% if etcd_saglik_kapisi | default(true) | bool %}
+    if ! etcdctl --endpoints={{ etcd_client_endpoints }} {{ etcdctl_tls_flags }} \
+         --command-timeout=5s endpoint health >/dev/null 2>&1; then
+      echo "DURDU: kumede sagliksiz uc nokta var; bu uye yeniden baslatilmadi"
+      exit 1
+    fi
+    {% endif %}
+    systemctl restart etcd
+    for i in $(seq 1 30); do
+      if etcdctl --endpoints={{ etcd_scheme }}://{{ node_cluster_ip }}:2379 \
+           {{ etcdctl_tls_flags }} endpoint health >/dev/null 2>&1; then
+        rm -f /run/etcd-yeniden-baslatma-bekliyor
+        echo "RESTARTED_HEALTHY"
+        exit 0
+      fi
+      sleep 2
+    done
+    echo "RESTARTED_UNHEALTHY: 60s içinde sağlıklı olmadı"
+    exit 1
+  throttle: 1
+  register: _etcd_restart_result
+  changed_when: "'RESTARTED' in _etcd_restart_result.stdout"

@@ -1,0 +1,136 @@
+# /etc/sysctl.d/90-postgresql.conf
+# PostgreSQL 18 performans optimizasyonu — ansible tarafından yönetilir
+# Güvenlik parametreleri: /etc/sysctl.d/80-ha-security.conf (security rolü)
+# Değişiklik için: group_vars/all/vars.yml → pg_os_* değişkenleri
+
+# ── Bellek Yönetimi ────────────────────────────────────────────────────────────
+# swappiness=1: RAM mümkün olduğunca uzun kullanılır, swap son çare
+# DB sunucularda 0 değil 1: vm çökme riskini azaltır
+vm.swappiness = {{ pg_os_swappiness | default(1) }}
+
+# ── kswapd tepki bandı ───────────────────────────────────────────────
+# KARAR: çekirdek varsayılanı (10) korunur — kendi üretim
+# verimizde PG düğümlerinde direct reclaim YOK (125 GB'lık üretim
+# düğümlerinde allocstall=0, pgscan_kswapd=0, 10 gün uptime). Artırmak,
+# olmayan bir soruna karşılık RAM'i boş tutmak olurdu.
+# Ölçüm direct reclaim payının yükseldiğini gösterirse:
+#   -e pg_os_watermark_kademeli=true  (RAM'e göre 50/100/200)
+{% if pg_os_watermark_kademeli | default(false) | bool %}
+# Bu düğüm {{ (ansible_memtotal_mb | default(0) | int / 1024) | round(1) }} GB RAM →
+# bant ≈ {{ ((ansible_memtotal_mb | default(0) | int) * (pg_os_watermark_scale_factor | int) / 10000) | round | int }} MB
+vm.watermark_scale_factor = {{ pg_os_watermark_scale_factor }}
+{% endif %}
+
+{% set _ram_mb = ansible_memtotal_mb | int %}
+{% set _policy = pg_os_dirty_policy | default('auto') %}
+{% set _bytes_mode = _policy == 'bytes'
+     or (_policy == 'auto' and _ram_mb >= (pg_os_dirty_ram_threshold_mb | default(32768) | int)) %}
+{% if _bytes_mode %}
+# Dirty page limitleri — MUTLAK BAYT modu (büyük RAM)
+# RAM={{ (_ram_mb / 1024) | round(0) | int }}GB ≥ eşik {{ ((pg_os_dirty_ram_threshold_mb | default(32768) | int) / 1024) | int }}GB: oran-bazlı limit (%15) burada
+# {{ (_ram_mb * 15 // 100 / 1024) | round(0) | int }}GB kirli sayfa demek olurdu → checkpoint anında dakikalarca
+# süren I/O fırtınası. RHEL tuned 'postgresql' profili de aynı nedenle
+# mutlak bayt kullanır (512MB/64MB). Kernel bu anahtarlar yazılınca
+# ratio karşılıklarını otomatik sıfırlar — İKİSİ BİRDEN yazılmaz.
+# Değişiklik: vars.yml → pg_os_dirty_policy / pg_os_dirty_*_mb
+vm.dirty_background_bytes = {{ (pg_os_dirty_background_bytes_mb | default(64) | int) * 1048576 }}
+vm.dirty_bytes = {{ (pg_os_dirty_bytes_mb | default(512) | int) * 1048576 }}
+{% else %}
+# Dirty page oranları — ORAN modu (RAM {{ (_ram_mb / 1024) | round(1) }}GB < eşik {{ ((pg_os_dirty_ram_threshold_mb | default(32768) | int) / 1024) | int }}GB;
+# küçük RAM'de oranlar makul mutlak değerlere denk gelir)
+# ratio=15: RAM'in %15'i dirty page = checkpoint'e kadar birikebilir
+# background_ratio=5: arka plan temizliği %5'te başlar
+vm.dirty_ratio = {{ pg_os_dirty_ratio | default(15) }}
+vm.dirty_background_ratio = {{ pg_os_dirty_background_ratio | default(5) }}
+{% endif %}
+
+# Dirty page yaşı ve flush aralığı (centiseconds)
+# expire=500: dirty page 5 saniye sonra eski sayılır
+# writeback=250: flush her 2.5 saniyede çalışır
+vm.dirty_expire_centisecs = 500
+vm.dirty_writeback_centisecs = 250
+
+# NOT: vm.overcommit_memory/ratio'nun TEK kaynağı security rolüdür
+# (80-ha-security.conf, değer: 2 + ratio). Burada BİLİNÇLİ olarak
+# tanımlanmaz — iki dosyadan yönetim çelişki üretir (tanımlanmayan
+# değer, 90- sonra okunsa da override edemez).
+
+# ── Huge Pages ─────────────────────────────────────────────────────────────────
+# AYRI dosyada yönetilir: /etc/sysctl.d/91-postgresql-hugepages.conf
+# (hugepages.yml yazar; bu şablonla ping-pong olmaması için ayrıldı)
+# Manuel değer: (shared_buffers_MB * 1024 / hugepage_KB) * 1.15
+
+# ── Async I/O ve io_uring ─────────────────────────────────────────────────────
+# fs.aio-max-nr yalnız ESKİ Linux AIO (io_setup/libaio) bağlamlarını sınırlar;
+# io_uring bu sayacı KULLANMAZ ("io_uring bu kuyruğu paylaşır"
+# varsayımı yanlıştır). Değer zararsız, libaio
+# kullanan araçlar için korunur.
+fs.aio-max-nr = 1048576
+fs.file-max = 1048576
+
+{% if pg_io_method | default('worker') == 'io_uring' %}
+# ── io_uring — PostgreSQL 18 Async I/O ──────────────────────────────────────
+# Taze RHEL 9 imajında ölçülen değer: io_uring_disabled=2
+#   → postgres io_uring kullanamaz:
+#     "could not setup io_uring queue: Operation not permitted"
+# 0 = tüm kullanıcılar kullanabilir   ← pg_io_method=io_uring için gerekli
+# 1 = yalnız kernel.io_uring_group üyeleri ya da CAP_SYS_ADMIN
+# 2 = tamamen devre dışı
+kernel.io_uring_disabled = 0
+{% else %}
+# io_uring devre dışı (pg_io_method={{ pg_io_method | default('worker') }})
+# kernel.io_uring_disabled imaj değerine bırakılır (taze RHEL 9 imajında 2)
+{% endif %}
+
+# ── Ağ ────────────────────────────────────────────────────────────────────────
+# PostgreSQL HAProxy/PgBouncer arkasında çalışır; 25G fiber için tampon boyutları
+# somaxconn: listen() kuyruğu — HAProxy+PgBouncer yüksek bağlantı patlamasını
+# kaldırır. TEK KAYNAK: sysctl_somaxconn (eskiden burada sabit
+# 16384, security şablonunda 8192 yazılıydı; dosya sırası kimin kazandığını
+# belirliyordu). Değer vars.yml'de tanımlanır, iki şablon da onu kullanır.
+net.core.somaxconn = {{ sysctl_somaxconn | default(16384) }}
+net.ipv4.tcp_max_syn_backlog = {{ sysctl_somaxconn | default(16384) }}
+net.core.netdev_max_backlog = 50000
+
+# 25G NIC için alım/gönderim tampon boyutları (64MB)
+# Düşük ayar: yüksek RTT'li bağlantılarda throughput düşer
+net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+
+# TCP otomatik tampon boyutlandırma: min / default / max (bayt)
+net.ipv4.tcp_rmem = 4096 262144 67108864
+net.ipv4.tcp_wmem = 4096 262144 67108864
+
+# Idle bağlantılarda slow-start sıfırlama: HAProxy keep-alive için kapat
+# (0=her idle sonrası slow-start; 1=kapat — uzun keep-alive bağlantılarda performans)
+net.ipv4.tcp_slow_start_after_idle = 0
+
+# Jumbo frame (MTU 9000) desteği: switch/router destekliyorsa etkinleştirin
+# net.ipv4.tcp_mtu_probing = 1
+
+# Keepalive: TEK SAHİP security rolü (80-ha-security.conf, sysctl_tcp_keepalive_*
+# = 300/15/5 → ölü bağlantı ≈375 sn). Eskiden bu dosya ayrıca
+# 300/30/9 yazıyordu; 90- sonra okunduğu için DB'de etkin değer 570 sn idi ve
+# iki "ölü bağlantı tespiti" gerekçesi birbirini eziyordu. Burada YAZILMAZ.
+
+# ── Çekirdek Zamanlayıcı ──────────────────────────────────────────────────────
+# autogroup=0: autogroup cgroup değil,
+# OTURUM (setsid) bazlı CFS task-group'udur ve tüm PG backend'leri
+# postmaster oturumunu miras alıp ZATEN tek gruptadır. Gerçek risk,
+# PG'nin bütün olarak diğer oturumlarla eşit ağırlıkta yarışması —
+# 0 bunu kapatır (RHEL postgresql tuned paketi de 0 kullanır).
+kernel.sched_autogroup_enabled = 0
+
+# ── Semaphore ─────────────────────────────────────────────────────────────────
+# PostgreSQL 10'dan beri Linux'ta İSİMSİZ POSIX
+# semaforları kullanır (paylaşımlı bellekte) — SysV semafor KULLANMAZ; bu
+# satır PG için ETKİSİZDİR, tarihsel olarak korunur (kaldırmak canlı değeri
+# yeniden başlatmaya dek değiştirmez; zararı yok).
+# Format: semmsl semmns semopm semmni
+# semmsl=256: set başına maks semaphore
+# semmns=524288: toplam semaphore (semmsl × semmni)
+# semopm=128: set başına tek çağrıda maks operasyon
+# semmni=2048: toplam semaphore set sayısı
+kernel.sem = 256 524288 128 2048

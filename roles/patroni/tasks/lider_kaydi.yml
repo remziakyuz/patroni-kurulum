@@ -1,0 +1,142 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  lider kaydı
+#
+#  Her patroni düğümünde iç döngülü küçük bir servis (lider-kaydi.service,
+#  postgres kullanıcısı). Liderde, tablodaki kayıt güncel lideri ve zaman
+#  çizgisini göstermiyorsa TEK satırı günceller; replikada hiçbir şey
+#  yapmaz. Ayrıntı ve yük: templates/lider-kaydi.sh.j2 başlığı.
+#
+#  VARSAYILAN KAPALI (patroni_lider_kaydi_enabled: false): sıra lab ->
+#  küçük test grubu -> dalgalar. Etkisi lab dışında ölçülmedi.
+#  Tablo: {{ patroni_lider_kaydi_db }} veritabanı, {{ patroni_lider_kaydi_sema }}.lider_kaydi.
+#  Kapatılınca servis ve betik kaldırılır;
+#  TABLO SİLİNMEZ (veritabanı nesnesi; silme kararı DB ekibinin).
+#
+#  YÜK (bu görevler): liderde bir okuma sorgusu; tablo yoksa bir kez
+#  CREATE SCHEMA / CREATE TABLE (küçük WAL kaydı). Tarama yok.
+# =====================================================================
+- name: "lider kaydı: ayar denetimi"
+  ansible.builtin.assert:
+    that:
+      - (patroni_lider_kaydi_aralik_sn | int) >= 30
+      - (patroni_lider_kaydi_durtme_tur | int) >= 1
+      - (patroni_lider_kaydi_durtme_sinir | int) >= 1
+      - (patroni_lider_kaydi_durtme_sinir | int) <= 10
+      - patroni_lider_kaydi_sema is match('^[a-z_][a-z0-9_]*$')
+      - patroni_lider_kaydi_db is match('^[a-z_][a-z0-9_]*$')
+    fail_msg: >-
+      lider kaydı ayarları geçersiz: aralık en az 30 sn, dürtme turu en az 1, dürtme sınırı 1-10,
+      şema ve veritabanı adı küçük harf/rakam/alt çizgi olmalı.
+    quiet: true
+  when: patroni_lider_kaydi_enabled | bool
+
+# Tablo yalnız liderde oluşturulur (replika atlar). Var olan tabloya dokunulmaz.
+- name: "lider kaydı: tablo (liderde, yoksa oluştur)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    P="/usr/pgsql-{{ postgres_version }}/bin/psql -XAtq -v ON_ERROR_STOP=1 -p {{ patroni_pg_port }} -d {{ patroni_lider_kaydi_db }}"
+    RECOV=$(su - postgres -c "$P -c 'select pg_is_in_recovery()'")
+    [ "$RECOV" != "f" ] && { echo "replika-atlandi"; exit 0; }
+    su - postgres -c "$P -c \"select count(*) from pg_tables where schemaname = '{{ patroni_lider_kaydi_sema }}' and tablename = 'lider_kaydi'\"" | grep -q '^1$' \
+      && { echo "zaten-var"; exit 0; }
+    su - postgres -c "$P" <<'SQL'
+    create schema if not exists {{ patroni_lider_kaydi_sema }};
+    create table if not exists {{ patroni_lider_kaydi_sema }}.lider_kaydi (
+      id              smallint primary key default 1 check (id = 1),
+      lider           text not null,
+      zaman_cizgisi   integer not null,
+      degisim_zamani  timestamptz not null,
+      son_durtme      timestamptz
+    );
+    comment on table {{ patroni_lider_kaydi_sema }}.lider_kaydi is
+      'patroni-kurulum: guncel lider (tek satir); lider-kaydi.service lider degisince gunceller';
+    SQL
+    echo "olusturuldu"
+  register: _lider_kaydi_tablo
+  changed_when: "'olusturuldu' in _lider_kaydi_tablo.stdout"
+  when:
+    - patroni_lider_kaydi_enabled | bool
+    - not ansible_check_mode
+
+- name: "lider kaydı: betik"
+  ansible.builtin.template:
+    src: lider-kaydi.sh.j2
+    dest: /usr/local/sbin/lider-kaydi.sh
+    owner: root
+    group: root
+    mode: "0755"
+  register: _lider_kaydi_betik
+  when: patroni_lider_kaydi_enabled | bool
+
+- name: "lider kaydı: systemd birimi"
+  ansible.builtin.template:
+    src: lider-kaydi.service.j2
+    dest: /etc/systemd/system/lider-kaydi.service
+    owner: root
+    group: root
+    mode: "0644"
+  register: _lider_kaydi_birim
+  when: patroni_lider_kaydi_enabled | bool
+
+# Karar "changed" kaydına değil canlı duruma bakar (önceki koşu yarıda kesildiyse
+# şablonlar "ok" döner): birim daemon-reload bekliyor mu, çalışan süreç betikten eski mi.
+- name: "lider kaydı: çalışan servis güncel mi (salt okunur)"
+  ansible.builtin.shell: |
+    y=0
+    [ "$(systemctl show lider-kaydi.service -p NeedDaemonReload --value)" = yes ] && y=1
+    b=$(systemctl show lider-kaydi.service -p ExecMainStartTimestamp --value)
+    if [ -n "$b" ] && systemctl is-active --quiet lider-kaydi.service; then
+      [ "$(stat -c %Y /usr/local/sbin/lider-kaydi.sh)" -gt "$(date -d "$b" +%s)" ] && y=1
+    fi
+    echo "yenile=$y"
+  register: _lider_kaydi_guncel
+  changed_when: false
+  check_mode: false
+  when: patroni_lider_kaydi_enabled | bool
+
+- name: "lider kaydı: etkinleştir ve başlat"
+  ansible.builtin.systemd:
+    name: lider-kaydi.service
+    daemon_reload: "{{ (_lider_kaydi_birim is changed) or ('yenile=1' in (_lider_kaydi_guncel.stdout | default(''))) }}"
+    enabled: true
+    state: "{{ 'restarted' if ((_lider_kaydi_betik is changed) or (_lider_kaydi_birim is changed) or ('yenile=1' in (_lider_kaydi_guncel.stdout | default(''))) ) else 'started' }}"
+  when:
+    - patroni_lider_kaydi_enabled | bool
+    - not ansible_check_mode
+
+# ── Kapalı: servis ve betik kaldırılır (tablo kalır) ──────────────────
+- name: "lider kaydı: birim var mı (kaldırma kararı, salt okunur)"
+  ansible.builtin.stat:
+    path: /etc/systemd/system/lider-kaydi.service
+  register: _lider_kaydi_birim_stat
+  when: not (patroni_lider_kaydi_enabled | bool)
+
+- name: "lider kaydı: durdur ve devre dışı bırak (kapalı)"
+  ansible.builtin.systemd:
+    name: lider-kaydi.service
+    enabled: false
+    state: stopped
+  when:
+    - not (patroni_lider_kaydi_enabled | bool)
+    - _lider_kaydi_birim_stat.stat.exists | default(false)
+    - not ansible_check_mode
+
+- name: "lider kaydı: dosyaları kaldır (kapalı)"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/lider-kaydi.service
+    - /usr/local/sbin/lider-kaydi.sh
+  register: _lider_kaydi_kaldir
+  when: not (patroni_lider_kaydi_enabled | bool)
+
+- name: "lider kaydı: daemon-reload (kaldırma sonrası)"
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when:
+    - _lider_kaydi_kaldir is changed
+    - not ansible_check_mode

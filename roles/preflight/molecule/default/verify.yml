@@ -1,0 +1,74 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# Verify — NEGATİF testler: preflight geçersiz yapılandırmaları REDDETMELİ.
+# Her senaryo block/rescue ile sarılır; rol fail etmezse test fail eder.
+- name: Verify
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    patroni_scope: pg-cluster-test
+    postgres_version: 18
+    haproxy_vip: 10.0.0.100
+    keepalived_vrid: 51
+    repl_user: replicator
+    preflight_default_password_action: warn
+    vault_repl_password: "TestRepl#uniq1"
+    vault_super_password: "TestSuper#uniq2"
+  tasks:
+    - name: "NEGATİF: çift sayıda node reddedilmeli"
+      block:
+        - name: preflight — 4 node (çift, quorum ihlali)
+          ansible.builtin.include_role:
+            name: preflight
+          vars:
+            nodes:
+              - {name: pg01, public_ip: 10.0.0.11, cluster_ip: 10.1.0.11}
+              - {name: pg02, public_ip: 10.0.0.12, cluster_ip: 10.1.0.12}
+              - {name: pg03, public_ip: 10.0.0.13, cluster_ip: 10.1.0.13}
+              - {name: pg04, public_ip: 10.0.0.14, cluster_ip: 10.1.0.14}
+        - name: Buraya ulaşılmamalı
+          ansible.builtin.fail:
+            msg: "HATA: preflight çift node'u reddetmedi!"
+      rescue:
+        - name: "✓ çift node doğru reddedildi"
+          ansible.builtin.debug:
+            msg: "PASS — preflight 4 node'u (çift) reddetti"
+
+    - name: "NEGATİF: zorunlu değişken eksikse reddedilmeli"
+      block:
+        - name: preflight — haproxy_vip tanımsız
+          ansible.builtin.include_role:
+            name: preflight
+          vars:
+            haproxy_vip: ""
+            nodes:
+              - {name: pg01, public_ip: 10.0.0.11, cluster_ip: 10.1.0.11}
+              - {name: pg02, public_ip: 10.0.0.12, cluster_ip: 10.1.0.12}
+              - {name: pg03, public_ip: 10.0.0.13, cluster_ip: 10.1.0.13}
+        - name: Buraya ulaşılmamalı
+          ansible.builtin.fail:
+            msg: "HATA: preflight boş haproxy_vip'i reddetmedi!"
+      rescue:
+        - name: "✓ eksik zorunlu değişken doğru reddedildi"
+          ansible.builtin.debug:
+            msg: "PASS — preflight boş haproxy_vip'i reddetti"
+
+    - name: "NEGATİF: node alanı eksikse reddedilmeli"
+      block:
+        - name: preflight — cluster_ip eksik
+          ansible.builtin.include_role:
+            name: preflight
+          vars:
+            nodes:
+              - {name: pg01, public_ip: 10.0.0.11, cluster_ip: 10.1.0.11}
+              - {name: pg02, public_ip: 10.0.0.12}
+              - {name: pg03, public_ip: 10.0.0.13, cluster_ip: 10.1.0.13}
+        - name: Buraya ulaşılmamalı
+          ansible.builtin.fail:
+            msg: "HATA: preflight eksik cluster_ip'i reddetmedi!"
+      rescue:
+        - name: "✓ eksik node alanı doğru reddedildi"
+          ansible.builtin.debug:
+            msg: "PASS — preflight eksik cluster_ip'i reddetti"

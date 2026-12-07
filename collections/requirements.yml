@@ -1,0 +1,13 @@
+---
+# Bu koleksiyonlar depoda collections/ altında HAZIR gelir (ansible.cfg
+# collections_path); kurulum için ayrıca indirme GEREKMEZ. Bu dosya yalnız
+# sürümleri belgelemek ve gerektiğinde yenilemek içindir:
+#   ansible-galaxy collection install -r requirements.yml -p ./collections --force
+# These collections are vendored under collections/; no download is needed.
+collections:
+  - name: community.general
+    version: "11.4.10"
+  - name: ansible.posix
+    version: "1.6.2"
+  - name: community.crypto
+    version: "2.26.9"

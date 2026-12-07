@@ -1,0 +1,210 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  BAŞKA PROJE İZLERİNİ TEMİZLE
+#
+#  İLKE: başka otomasyonlar (patroni-onlem, proxy-onlem, temel-onlem,
+#  postgresql-onlem, lab-rol-hazirla) bu küme sunucularına DOKUNMAZ.
+#  Laboratuvarda önceki koşularından kalanların ETKİN olduğu ölçüldü:
+#   • journald.conf.d/00-kalici.conf — bizde olmayan anahtarlar etkin
+#     (DB/yedek MaxRetentionSec=14day; LB RuntimeMaxUse=200M, Audit=no)
+#   • sysctl.d/97-proxy-ag.conf (LB) — tcp_tw_reuse=1, ip_local_port_range
+#     yalnız bu dosyadan etkin; 99-*-bellek.conf (swappiness=1, aynı değer)
+#   • audit/rules.d/60-execve-izleme.rules (LB, yedek) + bizim
+#     80-ha-security.rules ve paket audit.rules içindeki -b satırı yoruma
+#     alınmış; auditd.conf 6 anahtar değişmiş (admin_space_left_action
+#     halt → SYSLOG, disk_full_action suspend → ROTATE: denetim alanı
+#     dolunca sistem durmak yerine kayıt DÜŞÜRÜR); LB sedispatch kapalı
+#   • /var/backup/*-onlem, /var/backup/lab-rol-hazirla yedek ağaçları
+#  İkinci laboratuvar çakışması (proxy-onlem sıfır kurulum sırasında
+#  LB'lere koştu):
+#   • rsyslog.d/49-haproxy.conf — bizim haproxy-chroot.conf ile AYNI chroot
+#     soketini (/var/lib/haproxy/dev/log) ikinci kez dinler: log akışı iki
+#     dosyaya bölünür (/var/log/haproxy.log ↔ /var/log/haproxy/)
+#   • tmpfiles.d/haproxy-lab.conf — /run/haproxy için ikinci satır (ad
+#     sırasıyla bizimkinden ÖNCE okunur, 0755 kazanır)
+#   • audit/rules.d/50-b32-test.rules (KUR.md test kuralı)
+#   • /usr/libexec/keepalived/haproxy_check.sh (bizim keepalived kullanmaz)
+#   • logrotate.d/haproxy proxy-onlem içeriğiyle EZİLMİŞ: bizim
+#     /var/log/haproxy/*.log dosyalarımız DÖNDÜRÜLMÜYOR. Dosyanın sahibi
+#     logging rolüdür (02-haproxy); bu görev yalnız RAPORLAR (SORUN).
+#  Yapılan: tümü TEK arşive alınır (geri dönüş kanıtı), sonra kaldırılır;
+#  paket/bizim dosyalar ilk (yabancı dokunuş öncesi) kopyalarından geri
+#  yüklenir; bizim anahtarlarımızı audit.yml / sysctl.yml / logging rolü
+#  yeniden uygular. Sonraki koşularda iz yoksa hiçbir şey yapılmaz.
+# =====================================================================
+
+- name: Başka proje izleri — arşivle, geri yükle, kaldır
+  ansible.builtin.shell: |
+    set -o pipefail
+    YEDEKLER=$(ls -d /var/backup/*-onlem /var/backup/lab-rol-hazirla 2>/dev/null || true)
+    DOSYALAR=""
+    for f in /etc/systemd/journald.conf.d/00-kalici.conf \
+             /etc/sysctl.d/97-proxy-ag.conf \
+             /etc/audit/rules.d/60-execve-izleme.rules \
+             /etc/audit/rules.d/50-b32-test.rules \
+             /etc/rsyslog.d/49-haproxy.conf \
+             /etc/tmpfiles.d/haproxy-lab.conf \
+             /usr/libexec/keepalived/haproxy_check.sh \
+             /etc/systemd/system/pg-thp-kip.service; do
+      [ -e "$f" ] && DOSYALAR="$DOSYALAR $f"
+    done
+    for f in /etc/sysctl.d/99-*-bellek.conf; do [ -e "$f" ] && DOSYALAR="$DOSYALAR $f"; done
+    # AKTİF tuned profili silinmez: silinirse sonraki tuned
+    # başlangıcı "profile not found" olur. Önce önerilen profile geçilir.
+    AKTIF=$(tuned-adm active 2>/dev/null | sed -n 's/^Current active profile: //p')
+    for d in /etc/tuned/*-onlem; do
+      [ -d "$d" ] || continue
+      if [ "$(basename "$d")" = "$AKTIF" ]; then
+        tuned-adm profile "$(tuned-adm recommend 2>/dev/null || echo virtual-guest)" || { echo "iz=tuned_gecis_hatasi|profil=$AKTIF"; exit 1; }
+      fi
+      DOSYALAR="$DOSYALAR $d"
+    done
+    if [ -z "$YEDEKLER" ] && [ -z "$DOSYALAR" ]; then echo "iz=yok"; exit 0; fi
+
+    A=/var/backup/patroni-kurulum/yabanci-iz-arsiv-$(date +%Y%m%dT%H%M%S).tar.gz
+    mkdir -p /var/backup/patroni-kurulum && chmod 0700 /var/backup/patroni-kurulum
+    # Arşiv doğrulanmadan HİÇBİR şey silinmez. Geri yüklemede ÜZERİNE
+    # yazılacak şimdiki (yabancı dokunuşlu) hâller de arşive girer.
+    HEDEF=""
+    for yol in /etc/audit/auditd.conf /etc/audit/rules.d/audit.rules /etc/audit/plugins.d/sedispatch.conf; do
+      [ -e "$yol" ] && HEDEF="$HEDEF $yol"
+    done
+    tar -czf "$A" $YEDEKLER $DOSYALAR $HEDEF 2>/dev/null && tar -tzf "$A" >/dev/null \
+      || { echo "iz=arsiv_hatasi|arsiv=$A"; exit 1; }
+    chmod 0600 "$A"
+
+    # Yabancı dokunuş öncesi hali: yedek ağaçlarındaki EN ESKİ kopya.
+    # Ad biçimi <yol>-YYYYmmddTHHMMSS: son "-" alanı
+    # tam damgadır. Biçim uymayan kopya ELENİR (yalnız saat alanıyla
+    # sıralanıp yanlış kopya seçilmesin).
+    GERI=""
+    for yol in /etc/audit/auditd.conf /etc/audit/rules.d/audit.rules /etc/audit/plugins.d/sedispatch.conf; do
+      ilk=$(for y in $YEDEKLER; do ls "$y$yol"-* 2>/dev/null; done | awk -F- '$NF ~ /^[0-9]{8}T[0-9]{6}$/ {print $NF" "$0}' | sort | head -1 | cut -d' ' -f2-)
+      if [ -n "$ilk" ] && [ -e "$yol" ] && ! cmp -s "$ilk" "$yol"; then
+        cat "$ilk" > "$yol" && GERI="$GERI $yol"
+      fi
+    done
+
+    # Kaldırılan sysctl dosyalarının anahtarları: başka hiçbir dosya
+    # tanımlamıyorsa çekirdek varsayılanına döndürülür (dosya silmek canlı
+    # değeri değiştirmez). Tablo dışı anahtar raporlanır.
+    SIFIR=""; BILINMEYEN=""
+    SYS=$(echo "$DOSYALAR" | tr ' ' '\n' | grep '^/etc/sysctl.d/' || true)
+    ANAHTAR=$(for f in $SYS; do grep -E '^[[:space:]]*[a-z]' "$f" | cut -d= -f1 | tr -d ' '; done | sort -u)
+    # Birim dosyası silinmeden ÖNCE durdurulup devre dışı bırakılır (wants/
+    # altında sarkan bağ kalmasın).
+    if echo "$DOSYALAR" | grep -q pg-thp-kip.service; then
+      systemctl disable --now pg-thp-kip.service >/dev/null 2>&1 || true
+    fi
+    rm -rf $DOSYALAR
+    for k in $ANAHTAR; do
+      if grep -rqsE "^[[:space:]]*${k}[[:space:]]*=" /etc/sysctl.d/ /etc/sysctl.conf /usr/lib/sysctl.d/ /run/sysctl.d/; then continue; fi
+      case "$k" in
+        net.ipv4.tcp_tw_reuse)       sysctl -qw "$k=2" && SIFIR="$SIFIR $k=2" ;;
+        net.ipv4.ip_local_port_range) sysctl -qw "$k=32768 60999" && SIFIR="$SIFIR $k=32768_60999" ;;
+        *) BILINMEYEN="$BILINMEYEN $k" ;;
+      esac
+    done
+    echo "$DOSYALAR" | grep -q '\.service' && systemctl daemon-reload
+    # haproxy-lab.conf silindi: /run/haproxy bizim satırımıza (0775 root root)
+    # şimdi döner — yalnız mod/sahiplik; dizin ve soketler yerinde kalır.
+    if echo "$DOSYALAR" | grep -q haproxy-lab.conf && [ -f /etc/tmpfiles.d/haproxy-run.conf ]; then
+      systemd-tmpfiles --create /etc/tmpfiles.d/haproxy-run.conf || true
+    fi
+    rm -rf $YEDEKLER
+    echo "iz=temizlendi|arsiv=$A|kaldirilan=$(echo $YEDEKLER $DOSYALAR | wc -w)|geri_yuklenen=${GERI:- yok}|sysctl_varsayilan=${SIFIR:- yok}|sysctl_bilinmeyen=${BILINMEYEN:- yok}|journald=$(echo "$DOSYALAR" | grep -c 00-kalici || true)|audit=$(echo "$DOSYALAR $GERI" | grep -c audit || true)|rsyslog=$(echo "$DOSYALAR" | grep -c rsyslog.d || true)"
+  register: _yabanci_iz
+  changed_when: "'iz=temizlendi' in _yabanci_iz.stdout"
+  when: sec_yabanci_iz_temizle | bool
+
+- name: Başka proje izi temizlik sonucu
+  ansible.builtin.debug:
+    msg: "{{ _yabanci_iz.stdout }}"
+  when:
+    - sec_yabanci_iz_temizle | bool
+    - _yabanci_iz is changed
+
+# Tablo dışı anahtar: dosyası silindi ama CANLI değer reboot'a dek sürer.
+- name: "SORUN — kaldırılan yabancı sysctl anahtarı canlıda sürüyor"
+  ansible.builtin.debug:
+    msg: >-
+      SORUN: {{ _yabanci_iz.stdout | regex_search('sysctl_bilinmeyen=[^|]*') }} — dosyası
+      kaldırıldı, çekirdek varsayılanı tabloda yok; değer bir sonraki reboot'a dek sürer.
+      Varsayılanı doğrulayıp 'sysctl -w' ile döndürün ya da planlı reboot'ta düzelir.
+  when:
+    - sec_yabanci_iz_temizle | bool
+    - _yabanci_iz is changed
+    - "'sysctl_bilinmeyen= yok' not in _yabanci_iz.stdout"
+
+# journald yapılandırmayı yalnız başlangıçta okur; 00-kalici.conf silinince
+# anahtarları (MaxRetentionSec=14day, Audit=no …) yeniden başlatmaya dek
+# etkin kalır.
+- name: journald yeniden başlat (yabancı drop-in kaldırıldıysa)
+  ansible.builtin.systemd:
+    name: systemd-journald
+    state: restarted
+  when:
+    - sec_yabanci_iz_temizle | bool
+    - _yabanci_iz is changed
+    - "'|journald=0|' not in _yabanci_iz.stdout"
+
+# auditd.conf / rules.d geri yüklendiyse: bizim anahtarlarımızı audit.yml
+# yeniden yazar (lineinfile), kurallar augenrules ile yüklenir.
+- name: auditd kurallarını yeniden yükle (yabancı kural kaldırıldıysa)
+  ansible.builtin.command: augenrules --load
+  changed_when: true
+  when:
+    - sec_yabanci_iz_temizle | bool
+    - _yabanci_iz is changed
+    - "'|audit=0|' not in _yabanci_iz.stdout"
+  notify: restart auditd
+
+# rsyslog yapılandırmayı yalnız başlangıçta okur: 49-haproxy.conf silinse de
+# ikinci dinleyici yeniden başlatmaya dek sürer. Önce TÜM yapılandırma
+# sözdizimi denetlenir (rsyslog 8.2510 modül tekrarını hata sayar).
+- name: rsyslog yapılandırması geçerli mi? (yabancı parça kaldırıldıysa)
+  ansible.builtin.command: rsyslogd -N1
+  changed_when: false
+  when:
+    - sec_yabanci_iz_temizle | bool
+    - _yabanci_iz is changed
+    - "'|rsyslog=0' not in _yabanci_iz.stdout"
+
+- name: rsyslog yeniden başlat (yabancı parça kaldırıldıysa)
+  ansible.builtin.systemd:
+    name: rsyslog
+    state: restarted
+  when:
+    - sec_yabanci_iz_temizle | bool
+    - _yabanci_iz is changed
+    - "'|rsyslog=0' not in _yabanci_iz.stdout"
+
+# logrotate.d/haproxy'nin sahibi logging rolüdür (02-haproxy). Başka proje
+# içeriği varsa bizim /var/log/haproxy/*.log dosyalarımız döndürülmez →
+# bölüm dolar. Burada YAZILMAZ (iki yazar olmasın); SORUN olarak raporlanır.
+- name: logrotate.d/haproxy sahibi denetimi (salt okunur)
+  ansible.builtin.shell: |
+    F=/etc/logrotate.d/haproxy
+    [ -f "$F" ] || { echo "yok"; exit 0; }
+    # preflight ile aynı ölçüt: yalnız başka proje izi (*-onlem) yabancı sayılır;
+    # paket varsayılanı logging rolü koşunca zaten bizimkiyle değişir.
+    if grep -q 'logging rolü' "$F"; then echo "bizim"
+    elif grep -qE '[a-z]+-onlem' "$F"; then echo "YABANCI: $(grep -m1 -oE '[a-z]+-onlem' "$F")"
+    else echo "paket_varsayilani"; fi
+  register: _yabanci_logrotate
+  changed_when: false
+  check_mode: false
+  when: sec_yabanci_iz_temizle | bool
+
+- name: "SORUN — logrotate.d/haproxy başka proje içeriğinde (HAProxy günlükleri döndürülmüyor)"
+  ansible.builtin.debug:
+    msg: >-
+      SORUN {{ inventory_hostname }}: /etc/logrotate.d/haproxy {{ _yabanci_logrotate.stdout }} —
+      /var/log/haproxy/*.log döndürülmüyor. Düzeltme: ansible-playbook playbooks/02-haproxy.yml
+      --tags logging --limit <yedek LB önce> (logging rolü dosyanın tek sahibidir).
+  when:
+    - sec_yabanci_iz_temizle | bool
+    - _yabanci_logrotate.stdout is defined
+    - _yabanci_logrotate.stdout.startswith('YABANCI')

@@ -1,0 +1,13 @@
+module my-keepalived 1.0;
+
+require {
+    type keepalived_t;
+    type init_t;
+    class process2 nnp_transition;
+}
+
+# NoNewPrivileges=true (systemd drop-in'den) keepalived başlatılırken
+# systemd (init_t), keepalived_t tipine nnp_transition yapmalıdır.
+# my-haproxy modülüyle aynı gerekçe — RHEL 9 politikasında NNP geçişleri
+# için explicit allow zorunludur.
+allow init_t keepalived_t:process2 nnp_transition;

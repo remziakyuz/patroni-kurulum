@@ -1,0 +1,26 @@
+module my-pmdabcc 1.0;
+
+require {
+    type pcp_pmcd_t;
+    type bpf_t;
+    type debugfs_t;
+    type tracefs_t;
+    class capability { sys_admin sys_resource };
+    class capability2 { bpf perfmon };
+    class bpf { map_create map_read map_write prog_load prog_run };
+    class dir { open read search };
+    class file { open read write };
+    class process setrlimit;
+    class perf_event { open cpu kernel read write };
+}
+
+allow pcp_pmcd_t self:bpf { map_create map_read map_write prog_load prog_run };
+allow pcp_pmcd_t self:capability { sys_admin sys_resource };
+allow pcp_pmcd_t self:capability2 { bpf perfmon };
+allow pcp_pmcd_t self:process setrlimit;
+allow pcp_pmcd_t self:perf_event { open cpu kernel read write };
+allow pcp_pmcd_t bpf_t:dir { open read search };
+allow pcp_pmcd_t debugfs_t:dir { open read search };
+allow pcp_pmcd_t debugfs_t:file { open read write };
+allow pcp_pmcd_t tracefs_t:dir { open read search };
+allow pcp_pmcd_t tracefs_t:file { open read write };

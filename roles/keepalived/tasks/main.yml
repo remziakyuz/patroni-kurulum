@@ -1,0 +1,147 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  keepalived  —  VRRP ile VIP yönetimi  — v1.0
+# =====================================================================
+
+- name: keepalived ve SELinux araçlarını kur
+  ansible.builtin.dnf:
+    name:
+      # Sürüm sabitlemesi: pkg_version_pins -> pkg_spec (tek kaynak)
+      - "{{ (pkg_spec | default({})).keepalived | default('keepalived') }}"
+      - policycoreutils-python-utils
+      - checkpolicy
+    state: present
+
+# Custom policy module — eski vrrp_script (systemctl tabanlı) kalıntısı;
+# mevcut config curl kullanır (keepalived.conf.j2). Modül geriye-uyum için
+# tutulur, zararı yok. (başlık yorumu gerçek config'le hizalandı.)
+# Yerel SELinux policy dizini (haproxy rolü de oluşturur, idempotent).
+- name: /etc/selinux/targeted/local dizini
+  ansible.builtin.file:
+    path: /etc/selinux/targeted/local
+    state: directory
+    mode: "0755"
+
+- name: keepalived SELinux policy — .te dosyası (kalıcı konum)
+  ansible.builtin.copy:
+    dest: /etc/selinux/targeted/local/keepalived-local.te
+    mode: "0644"
+    content: |
+      module keepalived-local 1.0;
+
+      require {
+          type keepalived_t;
+          type systemd_systemctl_exec_t;
+          type bin_t;
+          class file { execute execute_no_trans getattr map open read setattr write };
+      }
+
+      #============= keepalived_t ==============
+      # systemctl için (eski vrrp_script kalıntısı — zarar vermez)
+      allow keepalived_t systemd_systemctl_exec_t:file { execute execute_no_trans getattr map open read setattr write };
+      # curl ve diğer /usr/bin/* binary'leri için setattr (vrrp_script timestamp kontrolü)
+      allow keepalived_t bin_t:file setattr;
+  register: _keepalived_te
+
+- name: keepalived-local — yüklü mü kontrol et
+  ansible.builtin.shell: |
+      set -o pipefail
+      semodule -l | grep -qE "^keepalived-local\b"
+  register: _keepalived_installed
+  changed_when: false
+  failed_when: false
+
+- name: keepalived SELinux policy — derle ve kur
+  ansible.builtin.shell: |
+    # Geçici dizin mktemp ile: /tmp/<sabit ad> root kabuğunda öngörülebilirdir;
+    # set -e olmadan saldırganın .pp dosyası kurulabilirdi.
+    set -euo pipefail
+    d=$(mktemp -d)
+    trap 'rm -rf "$d"' EXIT
+    checkmodule -M -m -o "$d/keepalived-local.mod" /etc/selinux/targeted/local/keepalived-local.te
+    semodule_package -o "$d/keepalived-local.pp" -m "$d/keepalived-local.mod"
+    semodule -X 300 -i "$d/keepalived-local.pp"
+  when: _keepalived_installed.rc != 0 or _keepalived_te.changed
+  changed_when: true
+
+- name: chk_haproxy stats kimlik dosyası (0600 root — curl -K)
+  ansible.builtin.template:
+    src: haproxy-stats.curlrc.j2
+    dest: /etc/keepalived/haproxy-stats.curlrc
+    owner: root
+    group: root
+    mode: "0600"
+  diff: false
+  no_log: true
+
+# chk_pgbouncer keepalived_t alanında 127.0.0.1:{{ pgbouncer_write_port }}'e bağlanır.
+# 6432 etiketsizdir (unreserved_port_t) ve keepalived_t'nin oraya bağlanma
+# izni KOŞULLUDUR (keepalived_connect_any boolean'ı — kapalı): canlıda
+# connect() EACCES → betik 1 → instance FAULT (yedek LB'de
+# yakalandı; AVC kaydı üretmedi). Boolean'ı açmak keepalived'a HER porta
+# bağlanma izni verir; bunun yerine port, keepalived_t'nin koşulsuz
+# bağlanabildiği http_port_t ile etiketlenir (haproxy rolünün 5432/5433
+# yöntemi). PgBouncer unconfined_service_t'dir — bind'i etkilenmez.
+- name: "SELinux — {{ pgbouncer_write_port }}/tcp → http_port_t (chk_pgbouncer bağlantısı)"
+  community.general.seport:
+    ports: "{{ pgbouncer_write_port }}"
+    proto: tcp
+    setype: http_port_t
+    state: present
+
+- name: chk_pgbouncer denetim betiği
+  ansible.builtin.template:
+    src: chk-pgbouncer.sh.j2
+    dest: /usr/local/sbin/chk-pgbouncer.sh
+    owner: root
+    group: root
+    mode: "0755"
+    setype: bin_t
+  notify: reload keepalived
+
+- name: keepalived yapılandırmasını dağıt
+  ansible.builtin.template:
+    src: keepalived.conf.j2
+    dest: /etc/keepalived/keepalived.conf
+    owner: root
+    group: root
+    mode: "0600"
+  # reload (SIGHUP): VIP korunur, VRRP failover tetiklenmez — restart DEĞİL.
+  notify: reload keepalived
+  no_log: true          # VRRP auth_pass içerir
+  # NOT: keepalived -t validate eklenmedi — auth_pass > 8 karakter olduğunda
+  # "Truncating auth_pass" UYARISI verip non-zero döner ve deploy'u kırar.
+  # VRRP auth_pass yalnızca ilk 8 karakteri kullanır (bilinçli kısıt).
+
+- name: keepalived başlat ve etkinleştir
+  ansible.builtin.service:
+    name: keepalived
+    state: started
+    enabled: true
+
+# VRRP protokolü (112) YALNIZ EŞ yük dengeleyiciden.
+# Eski kural her kaynaktan VRRP kabul ediyordu: ağdaki herhangi bir makine
+# daha yüksek öncelikli ilan göndererek VIP'i çalabilirdi (auth_type PASS
+# düz metin, ilanlar çoklu yayında herkese görünür). Kaynak kısıtı çoklu
+# yayında da çalışır — ilanın kaynak IP'si eşin IP'sidir.
+# SIRA: önce eşe özel kural, SONRA genel kural silinir → ilan hiç düşmez.
+# Sonraki adım (tasarım): VRRP'yi yalıtılmış küme
+# ağında unicast çalıştırmak.
+- name: Firewall — VRRP yalnız eş yük dengeleyiciden
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule family="ipv4" source address="{{ hostvars[item].ansible_host }}/32"
+      protocol value="vrrp" accept
+    permanent: true
+    immediate: true
+    state: enabled
+  loop: "{{ groups['haproxy'] | difference([inventory_hostname]) }}"
+
+- name: Firewall — kaynak kısıtsız eski VRRP kuralını kaldır
+  ansible.posix.firewalld:
+    rich_rule: "rule protocol value='vrrp' accept"
+    permanent: true
+    immediate: true
+    state: disabled

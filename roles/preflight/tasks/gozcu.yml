@@ -1,0 +1,113 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  preflight — GÖZCÜ (watchdog) kullanılabilirlik kapısı
+#  Hedef: patroni grubu
+#
+#  NEDEN: patroni_watchdog_mode = required iken gözcü aygıtı AÇILAMAZSA
+#  düğüm LİDER OLMAYI REDDEDER. Üç düğümde de aygıt yoksa küme lidersiz
+#  kalır: yazma tamamen durur (HAProxy pg_primary arka ucunda UP sunucu
+#  kalmaz), yalnız salt okunur sorgular sürer. Bu yüzden aygıtın varlığı
+#  kurulumdan ÖNCE doğrulanır.
+#
+#  DİKKAT: aygıt AÇILARAK test EDİLMEZ. /dev/watchdog açmak sayacı
+#  başlatır; temiz kapatma yapılmazsa (magic close 'V') düğüm yeniden
+#  başlar. Bu yüzden yalnız varlık/tip/sahiplik bakılır.
+#
+#  SIRA HATASI DERSİ (AWX iş 634): bu kapı ilk sürümde
+#  "/dev/watchdog VAR MI" diye soruyordu. Oysa preflight, softdog'u
+#  yükleyen `common` rolünden ÖNCE koşar; SIFIRLANMIŞ bir VM'de aygıt
+#  henüz yoktur ve kapı, kendisini sağlayacak kurulumu engelliyordu.
+#  (Hata görülmedi çünkü kapı yalnız KURULU bir kümede sınanmıştı —
+#   yanlış durumda test etme tuzağı.)
+#  DOĞRU SORU: "aygıt SAĞLANABİLİR Mİ?" — üç yoldan biri yeterlidir:
+#    (a) aygıt zaten var,
+#    (b) softdog modülü çekirdekte mevcut (common `modprobe` ile yükler),
+#    (c) donanım gözcüsü var (/sys/class/watchdog altında bir birim).
+#  Hiçbiri yoksa `required` fiilen imkânsızdır → kurulum ÖNCE durur.
+#  Aygıtın GERÇEKTEN var olduğu, softdog yüklendikten SONRA `patroni`
+#  rolünde (tasks/gozcu_dogrula.yml) denetlenir.
+# =====================================================================
+
+- name: "Gözcü aygıtı ve sahipliği (aygıt AÇILMAZ)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    CIHAZ=/dev/watchdog
+    # Modul cekirdekte mevcut mu (yuklu olmasa da olur; common yukler)?
+    MODUL=yok
+    modinfo softdog >/dev/null 2>&1 && MODUL=var
+    # Donanim gozcusu birimi var mi?
+    DONANIM=yok
+    for w in /sys/class/watchdog/watchdog*; do
+      [ -e "$w" ] || continue
+      ID=$(cat "$w/identity" 2>/dev/null)
+      case "$ID" in
+        "Software Watchdog"|"") : ;;
+        *) DONANIM="$ID" ;;
+      esac
+    done
+    if [ ! -c "$CIHAZ" ]; then
+      echo "durum=aygit-henuz-yok|modul=${MODUL}|donanim=${DONANIM}"
+      exit 0
+    fi
+    SURUCU=$(cat /sys/class/watchdog/watchdog0/identity 2>/dev/null || echo bilinmiyor)
+    # Aygıtı kim tutuyor? Liderde patroni tutar (normal), başka süreç
+    # tutuyorsa (ör. PID1 gozcusu, watchdogd) patroni ACAMAZ.
+    # fuser -v cikti bicimi ayristirmaya elverissiz (basliklar + ACCESS
+    # sutunu). PID alinip komut adi ps ile okunur.
+    PIDLER=$(fuser "$CIHAZ" 2>/dev/null | tr -s ' ')
+    TUTAN=$(for pp in $PIDLER; do ps -o comm= -p "$pp" 2>/dev/null; done \
+            | sort -u | tr '\n' ',' | sed 's/,$//')
+    PID1=$(systemctl show -p RuntimeWatchdogUSec --value 2>/dev/null)
+    echo "durum=var|surucu=${SURUCU}|modul=${MODUL}|donanim=${DONANIM}|tutan=${TUTAN:-yok}|pid1_gozcu=${PID1:-0}"
+  register: _gozcu_kapi
+  changed_when: false
+  check_mode: false
+
+# Kural: aygıt YA ZATEN VAR ya da SAĞLANABİLİR olmalı. Sıfır kurulumda
+# aygıtın henüz olmaması normaldir — softdog'u `common` rolü yükler.
+- name: "GÖZCÜ-01: required kipinde gözcü SAĞLANABİLİR olmalı"
+  ansible.builtin.assert:
+    that:
+      # İfade eskiden ("'durum=var' in ...") biçiminde
+      # TIRNAK İÇİNDEYDİ → Jinja dize sabiti gördü, kapı HER ZAMAN geçti
+      # (modul=yok|donanim=yok girdisinde bile). Karşılaştırma tırnaksız.
+      - ('durum=var' in _gozcu_kapi.stdout)
+        or ('modul=var' in _gozcu_kapi.stdout)
+        or (('donanim=' in _gozcu_kapi.stdout)
+            and ('donanim=yok' not in _gozcu_kapi.stdout))
+    fail_msg: >-
+      {{ inventory_hostname }}: gözcü SAĞLANAMIYOR
+      ({{ _gozcu_kapi.stdout }}) ve
+      patroni_watchdog_mode={{ patroni_watchdog_mode | default('automatic') }}.
+      Ne /dev/watchdog var, ne softdog modülü çekirdekte mevcut, ne de
+      donanım gözcüsü. Bu kiple düğüm LİDER OLMAZ; üç düğümde de gözcü
+      yoksa küme lidersiz kalır ve YAZMA TAMAMEN DURUR.
+      Çözüm: softdog modülünü sağlayan kernel paketini kurun ya da
+      fiziksel/sanal donanım gözcüsünü etkinleştirin. Bilinçli olarak
+      gözcüsüz devam edilecekse patroni_watchdog_mode: automatic yapın.
+    success_msg: >-
+      Gözcü sağlanabilir: {{ _gozcu_kapi.stdout }}
+      {{ '(aygıt kurulum sırasında common rolüyle oluşacak)'
+         if 'durum=aygit-henuz-yok' in _gozcu_kapi.stdout else '' }}
+  when: (patroni_watchdog_mode | default('automatic')) == 'required'
+
+# Aygıt henüz yokken (durum=aygit-henuz-yok)
+# çıktıda tutan=/pid1_gozcu= alanları YOKTUR; eski koşul alan yokluğunu
+# "etkin/tutuluyor" sayıp iki YANLIŞ UYARI basıyordu. Uyarılar yalnız
+# durum=var iken değerlendirilir.
+# NOT: regex_search'in grup biçimi YAML katlanmış skalarda ters bölü
+# kaçışıyla bozulur (AttributeError: 'NoneType' has no attribute 'group').
+# Basit alt dize kontrolü hem doğru hem okunur.
+- name: "GÖZCÜ-02: aygıtı başka bir süreç tutuyor mu (bilgi)"
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: {{ _gozcu_kapi.stdout }}
+      {{ '· UYARI: aygıtı patroni dışında bir süreç tutuyor — Patroni açamaz'
+         if ('durum=var' in _gozcu_kapi.stdout
+             and 'tutan=yok' not in _gozcu_kapi.stdout
+             and 'patroni' not in _gozcu_kapi.stdout) else '' }}
+      {{ '· UYARI: PID1 gözcüsü etkin; aynı aygıtı kullanıyorsa Patroni açamaz'
+         if ('durum=var' in _gozcu_kapi.stdout
+             and 'pid1_gozcu=0' not in _gozcu_kapi.stdout) else '' }}

@@ -1,0 +1,92 @@
+#!/bin/bash
+# =====================================================================
+#  pg-yedek-durum-stanza.sh <stanza> [--bir-kez] - depo sunucusunda BİR
+#  stanzanın (kümenin) yedek ve arşiv durumunu tek dosyaya yazar:
+#  /run/pg-yedek-durum/<stanza>/durum. ha-metrik-yayinci bunu PCP
+#  (mmv.ha.yedek.*, örnek adı = stanza) olarak yayınlar.
+#  Birim: pg-yedek-durum@<stanza>.service (ortak yedek sunucusunda küme
+#  başına bir örnek).
+#  (Ansible tarafından yönetilir: roles/pgbackrest - elle düzenlemeyin)
+#
+#  NEDEN: yedek 12 gün alınamadı, arşiv 12 gün durdu
+#  ve bunu haber veren sürekli bir ölçüm yoktu. Bu dosya Grafana alarmının
+#  kaynağıdır: son yedeğin yaşı, depodaki en yeni WAL parçası.
+#
+#  YÜK: {{ pgbackrest_yedek_durum_aralik_sn }} sn'de bir `pgbackrest info --output=json` (backup.info ve
+#  archive.info dosyalarını ve arşiv dizin adlarını okur; yedek verisini
+#  OKUMAZ). Lab ölçümü (6 yedekli depo): süreç
+#  belleği 0,7 MB; başlangıç + ilk tur toplam 60 ms CPU.
+#  Küme başına TEK sunucuda (depo) koşar; ölçek: 2000 VM = yaklaşık 330 küme.
+#  Ortak yedek sunucusunda N küme = N örnek = aralık başına N `info` çağrısı
+#  (her biri ~60 ms CPU; N=5 için 300 sn'de 0,3 sn CPU).
+#  Depo ortak depolamadaysa (NFS/S3) dizin listeleme isteği üretir:
+#  etkisi ölçülmedi (etkisi bilinmiyor) - aralığı büyütün.
+#
+#  ÇALIŞMA MODELİ: sürekli süreç, iç döngü; normal durumda günlük yazmaz,
+#  yalnız durum değişiminde yazar.
+# =====================================================================
+set -u
+STANZA="${1:-}"
+case "$STANZA" in
+  ""|-*|*/*|*" "*) echo "kullanım: $0 <stanza> [--bir-kez]" >&2; exit 2 ;;
+esac
+ARALIK={{ pgbackrest_yedek_durum_aralik_sn }}
+DURUM_DOSYASI=/run/pg-yedek-durum/$STANZA/durum
+TAG="pg-yedek-durum[$STANZA]"
+SON=""
+BIR_KEZ=0; [ "${2:-}" = "--bir-kez" ] && BIR_KEZ=1
+trap 'exit 0' TERM INT
+
+tur() {
+  local json cikti
+  json=$(timeout 60 pgbackrest --stanza="$STANZA" --log-level-console=off --output=json info 2>/dev/null)
+  cikti=$(printf '%s' "$json" | python3 -c '
+import json, sys, time
+try:
+    j = json.load(sys.stdin)[0]
+except Exception:
+    print("stanza_kodu=99"); sys.exit(0)
+b = j.get("backup", [])
+son = max([x["timestamp"]["stop"] for x in b], default=0)
+tam = max([x["timestamp"]["stop"] for x in b if x.get("type") == "full"], default=0)
+parca = 0
+arsiv = j.get("archive", [])
+if arsiv and arsiv[-1].get("max"):
+    m = arsiv[-1]["max"]            # TTTTTTTTLLLLLLLLSSSSSSSS
+    parca = int(m[8:16], 16) * 256 + int(m[16:24], 16)
+print("stanza_kodu=%d" % j.get("status", {}).get("code", 99))
+print("yedek_sayisi=%d" % len(b))
+print("son_yedek_zamani=%d" % son)
+print("son_tam_zamani=%d" % tam)
+print("arsiv_azami_parca=%d" % parca)
+')
+  [ -n "$cikti" ] || cikti="stanza_kodu=99"
+  if [ "$BIR_KEZ" -eq 1 ]; then      # elle bakış: yalnız ekrana yaz, dosyaya ve günlüğe dokunma
+    printf '%s\nguncelleme_zamani=%s\n' "$cikti" "$(date +%s)"
+    return 0
+  fi
+  # Yazılamıyorsa (çalışma dizini silinmiş) çık: systemd yeniden
+  # başlatır ve RuntimeDirectory'yi yeniden açar. Sessizce dönmek izlemeyi
+  # kör bırakırdı (metrik eski değerde kalır, yalnız "bayat" alarmı yakalar).
+  if ! { printf '%s\nguncelleme_zamani=%s\n' "$cikti" "$(date +%s)" > "$DURUM_DOSYASI.tmp" \
+         && mv -f "$DURUM_DOSYASI.tmp" "$DURUM_DOSYASI"; }; then
+    logger -p daemon.err -t "$TAG" "SORUN: durum dosyası yazılamadı ($DURUM_DOSYASI); çıkılıyor (systemd yeniden başlatır)"
+    exit 1
+  fi
+  local kod; kod=$(printf '%s\n' "$cikti" | sed -n 's/^stanza_kodu=//p')
+  if [ "$kod" != "$SON" ]; then
+    if [ "$kod" = "0" ]; then
+      [ -n "$SON" ] && logger -p daemon.notice -t "$TAG" "DUZELDI: pgBackRest stanza durumu normal"
+    else
+      logger -p daemon.err -t "$TAG" "SORUN: pgBackRest stanza durum kodu $kod (0 dışı; 99 = info okunamadı) - duruma dek yeniden yazılmaz"
+    fi
+    SON="$kod"
+  fi
+}
+
+if [ "$BIR_KEZ" -eq 1 ]; then tur; exit 0; fi
+while true; do
+  tur
+  sleep "$ARALIK" &
+  wait $!
+done

@@ -1,0 +1,23 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+galaxy_info:
+  role_name: ipa_auth
+  author: patroni-kurulum
+  description: >-
+    FreeIPA/IdM tabanlı PAM/SSSD kimlik doğrulaması — PostgreSQL pg_hba +
+    PgBouncer auth_hba + IPA-eşlemeli rol/yetki provizyonu. Ana kuruluma
+    dahil değildir; ayrı playbook ile devreye alınır.
+  license: MIT
+  min_ansible_version: "2.16"
+  platforms:
+    - name: EL
+      versions: ["9"]
+  galaxy_tags:
+    - authentication
+    - freeipa
+    - sssd
+    - pam
+    - patroni
+    - pgbouncer
+dependencies: []

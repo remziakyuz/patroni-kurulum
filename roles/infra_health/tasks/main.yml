@@ -1,0 +1,74 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  infra_health — Altyapı Sağlık Kontrolü Ana Orkestratör  — v1.0
+#  Desteklenen: RHEL 8 / 9 / 10 ve türevleri (AlmaLinux, Rocky, OEL)
+# =====================================================================
+
+- name: Temel facts topla
+  ansible.builtin.setup:
+    gather_subset:
+      - min
+      - hardware
+      - network
+      - virtual
+  register: _setup_result
+  retries: 3
+  delay: 10
+  until: _setup_result is not failed
+  ignore_errors: true
+  ignore_unreachable: true
+
+# UNREACHABLE sonucu 'failed' SAYILMAZ (result.unreachable=true gelir) —
+# yalnız 'is failed' korumasıyla erişilemeyen host bir sonraki task'ta
+# undefined-fact hatasıyla play'i düşürüyordu (örnek: SSH banner
+# zaman aşımı).
+- name: Facts toplanamadı — bu host atlanıyor
+  ansible.builtin.meta: end_host
+  when: (_setup_result is failed) or (_setup_result.unreachable | default(false))
+
+- name: OS sürümü ve zaman damgası belirle
+  ansible.builtin.set_fact:
+    _h_os_major: "{{ ansible_distribution_major_version | int }}"
+    _h_ts:       "{{ ansible_date_time.iso8601 }}"
+    _h_hostname: "{{ ansible_fqdn | default(ansible_hostname) }}"
+
+- name: Sistem metrikleri topla
+  ansible.builtin.include_tasks: 01_system_metrics.yml
+
+- name: OS sağlık kontrolleri
+  ansible.builtin.include_tasks: 02_os_health.yml
+
+- name: Patroni kontrolleri
+  ansible.builtin.include_tasks: 03_patroni_check.yml
+  when: "'patroni' in group_names"
+
+- name: PostgreSQL kontrolleri
+  ansible.builtin.include_tasks: 04_postgres_check.yml
+  when: "'patroni' in group_names"
+
+- name: HAProxy kontrolleri
+  ansible.builtin.include_tasks: 05_haproxy_check.yml
+  when: "'haproxy' in group_names"
+
+- name: pgBouncer kontrolleri
+  ansible.builtin.include_tasks: 06_pgbouncer_check.yml
+  when: "'haproxy' in group_names"
+
+- name: Keepalived kontrolleri
+  ansible.builtin.include_tasks: 07_keepalived_check.yml
+  when: "'haproxy' in group_names"
+
+- name: Log analizi
+  ansible.builtin.include_tasks: 08_log_analysis.yml
+
+- name: PCP metrikleri
+  ansible.builtin.include_tasks: 09_pcp_metrics.yml
+  when: health_pcp_enabled | bool
+
+- name: Toplanan verileri birleştir
+  ansible.builtin.include_tasks: 10_aggregate.yml
+
+- name: Raporu oluştur (controller'da, tek kez)
+  ansible.builtin.include_tasks: 11_report.yml

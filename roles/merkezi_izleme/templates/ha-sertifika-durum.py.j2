@@ -1,0 +1,75 @@
+#!/usr/bin/python3
+# =====================================================================
+#  ha-sertifika-durum - sertifika bitiş tarihlerini durum dosyasına yazar
+#  (Ansible tarafından yönetilir: roles/merkezi_izleme - elle düzenlemeyin)
+#
+#  NEDEN: sertifika dizinleri (/etc/<servis>/tls, 0750) yalnız servis
+#  kullanıcılarına açıktır; metrik yayıncısı (pcp kullanıcısı) okuyamaz.
+#  pcp kullanıcısını servis gruplarına eklemek özel anahtarları da açardı.
+#  Bu küçük süreç yalnız dosya OKUMA yetkisiyle (CAP_DAC_READ_SEARCH; başka
+#  hiçbir ayrıcalık yok, sistem salt okunur bağlı) koşar ve yalnız bitiş
+#  tarihlerinin özetini /run/ha-sertifika-durum/durum dosyasına yazar;
+#  ha-metrik-yayinci bunu mmv.ha.sistem.sertifika_* olarak yayınlar.
+#
+#  YÜK: {{ izleme_sertifika_aralik_sn }} sn'de bir desenlere uyan sertifika dosyaları okunur ve
+#  çözümlenir (lab: sunucu başına 2-6 dosya, birkaç KB). Alt süreç YOK
+#  (openssl çağrılmaz). Arada süreç uyur.
+#  Ölçek (400 / 1000 / 1400 / 2000 VM): tümü yereldir; ortak yük üretmez.
+#  Okuma anı servis başlangıcından itibaren sayılır, saate kilitli değildir.
+#  Günlük: yalnız durum DEĞİŞİNCE bir satır yazar; normalde sessizdir.
+# =====================================================================
+import glob
+import os
+import signal
+import ssl
+import sys
+import time
+
+ARALIK = {{ izleme_sertifika_aralik_sn | int }}
+DESENLER = {{ izleme_sertifika_desenleri | to_json }}
+DURUM = "/run/ha-sertifika-durum/durum"
+
+
+def oku():
+    en_yakin, sayi, okunamayan = 0, 0, 0
+    for desen in DESENLER:
+        for yol in sorted(glob.glob(desen)):
+            try:
+                bitis = int(ssl.cert_time_to_seconds(ssl._ssl._test_decode_cert(yol)["notAfter"]))
+            except Exception:
+                okunamayan += 1
+                continue
+            sayi += 1
+            en_yakin = bitis if en_yakin == 0 else min(en_yakin, bitis)
+    return {"en_yakin_bitis_zamani": en_yakin, "sayisi": sayi, "okunamayan": okunamayan}
+
+
+def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    onceki = None
+    while True:
+        d = oku()
+        ozet = (d["sayisi"], d["okunamayan"], d["en_yakin_bitis_zamani"])
+        if onceki is not None and ozet != onceki:
+            print("BİLGİ: sertifika durumu değişti: sayı=%d okunamayan=%d en yakın bitiş=%d"
+                  % ozet, flush=True)
+        if onceki is None and (d["sayisi"] == 0 or d["okunamayan"] > 0):
+            print("SORUN: sertifika sayısı=%d okunamayan=%d (desenler: %s)"
+                  % (d["sayisi"], d["okunamayan"], " ".join(DESENLER)), file=sys.stderr, flush=True)
+        onceki = ozet
+        d["guncelleme_zamani"] = int(time.time())
+        gecici = DURUM + ".yeni"
+        try:
+            with open(gecici, "w") as f:
+                for k in sorted(d):
+                    f.write("%s=%d\n" % (k, d[k]))
+            os.chmod(gecici, 0o644)
+            os.replace(gecici, DURUM)
+        except OSError as e:
+            print("SORUN: durum dosyası yazılamadı: %s" % e, file=sys.stderr, flush=True)
+            return 1
+        time.sleep(ARALIK)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,48 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  os_tune — ana dispatch
+#  Inventory grubuna göre hedef tuned profilini belirler, uygular ve
+#  KSM'i devre dışı bırakır.
+# =====================================================================
+
+- name: os_tune devre dışı
+  ansible.builtin.debug:
+    msg: "os_tune_enabled=false — tuned/KSM yönetimi atlandı (mevcut profil korunur)."
+  when: not os_tune_enabled | bool
+
+- name: Hedef tuned profilini belirle (patroni/haproxy grubuna göre)
+  ansible.builtin.set_fact:
+    _os_tune_target_profile: >-
+      {{ os_tune_profile_patroni
+         if inventory_hostname in groups.get('patroni', [])
+         else os_tune_profile_haproxy }}
+    _os_tune_is_pg_node: "{{ inventory_hostname in groups.get('patroni', []) }}"
+  when: os_tune_enabled | bool
+
+- name: tuned kurulumu ve profil uygulama
+  ansible.builtin.include_tasks: tuned.yml
+  when: os_tune_enabled | bool
+
+# tuned profili kendi sysctl değerlerini de yazar (ör. throughput-performance
+# swappiness=10); ölçüm profil UYGULANDIKTAN sonra yapılmalı.
+- name: Bekleyen tuned handler'larını uygula (etkin değer ölçümünden önce)
+  ansible.builtin.meta: flush_handlers
+  when: os_tune_enabled | bool
+
+# Koruma TEK YERDE yaşar (security rolü); burada tuned sonrası yeniden
+# koşar — patroni + haproxy düğümleri (kural: tüm sunucularda 1).
+- name: vm.swappiness koruması (tuned sonrası)
+  ansible.builtin.include_role:
+    name: security
+    tasks_from: swappiness_guard.yml
+  vars:
+    swappiness_guard_zorunlu: false
+  when: os_tune_enabled | bool
+
+- name: KSM / ksmtuned devre dışı bırakma
+  ansible.builtin.include_tasks: ksm.yml
+  when:
+    - os_tune_enabled | bool
+    - os_tune_disable_ksm | bool

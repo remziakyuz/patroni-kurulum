@@ -1,0 +1,55 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  PAM Kaynak Limitleri
+#
+#  Koruma katmanları:
+#    1. nproc  → fork bomb: kullanıcı başına maksimum proses sayısı
+#    2. nofile → dosya tanımlayıcısı tükenmesine karşı
+#    3. core   → core dump engelleme (disk koruması + güvenlik)
+#    4. fsize  → anormal büyük dosya yaratma engeli
+#
+#  /etc/security/limits.d/ dosyaları /etc/security/limits.conf'u ezer.
+#  systemd user.slice TasksMax ile birlikte iki katmanlı koruma sağlar.
+# =====================================================================
+
+- name: pam_limits destekli paket — pam kurulu mu?
+  ansible.builtin.package:
+    name: pam
+    state: present
+
+- name: PAM limits.d dizini var mı?
+  ansible.builtin.file:
+    path: /etc/security/limits.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: PAM kaynak limitleri dosyasını yaz
+  ansible.builtin.template:
+    src: pam-limits.conf.j2
+    dest: /etc/security/limits.d/20-ha-security.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+# pam_limits.so /etc/pam.d/system-auth veya /etc/pam.d/password-auth'ta
+# session required olarak tanımlı olmalı. RHEL 9'da varsayılan olarak gelir.
+# Değilse aşağıdaki task etkinleştirilir.
+- name: pam_limits session satırı — system-auth
+  ansible.builtin.lineinfile:
+    path: /etc/pam.d/system-auth
+    regexp: '^session\s+required\s+pam_limits\.so'
+    line: "session     required      pam_limits.so"
+    insertafter: '^session'
+    state: present
+
+- name: pam_limits session satırı — password-auth
+  ansible.builtin.lineinfile:
+    path: /etc/pam.d/password-auth
+    regexp: '^session\s+required\s+pam_limits\.so'
+    line: "session     required      pam_limits.so"
+    insertafter: '^session'
+    state: present

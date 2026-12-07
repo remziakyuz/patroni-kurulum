@@ -1,0 +1,36 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  kume-db-son-kapi.yml — düğüm işleminden SONRA kapı
+#  Bir sonraki düğüme geçmeden: servisler aktif, bu üye listede ve
+#  (replika ise) STREAMING + gecikme ≤ eşik, tam 1 lider, beklenen tüm
+#  üyeler listede, etcd tüm uçlar sağlıklı. systemd "running" bunların
+#  hiçbirini garanti etmez.
+# =====================================================================
+- name: "Son kapı: üye streaming + gecikme ≤ {{ kume_lag_esik_mb | default(16) }} MB + etcd tam"
+  ansible.builtin.shell: |
+    set -eo pipefail
+    systemctl is-active --quiet etcd && systemctl is-active --quiet patroni
+    patronictl -c /etc/patroni/patroni.yml list -f json | python3 -c '
+    import json, sys
+    d = json.load(sys.stdin)
+    lag = lambda m: m.get("Replay Lag", m.get("Lag in MB"))
+    m = [x for x in d if x["Member"] == "{{ node_name }}"]
+    assert m, "uye listede yok"
+    if m[0].get("Role") == "Leader":
+        assert m[0].get("State") == "running", m
+    else:
+        assert m[0].get("State") == "streaming", m
+        assert isinstance(lag(m[0]), (int, float)) and lag(m[0]) <= {{ kume_lag_esik_mb | default(16) }}, m
+    assert sum(1 for x in d if x.get("Role") == "Leader") == 1
+    beklenen = set({{ groups['patroni'] | map('extract', hostvars, 'node_name') | list | to_json }})
+    assert beklenen <= {x["Member"] for x in d}, sorted(beklenen - {x["Member"] for x in d})
+    print(m[0]["Member"], m[0].get("Role"), m[0].get("State"), lag(m[0]))'
+    etcdctl --endpoints={{ etcd_client_endpoints }} {{ etcdctl_tls_flags }} endpoint health >/dev/null
+  register: _kume_son
+  check_mode: false   # salt okunur kapı — --check'te de değerlendirilir
+  retries: "{{ kume_son_kapi_deneme | default(40) }}"
+  delay: 10
+  until: _kume_son.rc == 0
+  changed_when: false

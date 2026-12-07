@@ -1,0 +1,261 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# PCP kurulumundan ÖNCE gerekli SELinux izinlerini ayarlar.
+#
+# Yaklaşım seçimi (pcp_selinux_approach değişkeni):
+#   "permissive" → PCP domain'lerini permissive yap (önerilen — bakımı kolay)
+#   "modules"    → Her PMDA için ayrı .te modülü derle/kur (granüler kontrol)
+#
+# ÖNEMLİ: my-rc ve my-rhsmcertdworke modülleri HER ZAMAN kurulur.
+# Bunlar init_t / rhsmcertd_t gibi sistem domain'lerini düzeltir.
+# Bu domain'ler hiçbir zaman permissive listesine eklenmez.
+
+# ── Araçlar ──────────────────────────────────────────────────────────
+- name: SELinux araçlarını kur
+  ansible.builtin.dnf:
+    name:
+      - checkpolicy
+      - policycoreutils
+      - policycoreutils-python-utils
+    state: present
+
+- name: SELinux .te staging dizin yolunu belirle
+  ansible.builtin.set_fact:
+    _sel_src_dir: "{{ pcp_selinux_src_dir | default('/var/lib/pcp-selinux-src') }}"
+
+# ── SELinux booleanları (her iki yaklaşımda da etkinleştirilir) ──────
+- name: PCP SELinux booleanlarını etkinleştir
+  ansible.builtin.shell: |
+    set -o pipefail
+    current=$(getsebool {{ item.name }} 2>/dev/null | awk '{print $3}')
+    desired="{{ item.value }}"
+    if [ "$current" = "$desired" ]; then
+      echo "ALREADY_SET: {{ item.name }}=$current"
+    else
+      setsebool -P {{ item.name }} {{ item.value }} 2>&1 \
+        && echo "CHANGED: {{ item.name }}=$desired" \
+        || echo "FAILED: {{ item.name }}"
+    fi
+  loop:
+    - { name: pcp_read_generic_logs,         value: "on" }
+    - { name: pcp_bind_all_unreserved_ports, value: "on" }
+  register: _sel_bool
+  changed_when: "'CHANGED:' in _sel_bool.stdout"
+  failed_when:  "'FAILED:' in _sel_bool.stdout"
+
+# ── Kalıcı .te staging dizini (idempotent — her koşuda yeni geçici dosya üretmek yerine) ──
+# Önceden her blok tempfile+copy+delete yapıyordu → her çalıştırmada 'changed'.
+# Kalıcı dizin + idempotent copy: .te içeriği değişmedikçe 'ok' döner.
+- name: SELinux .te kaynak staging dizini
+  ansible.builtin.file:
+    path: "{{ _sel_src_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: SELinux .te kaynak dosyalarını stage'e kopyala
+  ansible.builtin.copy:
+    src: selinux/
+    dest: "{{ _sel_src_dir }}/"
+    mode: "0644"
+
+# ═══════════════════════════════════════════════════════════════════════
+# Her zaman kurulan modüller (yaklaşımdan bağımsız)
+# ═══════════════════════════════════════════════════════════════════════
+# init_t, rhsmcertd_t gibi sistem domain'leri permissive yaklaşımında
+# bile enforce modda çalışır; bunlar için allow kuralı şarttır.
+
+- name: "Sistem SELinux modülü (her zaman) — {{ item }}"
+  ansible.builtin.shell:
+    cmd: |
+      NAME="{{ item }}"
+      DIR="{{ _sel_src_dir }}"
+
+      [ ! -f "${DIR}/${NAME}.te" ] && { echo "TE_NOT_FOUND: $NAME"; exit 0; }
+
+      TE_VER=$(awk '/^module[[:space:]]/{print $3; exit}' "${DIR}/${NAME}.te" | tr -d ';')
+      INST_VER=$(semodule -l 2>/dev/null | awk -v n="$NAME" '$1==n{print $2; found=1} END{if(!found) print "NOT_INSTALLED"}')
+
+      if [ "$INST_VER" = "NOT_INSTALLED" ]; then
+        ACTION="install"
+      elif [ -n "$TE_VER" ] && [ -n "$INST_VER" ] && [ "$INST_VER" != "NOT_INSTALLED" ] && [ "$TE_VER" != "$INST_VER" ]; then
+        ACTION="update"
+      else
+        echo "ALREADY_LOADED: $NAME (v${INST_VER:-current})"
+        exit 0
+      fi
+
+      cd "$DIR"
+      checkmodule -M -m -o "${NAME}.mod" "${NAME}.te" 2>&1 || { echo "COMPILE_FAILED: $NAME"; exit 1; }
+      semodule_package -o "${NAME}.pp" -m "${NAME}.mod" 2>&1 || { echo "PACKAGE_FAILED: $NAME"; exit 1; }
+      if ! semodule -i "${NAME}.pp" 2>&1; then
+        # Gerekli SELinux tipleri sistemde yoksa (ör. container_runtime_t →
+        # container-selinux kurulu değil) modül YÜKLENEMEZ. Eski davranış
+        # hatayı yutup "INSTALL" basıyordu → my-pmdapodman her koşuda
+        # sahte-changed üretiyordu. Açıkça atla.
+        echo "SKIPPED_MISSING_DEPS: $NAME (semodule yükleyemedi — bağımlı tipler eksik olabilir)"
+        exit 0
+      fi
+      echo "${ACTION^^}: $NAME v${TE_VER}"
+  loop:
+    - my-rc
+    - my-rhsmcertdworke
+  register: _sel_sys_results
+  changed_when: "'INSTALL:' in _sel_sys_results.stdout or 'UPDATE:' in _sel_sys_results.stdout"
+  failed_when: >
+    _sel_sys_results.rc != 0 and
+    'ALREADY_LOADED' not in _sel_sys_results.stdout and
+    'TE_NOT_FOUND'   not in _sel_sys_results.stdout
+  ignore_errors: true
+
+# ═══════════════════════════════════════════════════════════════════════
+# YAKLAŞIM A: Permissive domain (pcp_selinux_approach == "permissive")
+# ═══════════════════════════════════════════════════════════════════════
+# PCP process'leri kendi SELinux domain'inde kalır (izolasyon korunur)
+# ama hiçbir erişim reddedilmez. Yeni PMDA eklendiğinde ek kural gerekmez.
+# Redlenen erişimler hâlâ audit.log'a yazılır (izleme devam eder).
+
+- name: PCP domain'lerini permissive yap
+  ansible.builtin.shell: |
+    set -o pipefail
+    domain="{{ item }}"
+    if semanage permissive -l 2>/dev/null | grep -qw "$domain"; then
+      echo "ALREADY_PERMISSIVE: $domain"
+    else
+      semanage permissive -a "$domain" \
+        && echo "SET_PERMISSIVE: $domain" \
+        || echo "FAILED: $domain"
+    fi
+  loop:
+    - pcp_pmcd_t
+    - pcp_pmlogger_t
+    - pcp_pmproxy_t
+  register: _permissive_result
+  changed_when: "'SET_PERMISSIVE:' in _permissive_result.stdout"
+  failed_when:  "'FAILED:' in _permissive_result.stdout"
+  when: pcp_selinux_approach == "permissive"
+
+- name: Permissive domain durumu
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      semanage permissive -l 2>/dev/null | grep -E "pcp|^Builtin" || echo "(permissive domain yok)"
+  register: _permissive_status
+  changed_when: false
+  when: pcp_selinux_approach == "permissive"
+
+- name: Permissive domain özeti
+  ansible.builtin.debug:
+    msg: "{{ _permissive_status.stdout_lines }}"
+  when: pcp_selinux_approach == "permissive"
+
+# ═══════════════════════════════════════════════════════════════════════
+# YAKLAŞIM B: Özel .te modülleri (pcp_selinux_approach == "modules")
+# ═══════════════════════════════════════════════════════════════════════
+# Her erişim tipi için ayrı kural — daha güvenli ama bakımı zor.
+# Yeni bir PMDA eklendiğinde audit2allow çıktısını buraya eklemeniz gerekir.
+
+- name: "SELinux modülü — {{ item }}"
+  ansible.builtin.shell:
+    cmd: |
+      NAME="{{ item }}"
+      DIR="{{ _sel_src_dir }}"
+
+      [ ! -f "${DIR}/${NAME}.te" ] && { echo "TE_NOT_FOUND: $NAME"; exit 0; }
+
+      TE_VER=$(awk '/^module[[:space:]]/{print $3; exit}' "${DIR}/${NAME}.te" | tr -d ';')
+      INST_VER=$(semodule -l 2>/dev/null | awk -v n="$NAME" '$1==n{print $2; found=1} END{if(!found) print "NOT_INSTALLED"}')
+
+      if [ "$INST_VER" = "NOT_INSTALLED" ]; then
+        ACTION="install"
+      elif [ -n "$TE_VER" ] && [ -n "$INST_VER" ] && [ "$INST_VER" != "NOT_INSTALLED" ] && [ "$TE_VER" != "$INST_VER" ]; then
+        ACTION="update"
+      else
+        echo "ALREADY_LOADED: $NAME (v${INST_VER:-current})"
+        exit 0
+      fi
+
+      cd "$DIR"
+      checkmodule -M -m -o "${NAME}.mod" "${NAME}.te" 2>&1 || { echo "COMPILE_FAILED: $NAME"; exit 1; }
+      semodule_package -o "${NAME}.pp" -m "${NAME}.mod" 2>&1 || { echo "PACKAGE_FAILED: $NAME"; exit 1; }
+      if ! semodule -i "${NAME}.pp" 2>&1; then
+        # Gerekli SELinux tipleri sistemde yoksa (ör. container_runtime_t →
+        # container-selinux kurulu değil) modül YÜKLENEMEZ. Eski davranış
+        # hatayı yutup "INSTALL" basıyordu → my-pmdapodman her koşuda
+        # sahte-changed üretiyordu. Açıkça atla.
+        echo "SKIPPED_MISSING_DEPS: $NAME (semodule yükleyemedi — bağımlı tipler eksik olabilir)"
+        exit 0
+      fi
+      echo "${ACTION^^}: $NAME v${TE_VER}"
+  loop:
+    - my-bpftrace
+    - my-perl
+    - my-pmdabcc
+    - my-pmdabpf
+    - my-pmdaperfevent
+    - my-pmdapodman
+    - my-pmdaroot
+    - my-pmdasummary
+    - my-pmdasystem
+    - my-pmdatrace
+    - my-pmproxy
+    - my-python3
+    - my-qshape
+    - my-ss
+    - my-pcp-pmlogger-tmp
+    - my-pcp-pmlogger-varlib
+    - my-pmdaproc
+    - my-pmdahaproxy
+  register: _sel_results
+  changed_when: "'INSTALL:' in _sel_results.stdout or 'UPDATE:' in _sel_results.stdout"
+  failed_when: >
+    _sel_results.rc != 0 and
+    'ALREADY_LOADED' not in _sel_results.stdout and
+    'TE_NOT_FOUND'   not in _sel_results.stdout
+  ignore_errors: true
+  when: pcp_selinux_approach == "modules"
+
+# modules yaklaşımında permissive domain'leri kaldır.
+# Önceden "permissive" yaklaşımıyla kurulmuş sistemlerde semanage permissive -a
+# çalıştırılmış olabilir; .te modülleri enforce modda çalışsın ve
+# permissive=1 AVC gürültüsü son bulsun diye bu kayıtlar temizlenir.
+# Hızlandırma: eski loop her domain için AYRI 'semanage
+# permissive -l' çağırıyordu (semanage başlatma + policy okuma pahalı —
+# görev 7+ dk sürüyordu). Tek listeleme + yalnız gerekli silmeler.
+- name: PCP permissive domain'leri kaldır (modules → enforce moda geç)
+  ansible.builtin.shell: |
+    set -o pipefail
+    current=$(semanage permissive -l 2>/dev/null || true)
+    out=""
+    for domain in pcp_pmcd_t pcp_pmlogger_t pcp_pmproxy_t; do
+      if grep -qw "$domain" <<<"$current"; then
+        semanage permissive -d "$domain" \
+          && out="$out REMOVED:$domain" || out="$out FAILED:$domain"
+      else
+        out="$out NOT_SET:$domain"
+      fi
+    done
+    echo "$out"
+  register: _permissive_remove
+  changed_when: "'REMOVED:' in _permissive_remove.stdout"
+  failed_when:  "'FAILED:' in _permissive_remove.stdout"
+  when: pcp_selinux_approach == "modules"
+
+# ── Özet ─────────────────────────────────────────────────────────────
+- name: SELinux durumu özeti
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      echo "Yaklaşım : {{ pcp_selinux_approach }}"
+      echo "Booleanlar:"
+      getsebool pcp_read_generic_logs pcp_bind_all_unreserved_ports 2>/dev/null
+      echo "Permissive domain'ler:"
+      semanage permissive -l 2>/dev/null | grep pcp || echo "  (yok)"
+      echo "Yüklü my-* modüller:"
+      semodule -l 2>/dev/null | grep '^my-' | sort || echo "  (yok)"
+  register: _sel_final
+  changed_when: false
+
+- name: SELinux özeti
+  ansible.builtin.debug:
+    msg: "{{ _sel_final.stdout_lines }}"

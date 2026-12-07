@@ -1,0 +1,12 @@
+module my-pmdapodman 1.1;
+
+require {
+    type pcp_pmcd_t;
+    type container_runtime_t;
+    type var_run_t;
+    class sock_file { getattr write };
+    class unix_stream_socket connectto;
+}
+
+allow pcp_pmcd_t container_runtime_t:unix_stream_socket connectto;
+allow pcp_pmcd_t var_run_t:sock_file { getattr write };

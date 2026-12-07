@@ -1,0 +1,100 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  patroni-infra-kur.yml — MASTER PLAYBOOK
+#  Sürüm  : v2.0.0  (patroni-kurulum — enterprise)  ·  Destek: destek@akyuz.tech
+#  Tüm kurulum adımlarını sırayla çalıştırır.
+#
+#  Varsayılan envanter (ansible.cfg): inventory/infra.yml
+#  infra.yml → patroni + haproxy gruplarını içerir.
+#
+#  Tam kurulum (tek komut):
+#    ansible-playbook playbooks/patroni-infra-kur.yml
+#
+#  Seçici çalıştırma (tag ile):
+#    ansible-playbook playbooks/patroni-infra-kur.yml --tags patroni
+#    ansible-playbook playbooks/patroni-infra-kur.yml --tags haproxy
+#    ansible-playbook playbooks/patroni-infra-kur.yml --tags security
+#    ansible-playbook playbooks/patroni-infra-kur.yml --tags pcp
+#    ansible-playbook playbooks/patroni-infra-kur.yml --tags test
+#    ansible-playbook playbooks/patroni-infra-kur.yml --tags health
+#    ansible-playbook playbooks/patroni-infra-kur.yml --tags aliases
+#
+#  Sıra:
+#    00 Preflight doğrulama  →  00b Kurulum anı OS güncellemesi (+reboot)  →  01 etcd + Patroni  →
+#    02 HAProxy/Keepalived/PgBouncer  →
+#    08 Yedekleme (OPSİYONEL — inventory'de backup grubu varsa)  →
+#    10 DCS tutarlılık doğrulaması (dry-run; uygulama: -e dcs_apply=true)  →
+#    03 Güvenlik (+reboot)  →
+#    04 PCP  →  05 DB testi  →  06 Sağlık raporu  →  07 Yönetim alias'ları
+# =====================================================================
+
+- name: 00 — Preflight doğrulama
+  import_playbook: 00-preflight.yml
+  tags: [always, preflight]
+
+# 00b — kurulum anı OS güncellemesi (+ gerekirse paralel reboot). Küme
+# çalışıyorsa (ikinci koşu) HİÇBİR ŞEY yapmaz → 19-kontrollu-yama.
+- name: 00b — Kurulum anı OS güncellemesi
+  import_playbook: 00b-kurulum-guncelleme.yml
+  tags: [guncelleme]
+
+- name: 01 — etcd + PostgreSQL + Patroni
+  import_playbook: 01-patroni.yml
+  tags: [patroni]
+
+- name: 02 — HAProxy + Keepalived + PgBouncer
+  import_playbook: 02-haproxy.yml
+  tags: [haproxy]
+
+# OPSİYONEL: inventory'de 'backup' grubu tanımlıysa pgBackRest yedekleme
+# altyapısını kurar ve Patroni'de arşivlemeyi açar; grup yoksa play'ler
+# atlanır (yedeksiz mimari). 03-security 'hosts: all' olduğundan backup
+# host'u da güvenlik sertleştirmesine otomatik dahildir.
+- name: 08 — pgBackRest yedekleme (OPSİYONEL)
+  import_playbook: 08-backup.yml
+  tags: [backup]
+
+# DCS TUTARLILIK DOĞRULAMASI: çalışan kümenin DCS config'i istenen durumla
+# (vars.yml + auto_tune) karşılaştırılır. Varsayılan DRY-RUN — sıfırdan
+# kurulumda "Değişiklik yok" beklenir (kurulum tutarlılık KANITI); mevcut
+# kümede fark varsa tablo basılır, uygulamak için: -e dcs_apply=true
+# (RESTART parametrelerinde güvenli rolling restart dahil).
+- name: 10 — DCS tutarlılık doğrulaması (dry-run varsayılan)
+  import_playbook: 10-dcs-guncelle.yml
+  tags: [dcs]
+
+- name: 03 — Güvenlik sertleştirme
+  import_playbook: 03-security.yml
+  tags: [security]
+
+- name: 04 — PCP izleme
+  import_playbook: 04-pcp-setup.yml
+  tags: [pcp]
+
+- name: 05 — pgbench DB testi
+  import_playbook: 05-db-test.yml
+  tags: [test]
+
+- name: 06 — Sağlık raporu
+  import_playbook: 06-health-report.yml
+  tags: [health]
+
+- name: 07 — Yönetim alias'ları
+  import_playbook: 07-admin-aliases.yml
+  tags: [aliases]
+
+# As-built paket seti manifesti: "bu küme hangi yığınla
+# kuruldu?" sorusunun kanıtı kurulum anında kaydedilir. Hiçbir şeyi
+# değiştirmez, kurulumu düşürmez; çıktı reports/stack-<damga>.json ve
+# her düğümde /etc/patroni-kurulum/stack.json.
+- name: 13 — Kurulu paket seti manifesti (as-built)
+  import_playbook: 13-stack-manifest.yml
+  tags: [stack, manifest]
+
+# 16 — Kurulum sonu raporu + teslim raporu (md + ODT/A4); kurulum
+# akışının parçasıdır (ayrıca çalıştırmak gerekmez).
+- name: 16 — Kurulum sonu ve teslim raporu (ODT/A4)
+  import_playbook: 16-teslim-belgeleri.yml
+  tags: [teslim, odt]

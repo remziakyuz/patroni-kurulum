@@ -1,0 +1,157 @@
+## /etc/audit/rules.d/80-ha-security.rules
+## Patroni HA kümesi — Audit kuralları
+## Ansible tarafından yönetilir — elle değiştirmeyin.
+## augenrules --load ile yüklenir.
+## ──────────────────────────────────────────────────────────────────────
+
+## Tampon boyutu — yoğun olaylarda kayıp önle
+-b 8192
+
+## Kural yüklenememe durumunda sistem panige gönderme (1=panic, 2=halt)
+## Üretimde 2; dev/test'te 1 veya 0
+-f 1
+
+{% if sec_audit_selinux_depo_dislama | default(true) | bool %}
+## ── SELinux politika deposu dışlaması ────────────────────────────────
+## SELinux politikası her yeniden kurulduğunda (semodule, setsebool -P, semanage) politika deposunun
+## önceki kopyası (/var/lib/selinux/targeted/previous, ~2000 dosya) silinir ve yeniden yazılır.
+## Silme (delete) ve izin (perm_mod) denetim kuralları olan sunucuda (PCI imajı) tek yeniden kurulum
+## ~5000 olay üretir; kayıtlar journal'ı doldurur ve rsyslog oran sınırında diğer günlükler düşer.
+## Bu kurallar YALNIZ bu dizindeki silme ve izin çağrılarını kayıt dışı bırakır; başka yerdeki
+## silme/izin kayıtları ve politika değişikliği kaydı (MAC_POLICY_LOAD, /etc/selinux izlemesi) kalır.
+## İlk eşleşen kazanır: bu dosya rules.d içinde imajın delete/perm_mod dosyalarından ÖNCE okunur.
+## Ölçüm (RHEL 9.8): yeniden kurulum başına 4950 -> 0 olay, audit.log 6,26 MB -> 0,09 MB.
+## Kapatmak için: sec_audit_selinux_depo_dislama: false
+{# Kural satırları TEK KAYNAKTAN gelir (defaults: sec_audit_selinux_depo_dislama_kurallari); 00b'nin erken dosyası da aynı listeyi kullanır. #}
+{% for _k in sec_audit_selinux_depo_dislama_kurallari %}
+{{ _k }}
+{% endfor %}
+
+{% endif %}
+## ── Kimlik Yönetimi ──────────────────────────────────────────────────
+## Kullanıcı/grup dosyaları değişikliği izle
+
+-w /etc/passwd          -p wa -k identity
+-w /etc/shadow          -p wa -k identity
+-w /etc/group           -p wa -k identity
+-w /etc/gshadow         -p wa -k identity
+-w /etc/security/opasswd -p wa -k identity
+-w /etc/sudoers         -p wa -k privilege_escalation
+-w /etc/sudoers.d/      -p wa -k privilege_escalation
+
+## ── Yetki Yükseltme ─────────────────────────────────────────────────
+## su, sudo, newgrp gibi araçların çalıştırılmasını izle
+
+-a always,exit -F arch=b64 -S execve -F path=/usr/bin/su       -F key=privilege_escalation
+-a always,exit -F arch=b64 -S execve -F path=/usr/bin/sudo     -F key=privilege_escalation
+-a always,exit -F arch=b64 -S execve -F path=/usr/bin/newgrp   -F key=privilege_escalation
+-a always,exit -F arch=b64 -S execve -F path=/usr/bin/chsh     -F key=privilege_escalation
+-a always,exit -F arch=b64 -S execve -F path=/usr/sbin/usermod -F key=user_management
+-a always,exit -F arch=b64 -S execve -F path=/usr/sbin/useradd -F key=user_management
+-a always,exit -F arch=b64 -S execve -F path=/usr/sbin/userdel -F key=user_management
+-a always,exit -F arch=b64 -S execve -F path=/usr/sbin/groupadd -F key=user_management
+-a always,exit -F arch=b64 -S execve -F path=/usr/sbin/groupdel -F key=user_management
+
+## ── Kernel Modülü Yükleme (rootkit belirtisi) ────────────────────────
+-a always,exit -F arch=b64 -S init_module,finit_module,delete_module -F key=kernel_modules
+-w /sbin/insmod         -p x -k kernel_modules
+-w /sbin/rmmod          -p x -k kernel_modules
+-w /sbin/modprobe       -p x -k kernel_modules
+
+## ── Cron Değişikliği ─────────────────────────────────────────────────
+-w /etc/cron.allow      -p wa -k cron
+-w /etc/cron.deny       -p wa -k cron
+-w /etc/cron.d/         -p wa -k cron
+-w /etc/cron.daily/     -p wa -k cron
+-w /etc/cron.hourly/    -p wa -k cron
+-w /etc/cron.monthly/   -p wa -k cron
+-w /etc/cron.weekly/    -p wa -k cron
+-w /etc/crontab         -p wa -k cron
+-w /var/spool/cron/     -p wa -k cron
+
+## ── SSH Yapılandırması ────────────────────────────────────────────────
+-w /etc/ssh/sshd_config         -p wa -k ssh_config
+-w /etc/ssh/sshd_config.d/      -p wa -k ssh_config
+
+## ── Ağ Yapılandırması ────────────────────────────────────────────────
+-a always,exit -F arch=b64 -S sethostname,setdomainname    -F key=network_config
+-w /etc/hosts                    -p wa -k network_config
+-w /etc/network/                 -p wa -k network_config
+-w /etc/sysconfig/network/       -p wa -k network_config
+-w /etc/sysconfig/network-scripts/ -p wa -k network_config
+
+## ── Servis Yapılandırmaları (yalnızca kurulu servisler) ─────────────
+## Her blok yalnızca o servis bu node'da kuruluysa eklenir.
+## Kurulu olmayan servisin config dizini yoktur; audit kernel'a inode
+## çözemez ve ENOENT hatası verir.
+
+{% if ansible_facts.services['patroni.service'] is defined %}
+## ── Patroni/PostgreSQL Yapılandırma Değişikliği ─────────────────────
+-w /etc/patroni/                           -p wa -k patroni_config
+-w /var/lib/pgsql/{{ postgres_version }}/data/postgresql.conf      -p wa -k pg_config
+-w /var/lib/pgsql/{{ postgres_version }}/data/pg_hba.conf          -p wa -k pg_config
+-w /var/lib/pgsql/{{ postgres_version }}/data/postgresql.auto.conf -p wa -k pg_config
+{% endif %}
+
+{% if ansible_facts.services['etcd.service'] is defined %}
+## ── etcd Yapılandırması ──────────────────────────────────────────────
+-w /etc/etcd/                              -p wa -k etcd_config
+{% endif %}
+
+{% if ansible_facts.services['haproxy.service'] is defined %}
+## ── HAProxy Yapılandırması ──────────────────────────────────────────
+-w /etc/haproxy/                           -p wa -k haproxy_config
+{% endif %}
+
+{% if ansible_facts.services['pgbouncer.service'] is defined or ansible_facts.services['pgbouncer-ro.service'] is defined %}
+## ── PgBouncer Yapılandırması ────────────────────────────────────────
+-w /etc/pgbouncer/                         -p wa -k pgbouncer_config
+{% endif %}
+
+{# Yedek sunucusunda küme başına örnek (pgbackrest-tls-server@<stanza>) #}
+{% if (ansible_facts.services | default({}) | list | select('match', 'pgbackrest-tls-server') | list | length) > 0
+      or (ansible_facts.services['patroni.service'] is defined and (backup_enabled | default(false) | bool)) %}
+## ── pgBackRest Yapılandırması ────────────────────────────────────────
+## Yedek sunucusu (repo + TLS sunucusu) ve DB düğümleri (istemci). Yedek
+## yapılandırması (repo yolu, şifreleme, saklama) sessizce değişirse geri
+## yükleme yeteneği kaybolur — değişiklik izlenir. Koşul: dizinin gerçekten
+## var olacağı düğümler (yoksa ENOENT — yukarıdaki not).
+-w /etc/pgbackrest/                        -p wa -k pgbackrest_config
+{% endif %}
+
+## ── Systemd Servis Değişikliği ───────────────────────────────────────
+-w /etc/systemd/system/          -p wa -k systemd_config
+-w /usr/lib/systemd/system/      -p wa -k systemd_config
+
+## ── Güvenlik Araçları ────────────────────────────────────────────────
+-w /sbin/iptables                -p x -k firewall
+-w /sbin/nft                     -p x -k firewall
+-w /usr/sbin/firewall-cmd        -p x -k firewall
+
+## ── Başarısız Sistem Çağrıları (izin hatası) ─────────────────────────
+## Kırılma girişimlerini tespit eder
+-a always,exit -F arch=b64 -S open,openat -F exit=-EPERM -F auid>=1000 -F auid!=-1 -F key=access_denied
+-a always,exit -F arch=b64 -S open,openat -F exit=-EACCES -F auid>=1000 -F auid!=-1 -F key=access_denied
+
+## ── Fork Bomb / Proses Patlaması İzleme ─────────────────────────────
+## Yalnız BAŞARISIZ fork/clone kaydedilir: süreç patlaması nproc sınırına
+## çarpınca çağrı EAGAIN döner -> kim, ne zaman. PAM nproc engeller, audit
+## raporlar. Başarılı çağrıları da yazan eski kural
+## sysadmin/kişisel kullanıcıyla çalışan otomasyonun her sürecini kaydediyor,
+## audit.log saatte 120-190 MB büyüyor, audisp-syslog yolunda rsyslog
+## iletileri düşüyordu. PCI-DSS v4 10.2.1.x fork kaydı istemez (yönetici
+## işlemleri execve/setuid kurallarıyla izlenir). clone3: glibc iş
+## parçacıkları (nproc'a sayılır); audit 3.1.5 tanır.
+-a always,exit -F arch=b64 -S fork,clone,vfork,clone3 -F success=0 -F auid>=1000 -F auid!=-1 -F key=fork_activity
+
+## ── Kritik Sistem Dosyaları ──────────────────────────────────────────
+-w /etc/pam.d/                   -p wa -k pam_config
+-w /etc/security/limits.d/       -p wa -k resource_limits
+-w /etc/sysctl.d/                -p wa -k sysctl_config
+-w /etc/audit/                   -p wa -k audit_config
+
+## ── Kural dosyasını salt okunur yap (kurallar yüklenince) ────────────
+## Bu satır dosyanın sonunda olmalı.
+## -e 2 = immutable (reboot'a kadar kurallar değiştirilemez).
+## Dev/test için -e 1 (değiştirilebilir); üretimde -e 2 kullanın.
+-e 1

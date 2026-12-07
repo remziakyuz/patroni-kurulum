@@ -1,0 +1,17 @@
+module my-pcp-pmlogger-varlib 1.0;
+
+require {
+    type pcp_pmlogger_t;
+    type pcp_var_lib_t;
+    class file { create open read write getattr unlink lock };
+    class dir  { add_name remove_name write read search getattr create };
+    class sock_file { create open read write getattr unlink };
+    class fifo_file { create open read write getattr unlink };
+}
+
+#============= pcp_pmlogger_t ==============
+# /var/lib/pcp/tmp/pmlogger/<PID> kontrol dosyası yazma izni
+allow pcp_pmlogger_t pcp_var_lib_t:file      { create open read write getattr unlink lock };
+allow pcp_pmlogger_t pcp_var_lib_t:dir       { add_name remove_name write read search getattr create };
+allow pcp_pmlogger_t pcp_var_lib_t:sock_file { create open read write getattr unlink };
+allow pcp_pmlogger_t pcp_var_lib_t:fifo_file { create open read write getattr unlink };

@@ -1,0 +1,10 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+- name: apply sysctl
+  ansible.builtin.command: sysctl --system
+  changed_when: false
+
+- name: systemd daemon-reload
+  ansible.builtin.systemd:
+    daemon_reload: true

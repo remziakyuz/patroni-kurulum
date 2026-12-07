@@ -1,0 +1,156 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  service_apply.yml — Drop-in değişen servislere KONTROLLÜ uygulama
+#
+#  03-security.yml AŞAMA 3'ten include_role(tasks_from) ile çağrılır.
+#  Çağıran play serial: 1 olduğundan aynı anda YALNIZCA BİR düğümde
+#  çalışır → etcd quorum'u ve Patroni çoğunluğu korunur.
+#
+#  Reboot YERİNE uygulanır: yalnızca güvenlik drop-in'i (security.conf)
+#  GERÇEKTEN değişen servisler yeniden başlatılır. Değişiklik yoksa bu
+#  dosya hiç çağrılmaz (enterprise idempotency kuralı).
+#
+#  Sıralama: etcd (DCS) → patroni → haproxy → keepalived → pgbouncer(lar)
+#
+#  Patroni özel durumu:
+#    - Düğüm LEADER ise ve sec_leader_switchover=true → önce kontrollü
+#      switchover (plansız failover yerine planlı geçiş), sonra restart.
+#    - sec_leader_switchover=false → leader'da restart ATLANIR ve
+#      "bekleyen restart" olarak raporlanır (bakım penceresine bırakılır).
+# =====================================================================
+
+- name: Uygulanacak servisler
+  ansible.builtin.set_fact:
+    _svc_list: "{{ _sec_restart_services | default([]) }}"
+    _svc_pending: []
+
+- name: systemd daemon-reload (değişen drop-in'ler için)
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+# ── 1) etcd — restart + yerel endpoint sağlık beklemesi ──────────────
+- name: "etcd — rolling restart + sağlık beklemesi"
+  ansible.builtin.shell: |
+    set -o pipefail
+    systemctl restart etcd
+    for i in $(seq 1 30); do
+      if etcdctl --endpoints={{ etcd_scheme }}://{{ node_cluster_ip }}:2379 \
+           {{ etcdctl_tls_flags }} endpoint health >/dev/null 2>&1; then
+        echo "OK"; exit 0
+      fi
+      sleep 2
+    done
+    echo "TIMEOUT: etcd 60s içinde sağlıklı olmadı"; exit 1
+  when:
+    - "'etcd' in _svc_list"
+    - "'etcd.service' in ansible_facts.services"
+  changed_when: true
+
+# ── 2) patroni — leader ise önce switchover ──────────────────────────
+- name: "patroni — rol tespiti / kontrollü restart"
+  when:
+    - "'patroni' in _svc_list"
+    - "'patroni.service' in ansible_facts.services"
+  block:
+
+    - name: Patroni rolünü belirle (bu düğüm leader mı?)
+      ansible.builtin.shell: |
+        set -o pipefail
+        patronictl -c /etc/patroni/patroni.yml list -f json 2>/dev/null | python3 -c '
+        import sys, json
+        ms = json.load(sys.stdin)
+        print(next((m.get("Role","?") for m in ms
+                    if m.get("Member") == "{{ node_name }}"), "?"))'
+      register: _patroni_role
+      changed_when: false
+      # Eskiden 'failed_when: false' idi — patronictl/JSON
+      # hatasında çıktı boş kalıyor, düğüm "Leader değil" sayılıyor ve LİDER
+      # switchover'sız yeniden başlatılıyordu. Rol okunamazsa DUR.
+      failed_when: >-
+        _patroni_role.rc != 0
+        or (_patroni_role.stdout | trim) in ['', '?']
+
+    - name: "Leader → kontrollü switchover (sec_leader_switchover=true)"
+      ansible.builtin.shell: |
+        set -o pipefail
+        patronictl -c /etc/patroni/patroni.yml switchover {{ patroni_scope }} \
+          --leader {{ node_name }} --force
+        # Yeni leader olusana kadar bekle (bu dugum artik leader olmamali)
+        # (NOT: shell icinde kesme isareti KULLANMAYIN — ansible arg
+        #  ayristirmasini bozar; yalniz ASCII yorum)
+        for i in $(seq 1 30); do
+          role=$(patronictl -c /etc/patroni/patroni.yml list -f json 2>/dev/null | python3 -c '
+        import sys, json
+        ms = json.load(sys.stdin)
+        print(next((m.get("Role","?") for m in ms
+                    if m.get("Member") == "{{ node_name }}"), "?"))')
+          leader=$(patronictl -c /etc/patroni/patroni.yml list -f json 2>/dev/null | python3 -c '
+        import sys, json
+        ms = json.load(sys.stdin)
+        print(sum(1 for m in ms if m.get("Role") == "Leader"))')
+          if [ "$role" != "Leader" ] && [ "$leader" -ge 1 ]; then
+            echo "SWITCHOVER_OK"; exit 0
+          fi
+          sleep 2
+        done
+        echo "TIMEOUT: switchover 60s içinde tamamlanmadı"; exit 1
+      when:
+        - _patroni_role.stdout | trim == 'Leader'
+        - sec_leader_switchover | bool
+      changed_when: true
+
+    - name: "Leader + sec_leader_switchover=false → restart ERTELENDİ"
+      ansible.builtin.set_fact:
+        _svc_pending: "{{ _svc_pending + ['patroni (leader — bakım penceresinde restart edin)'] }}"
+      when:
+        - _patroni_role.stdout | trim == 'Leader'
+        - not (sec_leader_switchover | bool)
+
+    - name: "patroni — restart + üye sağlık beklemesi"
+      ansible.builtin.shell: |
+        set -o pipefail
+        systemctl restart patroni
+        for i in $(seq 1 60); do
+          state=$(patronictl -c /etc/patroni/patroni.yml list -f json 2>/dev/null | python3 -c '
+        import sys, json
+        ms = json.load(sys.stdin)
+        print(next((m.get("State","?") for m in ms
+                    if m.get("Member") == "{{ node_name }}"), "?"))' 2>/dev/null || echo "?")
+          # Yalnız streaming kabul edilir (running = PG açık ama
+          # replikasyon kopuk olabilir). Bu görev yalnız replikada ya da
+          # switchover SONRASI koşar → düğüm her durumda replikadır.
+          [ "$state" = "streaming" ] && { echo "OK ($state)"; exit 0; }
+          sleep 3
+        done
+        echo "TIMEOUT: patroni üyesi 180s içinde streaming olmadı"; exit 1
+      when: >-
+        _patroni_role.stdout | trim != 'Leader'
+        or (sec_leader_switchover | bool)
+      changed_when: true
+
+# ── 3) LB / diğer servisler — restart + aktiflik beklemesi ───────────
+- name: "{{ item }} — restart + aktiflik beklemesi"
+  ansible.builtin.shell: |
+    set -o pipefail
+    systemctl restart {{ item }}
+    for i in $(seq 1 15); do
+      systemctl is-active --quiet {{ item }} && { echo "OK"; exit 0; }
+      sleep 2
+    done
+    echo "TIMEOUT: {{ item }} 30s içinde aktif olmadı"; exit 1
+  loop: [haproxy, keepalived, pgbouncer, pgbouncer-ro]
+  when:
+    - item in _svc_list
+    - item ~ '.service' in ansible_facts.services
+  changed_when: true
+
+- name: Uygulama özeti
+  ansible.builtin.set_fact:
+    _svc_applied: true
+
+- name: "Ertelenen restart'lar (bakım penceresi)"
+  ansible.builtin.debug:
+    msg: "BEKLEYEN RESTART: {{ _svc_pending | join(', ') }}"
+  when: _svc_pending | length > 0

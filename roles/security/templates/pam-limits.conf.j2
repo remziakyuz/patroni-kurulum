@@ -1,0 +1,112 @@
+# /etc/security/limits.d/20-ha-security.conf
+# Patroni HA kümesi — PAM kaynak limitleri
+# Ansible tarafından yönetilir — elle değiştirmeyin.
+#
+# Koruma hedefleri:
+#   nproc  → fork bomb: kullanıcı başına maksimum proses
+#   nofile → dosya tanımlayıcısı tükenmesi
+#   core   → core dump engeli (disk + güvenlik)
+#   fsize  → anormal dosya boyutu koruması
+#
+# systemd user.slice TasksMax={{ user_slice_tasks_max | default(512) }} ile birlikte çalışır.
+# ──────────────────────────────────────────────────────────────────────
+
+# ── Varsayılan: tüm kullanıcılar ─────────────────────────────────────
+# Fork bomb: bir kullanıcı {{ pam_nproc_default_hard }} prosesten fazla başlatamaz.
+*               soft    nproc           {{ pam_nproc_default_soft }}
+*               hard    nproc           {{ pam_nproc_default_hard }}
+
+# Dosya tanımlayıcısı limiti
+*               soft    nofile          {{ pam_nofile_default_soft }}
+*               hard    nofile          {{ pam_nofile_default_hard }}
+
+# Core dump engeli (disk koruması + şifre/anahtar sızıntısı riski)
+*               soft    core            {{ pam_core_soft }}
+*               hard    core            {{ pam_core_hard }}
+
+# Maksimum oluşturulabilir dosya boyutu (KB) — YALNIZCA normal kullanıcılar.
+# Domain '{{ pam_fsize_min_uid }}:' = UID >= {{ pam_fsize_min_uid }} (pam_limits açık-uçlu UID aralığı).
+# root ve TÜM sistem/servis hesapları (UID < {{ pam_fsize_min_uid }}: postgres, etcd,
+# haproxy, pgbouncer, keepalived, pcp...) kapsam DIŞI — yedekleme
+# (pg_basebackup/pg_dump), WAL arşivleme, etcd snapshot cron'u ve büyük
+# dosya transferleri fsize'a takılmaz. '*' KULLANMA: PAM oturumu açan
+# herkesi (su/sudo -u postgres, cron, scp) kapsar ve bu işlemleri
+# SIGXFSZ ile keser.
+{{ pam_fsize_min_uid }}:           soft    fsize           {{ pam_fsize_soft_kb }}
+{{ pam_fsize_min_uid }}:           hard    fsize           {{ pam_fsize_hard_kb }}
+
+# ── root ─────────────────────────────────────────────────────────────
+# Ansible, sistem yönetimi araçları için yeterli proses gerektirir.
+root            soft    nproc           {{ pam_nproc_root_soft }}
+root            hard    nproc           {{ pam_nproc_root_hard }}
+# nofile: Ansible/ssh root oturumları PAM'den geçer; 4096 yoğun yönetim
+# işlemlerinde yetersizdi ("Too many open files" riski) → 65536.
+root            soft    nofile          {{ pam_nofile_root_soft }}
+root            hard    nofile          {{ pam_nofile_root_hard }}
+root            soft    core            0
+root            hard    core            0
+# fsize: sınırsız (savunma derinliği — isimli girdi aralık/wildcard'ı ezer)
+root            soft    fsize           unlimited
+root            hard    fsize           unlimited
+
+# ── postgres ─────────────────────────────────────────────────────────
+# patroni + postgresql prosesleri: backend/worker sayısı yüksek olabilir.
+# max_connections=200 + autovacuum=5 + wal_sender=5 + bgwriter vb. → 250+
+postgres        soft    nproc           {{ pam_nproc_postgres_soft }}
+postgres        hard    nproc           {{ pam_nproc_postgres_hard }}
+postgres        soft    nofile          {{ pam_nofile_postgres_soft }}
+postgres        hard    nofile          {{ pam_nofile_postgres_hard }}
+postgres        soft    core            0
+postgres        hard    core            0
+# fsize: sınırsız — pg_basebackup/pg_dump, WAL arşivi, büyük tablo COPY
+postgres        soft    fsize           unlimited
+postgres        hard    fsize           unlimited
+
+# ── etcd ─────────────────────────────────────────────────────────────
+etcd            soft    nproc           {{ pam_nproc_etcd_soft }}
+etcd            hard    nproc           {{ pam_nproc_etcd_hard }}
+etcd            soft    nofile          65536
+etcd            hard    nofile          65536
+etcd            soft    core            0
+etcd            hard    core            0
+# fsize: sınırsız — etcd snapshot yedekleri (04:00 cron'u PAM'den geçer)
+etcd            soft    fsize           unlimited
+etcd            hard    fsize           unlimited
+
+# ── haproxy ──────────────────────────────────────────────────────────
+# yüksek bağlantı sayısı için büyük nofile gerekir
+haproxy         soft    nproc           {{ pam_nproc_haproxy_soft }}
+haproxy         hard    nproc           {{ pam_nproc_haproxy_hard }}
+haproxy         soft    nofile          {{ pam_nofile_haproxy_soft }}
+haproxy         hard    nofile          {{ pam_nofile_haproxy_hard }}
+haproxy         soft    core            0
+haproxy         hard    core            0
+haproxy         soft    fsize           unlimited
+haproxy         hard    fsize           unlimited
+
+# ── pgbouncer ────────────────────────────────────────────────────────
+pgbouncer       soft    nproc           {{ pam_nproc_pgbouncer_soft }}
+pgbouncer       hard    nproc           {{ pam_nproc_pgbouncer_hard }}
+pgbouncer       soft    nofile          {{ pam_nofile_pgbouncer_soft }}
+pgbouncer       hard    nofile          {{ pam_nofile_pgbouncer_hard }}
+pgbouncer       soft    core            0
+pgbouncer       hard    core            0
+pgbouncer       soft    fsize           unlimited
+pgbouncer       hard    fsize           unlimited
+
+# ── keepalived ───────────────────────────────────────────────────────
+keepalived      soft    nproc           {{ pam_nproc_keepalived_soft }}
+keepalived      hard    nproc           {{ pam_nproc_keepalived_hard }}
+keepalived      soft    nofile          {{ pam_nofile_keepalived_soft }}
+keepalived      hard    nofile          {{ pam_nofile_keepalived_hard }}
+keepalived      soft    core            0
+keepalived      hard    core            0
+keepalived      soft    fsize           unlimited
+keepalived      hard    fsize           unlimited
+
+# ── UID >= {{ pam_fsize_min_uid }} muaf servis hesapları (pam_fsize_exempt_users) ─────
+# Yüksek UID ile açılan yedekleme/servis hesapları (ör. pgbackrest, barman)
+{% for u in pam_fsize_exempt_users %}
+{{ u }}          soft    fsize           unlimited
+{{ u }}          hard    fsize           unlimited
+{% endfor %}

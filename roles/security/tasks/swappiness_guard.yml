@@ -1,0 +1,139 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  vm.swappiness koruması — TÜM sunucular
+#
+#  KESİN KURAL: projedeki HER sunucuda (patroni, haproxy,
+#  backup) vm.swappiness = 1. Tek kaynak: pg_os_swappiness (vars.yml).
+#  80-ha-security.conf, 90-postgresql.conf ve tuned proje profilleri bu
+#  değeri kullanır; önceki "DB dışı sunucular için taban 10" tasarımı
+#  kaldırıldı (haproxy ve backup sunucuları da aynı değeri kullanır).
+#
+#  Saha dersi: '/etc/sysctl.conf'
+#  sysctl tarafından EN SON okunur ve sysctl.d dosyalarını EZER. Proje
+#  dışı bir dosyada kalmış eski bir tanım proje değerlerini SESSİZCE
+#  geçersiz kılar. Davranış:
+#    * PROJE DIŞI ve FARKLI değerli tanımlar YEDEKLENİR ve yoruma alınır
+#      (silinmez); aynı değerli yabancı tanım yalnız raporlanır;
+#      -e swappiness_fix_conflicting=false ile yalnız raporlanır.
+#    * PROJE dosyalarında hedeften farklı değer = şablon hatasıdır →
+#      koşum DURUR (dosyaya elle dokunulmaz, şablon düzeltilir).
+#    * Güvence ETKİN DEĞERLE sağlanır: sysctl -n ≠ hedef → koşum DURUR.
+#
+#  Çağıranlar: security/tasks/sysctl.yml (tüm sunucular, ZORUNLU mod) ve
+#  os_tune (tuned profili uygulandıktan sonra, include_role tasks_from ile,
+#  swappiness_guard_zorunlu=false). os_tune kurulum sırasında 03-security'den
+#  ÖNCE koşar; 80-ha-security.conf henüz eski değerdeyse orada koşumu
+#  durdurmak yanlış olur — sapma UYARI olarak raporlanır, kesin kapı
+#  security rolündedir (sysctl.yml önce 80 dosyasını yazar, sonra ölçer).
+# =====================================================================
+
+- name: "vm.swappiness — tanımları tara (proje / proje dışı)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    BULUNAN=""
+    AYNI=""
+    PROJE=""
+    PROJE_SAPMA=""
+    for f in /etc/sysctl.conf /etc/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf; do
+      [ -f "$f" ] || continue
+      if grep -E '^[[:space:]]*vm\.swappiness[[:space:]]*=' "$f" >/dev/null 2>&1; then
+        DEGER=$(grep -E '^[[:space:]]*vm\.swappiness[[:space:]]*=' "$f" | tail -1 | tr -d ' ' | cut -d= -f2)
+        case " {{ swappiness_project_files | join(' ') }} " in
+          *" $f "*)
+            PROJE="${PROJE}${f}:${DEGER} "
+            [ "$DEGER" = "{{ sysctl_swappiness }}" ] || PROJE_SAPMA="${PROJE_SAPMA}${f}:${DEGER} " ;;
+          *)
+            # Yabancı dosya: AYNI değer çakışma değildir (yalnız rapor);
+            # FARKLI değer çakışmadır (yoruma alınır). Değere bakmadan
+            # yoruma almak başka bir projeyle ping-pong üretiyordu.
+            if [ "$DEGER" = "{{ sysctl_swappiness }}" ]; then
+              AYNI="${AYNI}${f}:${DEGER} "
+            else
+              BULUNAN="${BULUNAN}${f}:${DEGER} "
+            fi ;;
+        esac
+      fi
+    done
+    echo "proje_disi=${BULUNAN:-yok}|proje_disi_ayni=${AYNI:-yok}|proje=${PROJE:-yok}|proje_sapma=${PROJE_SAPMA:-yok}"
+  register: _swappiness_conflict
+  changed_when: false
+  check_mode: false
+
+- name: "vm.swappiness — proje dosyaları hedefle aynı olmalı"
+  ansible.builtin.assert:
+    that: >-
+      'proje_sapma=yok' in _swappiness_conflict.stdout
+      or not (swappiness_guard_zorunlu | default(true) | bool)
+    fail_msg: >-
+      Proje sysctl dosyasında vm.swappiness hedeften ({{ sysctl_swappiness }})
+      farklı: {{ _swappiness_conflict.stdout }} — şablon/değişken düzeltilmeli.
+    quiet: true
+  # check modunda şablon diske YAZILMAZ; tarama eski içeriği görür.
+  when: not ansible_check_mode
+
+# /usr/lib/sysctl.d paket dosyalarıdır (düzenlenmez); /etc/sysctl.d'deki
+# proje dosyaları onları ad-sıralamasıyla zaten ezer — etkin değer kanıtlar.
+- name: "vm.swappiness — çakışan proje dışı tanımları yedekle ve yoruma al"
+  ansible.builtin.shell: |
+    set -euo pipefail
+    DAMGA=$(date +%Y%m%d-%H%M%S)
+    YEDEK_KOK=/var/backup/patroni-kurulum
+    DEGISEN=0
+    for f in /etc/sysctl.conf /etc/sysctl.d/*.conf; do
+      [ -f "$f" ] || continue
+      case " {{ swappiness_project_files | join(' ') }} " in
+        *" $f "*) continue ;;
+      esac
+      if grep -E '^[[:space:]]*vm\.swappiness[[:space:]]*=' "$f" >/dev/null 2>&1; then
+        DEGER=$(grep -E '^[[:space:]]*vm\.swappiness[[:space:]]*=' "$f" | tail -1 | tr -d ' ' | cut -d= -f2)
+        [ "$DEGER" = "{{ sysctl_swappiness }}" ] && continue   # aynı değer — dokunma
+        mkdir -p "${YEDEK_KOK}$(dirname "$f")"
+        cp -a "$f" "${YEDEK_KOK}${f}-${DAMGA}"
+        sed -i -E 's|^([[:space:]]*vm\.swappiness[[:space:]]*=.*)$|# [patroni-kurulum '"${DAMGA}"'] \1|' "$f"
+        DEGISEN=$((DEGISEN+1))
+      fi
+    done
+    # Yoruma alma sonrası değeri HEMEN uygula; tuned (reapply_sysctl=1)
+    # bir sonraki profil uygulamasında da aynı sysctl.d sırasını okur.
+    [ "$DEGISEN" -eq 0 ] || sysctl --system >/dev/null
+    echo "yoruma_alinan=${DEGISEN}"
+  register: _swappiness_fix
+  changed_when: "'yoruma_alinan=0' not in _swappiness_fix.stdout"
+  when:
+    - swappiness_fix_conflicting | bool
+    - "'proje_disi=yok' not in _swappiness_conflict.stdout"
+
+# İlke: yazılan değer değil ETKİN değer denetlenir.
+- name: "vm.swappiness — etkin değer doğrulaması"
+  ansible.builtin.command: sysctl -n vm.swappiness
+  register: _swappiness_efektif
+  changed_when: false
+  check_mode: false
+
+- name: "vm.swappiness — etkin değer hedefe EŞİT olmalı"
+  ansible.builtin.assert:
+    that: >-
+      (_swappiness_efektif.stdout | trim) == (sysctl_swappiness | string)
+      or not (swappiness_guard_zorunlu | default(true) | bool)
+    fail_msg: >-
+      SAPMA — etkin vm.swappiness={{ _swappiness_efektif.stdout | trim }},
+      hedef={{ sysctl_swappiness }} | {{ _swappiness_conflict.stdout | trim }}
+      (çakışan tanım veya tuned profili; kural: tüm sunucularda 1)
+    success_msg: >-
+      etkin={{ _swappiness_efektif.stdout | trim }} hedef={{ sysctl_swappiness }}
+      | {{ _swappiness_conflict.stdout | trim }} | OK
+    quiet: false
+  when: not ansible_check_mode
+
+- name: "vm.swappiness — UYARI (zorunlu olmayan mod; 03-security düzeltir)"
+  ansible.builtin.debug:
+    msg: >-
+      SAPMA — etkin={{ _swappiness_efektif.stdout | trim }}
+      hedef={{ sysctl_swappiness }} | {{ _swappiness_conflict.stdout | trim }}
+      — 03-security.yml 80-ha-security.conf'u yeniden yazıp kesin doğrular.
+  when:
+    - not (swappiness_guard_zorunlu | default(true) | bool)
+    - (_swappiness_efektif.stdout | trim) != (sysctl_swappiness | string)
+      or 'proje_sapma=yok' not in _swappiness_conflict.stdout

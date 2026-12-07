@@ -1,0 +1,125 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  23-aide-taban-guncelle.yml - onaylanan değişiklikten sonra AIDE tabanı
+#
+#  Ne zaman: tek başına koşulan bir playbook (04, 08, 14, 21, 22 öncesi
+#  merkezi izleme adımı vb.) /etc ya da /usr altını değiştirdikten SONRA.
+#  Kurulum zinciri (13) ve kontrollü yama (19) tabanı kendisi günceller;
+#  diğer koşular güncellemez ve ertesi gece meşru değişiklik alarm üretir.
+#  Bu adım o açığı kapatır.
+#
+#  Güvenlik: taban güncellemesi son tabandan beri olan HER değişikliği
+#  aklar. Fark listesi önce 0600 kayda yazılır
+#  (/var/lib/aide/taban-guncelleme-<zaman>.log), özeti journal'a düşer
+#  (aide-taban); beklenmeyen yoldaki farklar UYARI olarak basılır.
+#  Uyarı çıkarsa kayıt İNCELENİR.
+#
+#  YÜK UYARISI: `aide --update` kapsamdaki tüm dosyaları okur ve özetini
+#  hesaplar (CPU + disk okuma). nice 19 + ionice idle ile koşar. Lab
+#  ölçümü aşağıda ("Ölçüm").
+#  Büyük dosya sistemli ya da yavaş diskli sunucuda süre ve etki
+#  ÖLÇÜLMEDİ (etkisi bilinmiyor): canlıda önce tek sunucuda süre ölçülür.
+#
+#  Ölçüm (lab, altı sunucu, sırayla): sunucu başına 35-38 sn
+#  (fark yokken; uptime yük ortalaması ayrıca ölçülmedi).
+#
+#  Ölçek: AYNI ANDA YALNIZ BİR SUNUCU
+#  (serial 1 ve throttle 1 sabit; eski `aide_taban_serial` değişkeni 1'den
+#  farklı verilirse koşu durur). Birden fazla sunucuda eşzamanlı tam okuma
+#  ortak depolamada ciddi okuma/yazma sorunu üretir. Canlı işler en çok
+#  100-150 sunuculuk gruplarla (--limit) planlanır.
+#    T=38 sn (lab): 100 sunucu -> 63 dk | 150 sunucu -> 95 dk
+#    Tamamı: 400 -> 4,2 sa | 1000 -> 10,6 sa | 1400 -> 14,8 sa | 2000 -> 21,1 sa
+#  Canlıda T ölçülmedi; ilk grupta tek sunucuda süre ölçülür.
+#  Çoğu durumda bu playbook'a gerek kalmaz: sistemi değiştiren
+#  playbook'lar onaylı değişiklik işareti bırakır, gece taraması tabanı
+#  ek okuma yapmadan günceller. 23 şu durumlar içindir: işaretin kabul
+#  edilmediği (beklenmeyen yol ya da işaretten sonra değişen dosya) ve
+#  incelenip meşru bulunan fark; elle yapılan değişiklik.
+#  Zamanlanmış iş üretmez. Sıra: lab -> küçük test grubu -> dalgalar.
+#
+#  Kullanım:
+#    ansible-playbook -i inventory/infra.yml playbooks/23-aide-taban-guncelle.yml --limit patroni-backup.example.com
+#    ansible-playbook -i inventory/infra.yml playbooks/23-aide-taban-guncelle.yml
+# =====================================================================
+
+- name: AIDE taban çizgisi güncelleme (onaylanan değişiklik sonrası)
+  hosts: all:!localhost
+  become: true
+  gather_facts: false
+  serial: 1
+  # Ansible bir dalganın TÜM sunucuları düşünce play'i keser; serial 1'de
+  # dalga tek sunucudur. Önceden erişilemeyen ya da hata veren TEK sunucu koşuyu kesiyor,
+  # kalan sunucuların tabanı güncellenmiyor ve ertesi gece hepsi meşru değişiklik için alarm
+  # üretiyordu. Artık erişilemeyen sunucu atlanır, hata veren sunucu kaydedilir, koşu
+  # sürer; düşenler sondaki özet play'inde listelenir ve koşu HATA koduyla biter.
+  ignore_unreachable: true
+  tasks:
+    - name: Eşzamanlılık kilidi (aynı anda tek sunucu)
+      ansible.builtin.assert:
+        that: (aide_taban_serial | default(1) | int) == 1
+        fail_msg: >-
+          aide_taban_serial={{ aide_taban_serial | default('') }}: AIDE tabanı aynı anda yalnız bir
+          sunucuda güncellenir. Değişkeni kaldırın; grup
+          boyunu --limit ile verin.
+        quiet: true
+      run_once: true
+
+    - name: Kuru koşuda taban güncellenmez (bilgi)
+      ansible.builtin.debug:
+        msg: "Kuru koşu: aide --update çalıştırılmadı."
+      when: ansible_check_mode
+
+    - name: Taban güncelleme (hata veren sunucu koşuyu kesmez)
+      block:
+        # Bu playbook inceleme SONRASI koşulur: önceki geceden kalan çözülmemiş
+        # fark da tabana alınır (kurulum ve yama sonu güncellemesi almaz).
+        - name: Taban güncelleme (fark kaydıyla)
+          ansible.builtin.import_tasks: tasks/aide-taban-guncelle.yml
+          vars:
+            aide_taban_bekleyen_farki_kabul: true
+
+        # set_fact denetleyicide koşar; erişilemeyen sunucuda da çalışırdı - o yüzden koşullu
+        - name: Sunucu işlendi
+          ansible.builtin.set_fact:
+            _aide_taban_islendi: true
+          when: not (_aide_taban.unreachable | default(false))
+      rescue:
+        - name: Taban güncellenemedi (kaydedildi, koşu sürüyor)
+          ansible.builtin.set_fact:
+            _aide_taban_hata: "{{ (_aide_taban.stdout_lines | default(['hata ayrıntısı yok'])) | last }}"
+
+    - name: Sonuç
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}: {{ (_aide_taban.stdout_lines | default(['atlandı'])) | first }} ({{ _aide_taban.delta | default('-') }})"
+
+# Özet. Bir sunucu bile işlenemediyse koşu hata koduyla biter (denetleyicide yalnız
+# bilgi iletisi; sistem değişikliği yok).
+- name: AIDE taban güncelleme özeti
+  hosts: all:!localhost
+  gather_facts: false
+  tasks:
+    - name: İşlenemeyen sunucu var mı
+      ansible.builtin.assert:
+        that: _aide_taban_islenmeyen | length == 0
+        fail_msg: >-
+          Tabanı GÜNCELLENMEYEN sunucular ({{ _aide_taban_islenmeyen | length }}):
+          {{ _aide_taban_islenmeyen | join(', ') }}.
+          Bu sunucular ertesi gece meşru değişiklik için alarm üretir; sorunu giderip
+          yalnız onlar için yeniden koşun (--limit).
+        success_msg: "Tüm sunucular işlendi ({{ ansible_play_hosts_all | length }})."
+      vars:
+        _aide_taban_islenmeyen: >-
+          {%- set d = [] -%}
+          {%- for h in ansible_play_hosts_all -%}
+          {%- if not (hostvars[h]._aide_taban_islendi | default(false)) -%}
+          {%- set _ = d.append(h ~ (' (' ~ hostvars[h]._aide_taban_hata ~ ')' if hostvars[h]._aide_taban_hata is defined else ' (erişilemedi)')) -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ d }}
+      run_once: true
+      delegate_to: localhost
+      become: false
+      when: not ansible_check_mode

@@ -1,0 +1,94 @@
+# =====================================================================
+#  bcc PMDA yapılandırması — /etc/pcp/bcc/bcc.conf
+#  Ansible tarafından yönetilir (pcp_setup rolü) — elle düzenlemeyin.
+#
+#  Etkin modüller pcp_bcc_modules değişkeninden gelir. Bölüm adları ve
+#  cluster ID'leri paketin varsayılan bcc.conf'undan doğrulandı
+#  (pcp-pmda-bcc 6.3.7, el9).
+#  (Cluster 0-99 BCC araç karşılığı olan modüllere ayrılmıştır.)
+# =====================================================================
+
+[pmda]
+modules = {{ pcp_bcc_modules | join(',') }}
+prefix = bcc.
+process_refresh = {{ pcp_bcc_process_refresh }}
+module_failure_fatal = {{ 'True' if pcp_bcc_module_failure_fatal | bool else 'False' }}
+
+{% if 'netproc' in pcp_bcc_modules %}
+
+# Proses-bazlı TCP/UDP trafiği → bcc.proc.net.{tcp,udp}.{send,recv}.{calls,bytes}
+[netproc]
+module = netproc
+cluster = 40
+pmda_indom_cache = False
+{% endif %}
+{% if 'sysfork' in pcp_bcc_modules %}
+
+# Yeni proses oluşturma sayacı
+[sysfork]
+module = sysfork
+cluster = 2
+{% endif %}
+{% if 'runqlat' in pcp_bcc_modules %}
+
+# CPU zamanlayıcı run-queue gecikmesi (histogram)
+[runqlat]
+module = runqlat
+cluster = 4
+{% endif %}
+{% if 'biolatency' in pcp_bcc_modules %}
+
+# Blok cihaz I/O gecikmesi (histogram)
+[biolatency]
+module = biolatency
+cluster = 0
+{% endif %}
+{% if 'bioperpid' in pcp_bcc_modules %}
+
+# Proses-bazlı blok cihaz I/O
+[bioperpid]
+module = bioperpid
+cluster = 1
+{% endif %}
+{% if 'tcplife' in pcp_bcc_modules %}
+
+# TCP oturum özetleri (kapanmış bağlantılar)
+[tcplife]
+module = tcplife
+cluster = 3
+{% endif %}
+{% if 'tcpperpid' in pcp_bcc_modules %}
+
+# Proses-bazlı TCP gönderim/alım
+[tcpperpid]
+module = tcpperpid
+cluster = 11
+{% endif %}
+{% if 'tcpretrans' in pcp_bcc_modules %}
+
+# TCP yeniden iletim izleme
+[tcpretrans]
+module = tcpretrans
+cluster = 9
+{% endif %}
+{% if 'tcptop' in pcp_bcc_modules %}
+
+# Host/port bazlı TCP verimi özeti
+[tcptop]
+module = tcptop
+cluster = 12
+{% endif %}
+{% if 'execsnoop' in pcp_bcc_modules %}
+
+# Yeni proses exec izleme
+[execsnoop]
+module = execsnoop
+cluster = 8
+{% endif %}
+{% if 'exectop' in pcp_bcc_modules %}
+
+# Program çalıştırılma sıklığı
+[exectop]
+module = exectop
+cluster = 13
+{% endif %}

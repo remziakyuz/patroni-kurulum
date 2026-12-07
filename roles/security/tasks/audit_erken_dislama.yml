@@ -1,0 +1,138 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  SELinux politika deposu dışlaması - KURULUM ANI erken yükleme
+#
+#  Çağıran: playbooks/00b-kurulum-guncelleme.yml (include_role, tasks_from).
+#  Yalnız KURULUM AŞAMASINDA çağrılır (HA servisi yok, kurulu düğüm işareti yok).
+#
+#  NEDEN: dışlama kuralları 80-ha-security.rules içindedir ve onu
+#  03-security yazar. Oysa kurulumdaki semodule / setsebool -P / semanage
+#  çağrıları 01, 02, 08 adımlarında ve 00b'nin kendi paket güncellemesinde
+#  (selinux-policy güncellenirse) 03'ten ÖNCE koşar. Denetim kilitliyken
+#  (enabled 2, PCI imajı) kural ancak yeniden başlatmada yüklenir; kurulumun
+#  tek yeniden başlatması kural yazılmadan önceydi. Sonuç: ilk kurulumun
+#  tamamı dışlamasız koşuyor, denetim kaydı seli journal'ı dolduruyordu.
+#
+#  NE YAPAR:
+#    1. Canlı durumu okur (salt okunur): denetim kilidi, silme/izin kuralı
+#       var mı, dışlama yüklü mü.
+#    2. Silme/izin kuralı OLAN sunucuda 05-ha-selinux-depo-dislama.rules
+#       dosyasını yazar (kural satırları 80-ha-security.rules ile TEK kaynaktan).
+#    3. Kilitli değilse kuralları hemen yükler (augenrules --load) ve canlı
+#       durumu yeniden okur (_sec_erken_durum_sonra).
+#    4. Kilitliyse ve dışlama yüklü değilse _sec_erken_dislama_reboot=true
+#       döner; yeniden başlatmayı ÇAĞIRAN yapar (00b), bu dosya başlatmaz.
+#
+#  NE YAPMAZ: 80-ha-security.rules zaten varsa dosya YAZMAZ. Gerekçe: aynı
+#  kural iki dosyada olursa auditctl -R "Rule exists" hatasıyla O SATIRDA durur,
+#  sonraki kurallar yüklenmez (sınandı: audit 3.1.5).
+#  /var/lib/selinux'u kapsayan silme/izin kuralı olmayan sunucuda hiçbir şey
+#  yazmaz (dışlama orada etkisizdir). Yüklemenin SONUCUNA hüküm vermez:
+#  doğrulama (yüklü mü, sırası doğru mu) çağıranda yapılır.
+#
+#  YÜK: kısa salt okunur komutlar (auditctl -s, auditctl -l, iki stat) ve
+#  ~1,4 KB tek dosya. Çekirdek kural listesine iki satır ekler; denetim
+#  olayını ve günlük hacmini AZALTIR. Sürekli çalışan bir şey bırakmaz.
+#  ÖLÇEK: yalnız kurulum aşamasındaki sunucuda bir kez koşar; çalışan
+#  kümede (400-2000 VM) HİÇ çağrılmaz. Yeniden başlatma kararı için bkz. 00b.
+# =====================================================================
+
+- name: "Erken dışlama: kural dizini ve proje kural dosyası (salt okunur)"
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /etc/audit/rules.d
+    - /etc/audit/rules.d/80-ha-security.rules
+  register: _sec_erken_stat
+
+# Çıktı biçimi: "kilit=<0|1|2|yok> silme=<sayı> yuklu=<sayı> sira=<ok|ters|yok>"
+#   silme : /var/lib/selinux'u KAPSAYAN, silme ya da izin çağrısını (unlink, rmdir, rename,
+#           chmod, chown, setxattr) kaydeden always,exit kuralı sayısı (imajın delete /
+#           perm_mod kuralları). Başka bir dizinle ya da tek dosyayla sınırlı kural
+#           (-F dir=/etc, -F path=...) sayılmaz: orada dışlama gereksizdir.
+#   yuklu : /var/lib/selinux için yüklü never kuralı sayısı
+#   sira  : ok = never kuralı ilk silme/izin kuralından ÖNCE (ilk eşleşen kazanır, dışlama
+#           etkili); ters = sonra (yüklü ama ETKİSİZ); yok = ikisinden biri yüklü değil
+# auditctl yoksa "kilit=yok" döner ve hiçbir şey yapılmaz.
+- name: "Erken dışlama: denetim canlı durumu (salt okunur)"
+  ansible.builtin.shell: &sec_erken_durum_betigi |
+    # pipefail: auditctl hatası eskisi gibi boş girdi sayılır (|| true); yalnız awk hatası görevi düşürür
+    set -o pipefail
+    command -v auditctl >/dev/null 2>&1 || { echo "kilit=yok silme=0 yuklu=0 sira=yok"; exit 0; }
+    K=$({ auditctl -s 2>/dev/null || true; } | awk '$1 == "enabled" {print $2}')
+    { auditctl -l 2>/dev/null || true; } | awk -v k="${K:-yok}" '
+      /^-a never,exit .*-F dir=\/var\/lib\/selinux( |$)/ { y++; if (!ny) ny = NR; next }
+      /^-a always,exit .*-S [^ ]*(unlink|rmdir|rename|chmod|chown|setxattr)/ {
+        if ($0 ~ /-F path=/) next
+        if ($0 ~ /-F dir=/ && $0 !~ /-F dir=(\/|\/var|\/var\/lib|\/var\/lib\/selinux)\/?( |$)/) next
+        s++; if (!ns) ns = NR
+      }
+      END { printf "kilit=%s silme=%d yuklu=%d sira=%s\n", k, s, y, (ny && ns) ? (ny < ns ? "ok" : "ters") : "yok" }'
+  register: _sec_erken_durum
+  changed_when: false
+  check_mode: false
+
+- name: "Erken dışlama: durum değerleri"
+  ansible.builtin.set_fact:
+    _sec_erken_kilit: "{{ _sec_erken_durum.stdout | regex_search('kilit=(\\S+)', '\\1') | first }}"
+    _sec_erken_silme: "{{ _sec_erken_durum.stdout | regex_search('silme=(\\d+)', '\\1') | first | int }}"
+    _sec_erken_yuklu: "{{ _sec_erken_durum.stdout | regex_search('yuklu=(\\d+)', '\\1') | first | int }}"
+    _sec_erken_dizin_var: "{{ _sec_erken_stat.results[0].stat.exists }}"
+    _sec_erken_proje_dosyasi_var: "{{ _sec_erken_stat.results[1].stat.exists }}"
+
+- name: "Erken dışlama: kural dosyası (05-ha-selinux-depo-dislama.rules)"
+  ansible.builtin.template:
+    src: audit-erken-dislama.rules.j2
+    dest: "{{ sec_audit_erken_dislama_dosyasi }}"
+    owner: root
+    group: root
+    mode: "0640"
+  register: _sec_erken_dosya
+  when:
+    - _sec_erken_dizin_var | bool
+    - not (_sec_erken_proje_dosyasi_var | bool)
+    - (_sec_erken_silme | int) > 0
+
+- name: "Erken dışlama: kilitli değil - kuralları hemen yükle (augenrules)"
+  ansible.builtin.command: augenrules --load
+  register: _sec_erken_yukle
+  changed_when: true
+  failed_when: false
+  when:
+    - _sec_erken_dosya is not skipped
+    - (_sec_erken_kilit | string) in ['0', '1']
+    - (_sec_erken_yuklu | int) == 0
+
+# Yüklemenin sonucu varsayılmaz, canlı durumdan yeniden okunur;
+# hüküm çağıranda (00b) verilir - kilitli yolla aynı doğrulama.
+- name: "Erken dışlama: yükleme sonrası canlı durum (salt okunur)"
+  ansible.builtin.shell: *sec_erken_durum_betigi
+  register: _sec_erken_durum_sonra
+  changed_when: false
+  check_mode: false
+  when: _sec_erken_yukle is not skipped
+
+# Kilitli denetimde kural yalnız yeniden başlatmada yüklenir. Karar dosyanın
+# "değişmiş" olmasına DEĞİL canlı duruma bakar: önceki koşu dosyayı yazıp
+# yeniden başlatamadan kesildiyse de doğru sonuç verir.
+- name: "Erken dışlama: yeniden başlatma gerekiyor mu"
+  ansible.builtin.set_fact:
+    _sec_erken_dislama_reboot: >-
+      {{ (_sec_erken_dosya is not skipped)
+         and ((_sec_erken_kilit | string) == '2')
+         and ((_sec_erken_yuklu | int) == 0) }}
+
+- name: "Erken dışlama: özet"
+  ansible.builtin.debug:
+    msg: >-
+      {{ _sec_erken_durum.stdout }} |
+      {{ 'dosya yazılmadı: kural dizini yok' if not (_sec_erken_dizin_var | bool)
+         else 'dosya yazılmadı: 80-ha-security.rules var (kuralların sahibi o dosya; eksikse 03-security yazar)' if (_sec_erken_proje_dosyasi_var | bool)
+         else 'dosya yazılmadı: /var/lib/selinux kapsayan silme/izin denetim kuralı yok (dışlama gereksiz)' if (_sec_erken_silme | int) == 0
+         else 'dışlama zaten yüklü' if (_sec_erken_yuklu | int) > 0
+         else 'denetim kilitli: kural YENİDEN BAŞLATMADA yüklenir' if (_sec_erken_kilit | string) == '2'
+         else ('augenrules --load koştu (rc=' ~ (_sec_erken_yukle.rc | default('?')) ~ '); sonuç: '
+               ~ (_sec_erken_durum_sonra.stdout | default('okunmadı'))) if (_sec_erken_yukle is not skipped)
+         else 'kilitli değil; yükleme koşmadı (--check)' }}

@@ -1,0 +1,2 @@
+{# libpq pgpass: alanlarda ':' ve '\\' ters bölüyle kaçışlanır. #}
+*:*:*:{{ db_test_db_user | replace('\\', '\\\\') | replace(':', '\\:') }}:{{ db_test_db_password | replace('\\', '\\\\') | replace(':', '\\:') }}

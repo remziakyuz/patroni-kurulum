@@ -1,0 +1,365 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  izleme_merkez_kaydi - merkezi Grafana/Prometheus sunucusuna küme kaydı
+#  Hedef: 22-grafana-izleme.yml içinde dinamik eklenen izleme_merkezi grubu.
+#  Yalnız "patroni-<küme>" adlı KENDİ dosyalarını yazar (defaults başlığı).
+# =====================================================================
+- name: "Ön koşul: Prometheus ek hedef dizinini okuyor mu"
+  ansible.builtin.shell: |
+    grep -q 'scrape\.d/\*\.yml' {{ izleme_merkez_prom_config }}/prometheus.yml && test -d {{ izleme_merkez_prom_config }}/scrape.d
+  register: _mrk_onkosul
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: "Ön koşul sağlanmıyorsa dur"
+  ansible.builtin.assert:
+    that: _mrk_onkosul.rc == 0
+    fail_msg: >-
+      {{ izleme_merkez_prom_config }}/prometheus.yml scrape.d dizinini okumuyor
+      (scrape_config_files satırı yok). Bu dosyanın sahibi izleme sunucusunu kuran
+      taraftır; satırı oraya o taraf eklemelidir. Bu rol
+      o dosyaya DOKUNMAZ.
+
+# Yedekli izleme: Grafana yalnız etkin izleme sunucusunda çalışır. Çalışmadığı sunucuda
+# provizyon dosyaları yazılır ama servis BAŞLATILMAZ (çift alarm/çift posta olmasın); devirde hazır bulunur.
+- name: Grafana bu sunucuda çalışıyor mu (salt okunur)
+  ansible.builtin.command: "systemctl is-active {{ izleme_merkez_gf_servis }}"
+  register: _mrk_gf_durum
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Grafana çalışmıyor - pasif izleme sunucusu olarak işlenir
+  ansible.builtin.debug:
+    msg: >-
+      {{ ansible_host }}: Grafana çalışmıyor ({{ _mrk_gf_durum.stdout | trim }}). Dosyalar yazılır, Grafana
+      yeniden başlatılmaz. Bu sunucu pasif izleme sunucusu DEĞİLSE Grafana arızalıdır: denetleyin.
+  when: (_mrk_gf_durum.stdout | trim) != 'active'
+
+- name: Yedek sunucusu kaydı gerekli mi
+  ansible.builtin.set_fact:
+    _mrk_yedek_kaydi: >-
+      {{ (groups.get('backup', []) | length > 0)
+         and ((backup_enabled | bool) or ((izleme_metrik_yayinci_enabled | default(true) | bool)
+              and (izleme_sistem_durum_enabled | default(true) | bool))) }}
+
+# Hedef ön denetimi. Eskiden dosyalar yazılır, hedeflerin "up" olduğuna
+# en sonda bakılırdı; hazır olmayan hedefin kaydı yerinde kalıp KRİTİK alarm ve posta üretirdi.
+# Artık izleme sunucusunda HİÇBİR şey yazılmadan önce (dizin ve CA dosyası dahil) her hedefe TEK
+# salt okunur istek gönderilir; biri HTTP 200 vermezse koşu burada durur.
+# Yük: kayıt koşusu ve izleme sunucusu başına bir kez; sunucu başına bir pmproxy isteği (tek metrik:
+# kernel.all.load) ve DB düğümü başına bir Patroni /metrics isteği. Lab: 6 pmproxy + 3 REST = 9 istek,
+# iki izleme sunucusuyla 18. Sürekli yük değildir. Erişilemeyen hedef başına en çok 10 sn beklenir.
+# Sınırlar: yalnız HTTP 200 denetlenir (Prometheus "up" ile aynı ölçüt), metrik içeriği denetlenmez;
+# --check kipinde Patroni REST denetlenmez (geçici CA dosyası yazılamaz), yalnız pmproxy denetlenir.
+# use_proxy false: istek Prometheus ile aynı yoldan (vekilsiz) gider.
+- name: "Ön denetim: PCP hedefleri (pmproxy) yanıt veriyor mu"
+  ansible.builtin.uri:
+    url: "http://{{ hostvars[item].ansible_host }}:44322/metrics?names=kernel.all.load"
+    timeout: 10
+    use_proxy: false
+    status_code: [200]
+  register: _mrk_on_pcp
+  loop: >-
+    {{ ((groups['patroni'] + groups['haproxy']
+         + (groups.get('backup', []) if (_mrk_yedek_kaydi | bool) else [])) | unique | sort) }}
+  loop_control:
+    label: "{{ hostvars[item].ansible_host }}:44322"
+  failed_when: false
+  changed_when: false
+  check_mode: false
+
+- name: "Ön denetim: Patroni REST hedefleri yanıt veriyor mu"
+  when: not ansible_check_mode
+  block:
+    - name: Ön denetim için geçici CA dosyası
+      ansible.builtin.tempfile:
+        state: file
+        prefix: patroni-on-denetim-ca.
+      register: _mrk_on_ca
+      changed_when: false
+      when: infra_tls_enabled | default(true) | bool
+
+    - name: Geçici CA dosyasının içeriği
+      ansible.builtin.copy:
+        content: "{{ izleme_merkez_ca_icerik }}"
+        dest: "{{ _mrk_on_ca.path }}"
+        mode: "0600"
+      changed_when: false
+      when: infra_tls_enabled | default(true) | bool
+
+    - name: "Ön denetim: Patroni REST /metrics"
+      ansible.builtin.uri:
+        url: >-
+          {{ 'https' if (infra_tls_enabled | default(true) | bool) else 'http' }}://{{
+          hostvars[item].node_public_ip | default(hostvars[item].ansible_host) }}:{{
+          patroni_rest_port | default(8008) }}/metrics
+        ca_path: "{{ _mrk_on_ca.path | default(omit) }}"
+        timeout: 10
+        use_proxy: false
+        status_code: [200]
+      register: _mrk_on_rest
+      loop: "{{ groups['patroni'] | sort }}"
+      loop_control:
+        label: "{{ hostvars[item].node_public_ip | default(hostvars[item].ansible_host) }}"
+      failed_when: false
+      changed_when: false
+  always:
+    - name: Geçici CA dosyasını kaldır
+      ansible.builtin.file:
+        path: "{{ _mrk_on_ca.path }}"
+        state: absent
+      changed_when: false
+      when: _mrk_on_ca.path is defined
+
+- name: "Ön denetim sonucu: hazır olmayan hedef varsa hiçbir dosya yazılmadan dur"
+  ansible.builtin.assert:
+    that: _mrk_on_hazir_degil | length == 0
+    fail_msg: >-
+      Küme {{ izleme_merkez_kume }} kaydedilmedi; izleme sunucusu {{ ansible_host }} şu hedeflerden
+      HTTP 200 alamadı: {{ _mrk_on_hazir_degil | join('; ') }}.
+      Hiçbir hedef, pano ya da alarm dosyası yazılmadı. Hedefte servisi (pmproxy / patroni), güvenlik
+      duvarı iznini ve izleme sunucusundan erişimi denetleyin; sonra koşuyu yineleyin.
+  vars:
+    _mrk_on_sonuclar: >-
+      {{ ((_mrk_on_pcp.results | default([])) + (_mrk_on_rest.results | default([])))
+         | selectattr('skipped', 'undefined') | list }}
+    _mrk_on_hazir_degil: >-
+      {%- set L = [] -%}
+      {%- for r in _mrk_on_sonuclar if (r.status | default(-1) | int) != 200 -%}
+      {%- set _ = L.append((r.url | default(r.item)) ~ ' (durum ' ~ (r.status | default('yok')) ~ ': '
+                           ~ ((r.msg | default('yanıt yok')) | string | truncate(120, true, '...')) ~ ')') -%}
+      {%- endfor -%}
+      {{ L }}
+
+- name: "Ön denetim: kuru koşuda Patroni REST denetlenmedi (bilgi)"
+  ansible.builtin.debug:
+    msg: "--check: yalnız pmproxy hedefleri denetlendi; Patroni REST ön denetimi gerçek koşuda yapılır."
+  when: ansible_check_mode
+
+- name: Dizinler (Prometheus TLS, pano)
+  ansible.builtin.file:
+    path: "{{ item.yol }}"
+    state: directory
+    owner: root
+    group: "{{ item.grup }}"
+    mode: "0750"
+  loop:
+    - { yol: "{{ izleme_merkez_prom_config }}/tls", grup: "{{ izleme_merkez_prom_grup }}" }
+    - { yol: "{{ izleme_merkez_pano_dizin }}", grup: "{{ izleme_merkez_gf_grup }}" }
+  loop_control:
+    label: "{{ item.yol }}"
+
+- name: Küme iç CA sertifikası (Patroni REST TLS doğrulaması)
+  ansible.builtin.copy:
+    content: "{{ izleme_merkez_ca_icerik }}"
+    dest: "{{ izleme_merkez_prom_config }}/tls/patroni-{{ izleme_merkez_kume }}-ca.crt"
+    owner: root
+    group: "{{ izleme_merkez_prom_grup }}"
+    mode: "0640"
+  notify: prometheus yeniden yukle (izleme kaydi)
+  when: infra_tls_enabled | default(true) | bool
+
+# Hedef dosyası önce scrape.d DIŞINDA kalan bir aday ada yazılır ve
+# promtool ile denetlenir; ancak GEÇERLİYSE yerine konur. Bozuk dosya scrape.d
+# içine hiç girmez (sunucunun sahibi projenin sonraki reload/restart'ı bozulmaz).
+- name: Prometheus hedef dosyası - aday (scrape.d tarafından okunmaz)
+  ansible.builtin.template:
+    src: patroni-scrape.yml.j2
+    dest: "{{ izleme_merkez_prom_config }}/patroni-{{ izleme_merkez_kume }}.aday"
+    owner: root
+    group: "{{ izleme_merkez_prom_grup }}"
+    mode: "0640"
+
+- name: Aday hedef dosyası geçerli mi (promtool; salt okunur)
+  ansible.builtin.shell: |
+    set -e
+    t=$(mktemp /tmp/patroni-promtool.XXXXXX)
+    trap 'rm -f "$t"' EXIT
+    printf 'scrape_config_files:\n  - %s\n' "{{ izleme_merkez_prom_config }}/patroni-{{ izleme_merkez_kume }}.aday" > "$t"
+    /usr/local/bin/promtool check config "$t"
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Prometheus hedef dosyası (scrape.d) - denetlenmiş adaydan
+  ansible.builtin.copy:
+    remote_src: true
+    src: "{{ izleme_merkez_prom_config }}/patroni-{{ izleme_merkez_kume }}.aday"
+    dest: "{{ izleme_merkez_prom_config }}/scrape.d/patroni-{{ izleme_merkez_kume }}.yml"
+    owner: root
+    group: "{{ izleme_merkez_prom_grup }}"
+    mode: "0640"
+  notify: prometheus yeniden yukle (izleme kaydi)
+  when: not ansible_check_mode
+
+# Ortak yedek sunucusu - sunucu başına TEK hedef dosyası. Aynı aday +
+# promtool + yerine koyma düzeni. Bu sunucuyu kullanan her küme kaydı aynı içeriği yazar.
+- name: Yedek sunucusu hedef dosyası - aday
+  ansible.builtin.template:
+    src: patroni-yedek-scrape.yml.j2
+    dest: "{{ izleme_merkez_prom_config }}/patroni-yedek-{{ izleme_yedek_sunucu_adi }}.aday"
+    owner: root
+    group: "{{ izleme_merkez_prom_grup }}"
+    mode: "0640"
+  when: _mrk_yedek_kaydi | bool
+
+- name: Yedek sunucusu aday hedef dosyası geçerli mi (promtool; salt okunur)
+  ansible.builtin.shell: |
+    set -e
+    t=$(mktemp /tmp/patroni-promtool.XXXXXX)
+    trap 'rm -f "$t"' EXIT
+    printf 'scrape_config_files:\n  - %s\n' "{{ izleme_merkez_prom_config }}/patroni-yedek-{{ izleme_yedek_sunucu_adi }}.aday" > "$t"
+    /usr/local/bin/promtool check config "$t"
+  changed_when: false
+  when:
+    - _mrk_yedek_kaydi | bool
+    - not ansible_check_mode
+
+- name: Yedek sunucusu hedef dosyası (scrape.d) - denetlenmiş adaydan
+  ansible.builtin.copy:
+    remote_src: true
+    src: "{{ izleme_merkez_prom_config }}/patroni-yedek-{{ izleme_yedek_sunucu_adi }}.aday"
+    dest: "{{ izleme_merkez_prom_config }}/scrape.d/patroni-yedek-{{ izleme_yedek_sunucu_adi }}.yml"
+    owner: root
+    group: "{{ izleme_merkez_prom_grup }}"
+    mode: "0640"
+  notify: prometheus yeniden yukle (izleme kaydi)
+  when:
+    - _mrk_yedek_kaydi | bool
+    - not ansible_check_mode
+
+- name: Grafana pano sağlayıcısı (Patroni klasörü)
+  ansible.builtin.copy:
+    dest: "{{ izleme_merkez_gf_provizyon }}/dashboards/patroni.yml"
+    owner: root
+    group: "{{ izleme_merkez_gf_grup }}"
+    mode: "0640"
+    content: |
+      # patroni-kurulum yonetir (izleme_merkez_kaydi) - elle duzenlemeyin
+      apiVersion: 1
+      providers:
+        - name: "patroni-izleme"
+          orgId: 1
+          folder: "{{ izleme_merkez_klasor }}"
+          type: file
+          disableDeletion: false
+          updateIntervalSeconds: 30
+          allowUiUpdates: false
+          options:
+            path: {{ izleme_merkez_pano_dizin }}
+            foldersFromFilesStructure: false
+  notify: grafana yeniden baslat (izleme kaydi)
+
+# Pano tüm kümeler için ortaktır (küme değişkeniyle seçilir); içerik
+# tools/grafana-pano-uret.py ile üretilir. Sağlayıcı 30 sn'de bir dosyayı
+# yeniden okur: pano değişikliği Grafana'yı yeniden başlatmaz.
+- name: Grafana panosu
+  ansible.builtin.copy:
+    content: "{{ lookup('ansible.builtin.file', 'patroni-pano.json') | replace('__DS_UID__', izleme_merkez_datasource_uid) }}\n"
+    dest: "{{ izleme_merkez_pano_dizin }}/patroni-kume.json"
+    owner: root
+    group: "{{ izleme_merkez_gf_grup }}"
+    mode: "0640"
+
+# Alarm dosyası Grafana'ya verilmeden ÖNCE denetlenir. Kimlik (uid) 40
+# karakteri aşarsa ya da yinelenirse Grafana provizyonu reddedebilir ve ORTAK Grafana açılmaz
+# (başka projelerin alarmları da durur). Denetim denetleyicide yapılır; sunucuya yük yoktur.
+- name: Alarm kimlikleri geçerli mi (uzunluk en çok 40, yineleme yok)
+  ansible.builtin.assert:
+    that:
+      - _mrk_uidler | length > 0
+      - _mrk_uidler | map('length') | max <= 40
+      - _mrk_uidler | unique | length == _mrk_uidler | length
+    fail_msg: >-
+      Alarm kimliği hatalı: en uzun {{ _mrk_uidler | map('length') | max | default(0) }} karakter
+      (sınır 40), {{ _mrk_uidler | length }} kural / {{ _mrk_uidler | unique | length }} tekil.
+      Şablondaki EN_UZUN_KURAL değeri en uzun kural adına eşitlenmeli. Hiçbir dosya yazılmadı.
+    quiet: true
+  vars:
+    _mrk_uidler: >-
+      {{ (lookup('ansible.builtin.template', 'patroni-alarm-kurallari.yml.j2') | from_yaml).groups
+         | map(attribute='rules') | flatten | map(attribute='uid') | list }}
+
+- name: Grafana alarm kuralları (küme başına bir dosya)
+  ansible.builtin.template:
+    src: patroni-alarm-kurallari.yml.j2
+    dest: "{{ izleme_merkez_gf_provizyon }}/alerting/patroni-{{ izleme_merkez_kume }}.yml"
+    owner: root
+    group: "{{ izleme_merkez_gf_grup }}"
+    mode: "0640"
+  notify: grafana yeniden baslat (izleme kaydi)
+
+- name: İşleyicileri şimdi çalıştır (doğrulamadan önce)
+  ansible.builtin.meta: flush_handlers
+
+# Duruma dayalı onarım. Önceki bir koşu hedef dosyasını yazdıktan
+# sonra, işleyiciler çalışmadan düştüyse (örnek: pano kopyası hata verdi) dosya yerindedir
+# ama Prometheus onu hiç yüklememiştir; sonraki koşularda dosya değişmediği için işleyici
+# bir daha tetiklenmez ve aşağıdaki "up mı" adımı her koşuda 150 sn bekleyip düşerdi.
+# Burada Prometheus'un YÜKLEDİĞİ hedeflere bakılır; kümenin hedefleri eksikse yeniden
+# yüklenir. Yük: izleme sunucusunda tek yerel istek (yanıt tüm hedef listesidir; 2000
+# sunucuda birkaç MB olabilir - ölçülmedi). İzlenen sunuculara istek gitmez.
+- name: Küme hedefleri Prometheus'ta yüklü mü
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ izleme_merkez_prom_port }}/api/v1/targets?state=active"
+    return_content: true
+  register: _mrk_yuklu
+  when: not ansible_check_mode
+
+- name: Yüklü değilse Prometheus yapılandırmasını yeniden yükle
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ izleme_merkez_prom_port }}/-/reload"
+    method: POST
+    status_code: [200]
+  changed_when: true
+  when:
+    - not ansible_check_mode
+    - >-
+      (_mrk_yuklu.json.data.activeTargets | selectattr('labels.kume', 'defined')
+       | selectattr('labels.kume', 'equalto', izleme_merkez_kume) | list | length)
+      < (izleme_merkez_hedef_sayisi | int)
+
+# -- Doğrulama ---------------------------------------------------------
+- name: Grafana ayakta mı
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:3000/api/health"
+    status_code: [200]
+  register: _mrk_gf
+  retries: 12
+  delay: 5
+  until: _mrk_gf.status == 200
+  when:
+    - not ansible_check_mode
+    - (_mrk_gf_durum.stdout | trim) == 'active'
+
+- name: Küme hedefleri "up" mı (Prometheus)
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ izleme_merkez_prom_port }}/api/v1/query?query={{ ('count(up{kume=\"' ~ izleme_merkez_kume ~ '\"} == 1) or vector(0)') | urlencode }}"
+    return_content: true
+  register: _mrk_up
+  retries: 10
+  delay: 15
+  until: (_mrk_up.json.data.result[0].value[1] | int) >= (izleme_merkez_hedef_sayisi | int)
+  when: not ansible_check_mode
+
+- name: Kayıt özeti
+  ansible.builtin.debug:
+    msg: >-
+      Küme {{ izleme_merkez_kume }}: {{ izleme_merkez_hedef_sayisi }} hedef "up";
+      pano klasörü "{{ izleme_merkez_klasor }}"; alarm kuralları
+      alerting/patroni-{{ izleme_merkez_kume }}.yml
+  when: not ansible_check_mode
+
+- name: En az bir izleme sunucusunda Grafana çalışıyor olmalı
+  ansible.builtin.assert:
+    that: >-
+      (ansible_play_hosts_all | map('extract', hostvars, '_mrk_gf_durum') | select('defined')
+       | map(attribute='stdout') | map('trim') | select('equalto', 'active') | list | length) >= 1
+    fail_msg: "Kaydı işlenen izleme sunucularının hiçbirinde Grafana çalışmıyor: alarm değerlendirilmiyor."
+    quiet: true
+  when:
+    - not ansible_check_mode
+    - inventory_hostname == (ansible_play_hosts_all | last)

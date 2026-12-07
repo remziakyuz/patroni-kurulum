@@ -1,0 +1,30 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  repo_setup — harici depo (PGDG/EPEL) kurulum varsayılanları
+#
+#  setup_repos (auto|true|false) — inventory vars.yml'den gelir:
+#    auto  : repo_probe_packages mevcut depolardan sağlanabiliyorsa
+#            (ör. Satellite kayıtlı sunucu) harici depo KURULMAZ;
+#            eksik varsa PGDG/EPEL kurulur.
+#    true  : her zaman kur (eski davranış).
+#    false : asla kurma (depolar tamamen harici yönetiliyor).
+# =====================================================================
+setup_repos: auto
+
+# Çağıran rol hangi depo ailelerine ihtiyaç duyduğunu belirtir.
+repo_setup_pgdg: true            # PGDG repo RPM'i (pgdg-redhat-repo-latest)
+repo_setup_pgdg_extras: false    # pgdg-rhel9-extras'ı etkinleştir (patroni + etcd)
+repo_setup_epel: false           # EPEL (+ x86_64'te CRB)
+
+# auto modda "mevcut depolar yeterli mi?" sorusunun ölçütü: bu paketlerin
+# TÜMÜ yapılandırılmış depolardan sağlanabiliyorsa kurulum atlanır.
+# Çağıran rol kendi ihtiyacına göre geçirir; boş bırakılırsa güvenli
+# taraf seçilir (depolar kurulur).
+repo_probe_packages: []
+
+# auto modda karar "mevcut depolar yeterli" VE düğüm Satellite kayıtlıysa
+# internetten kurulmuş pgdg-redhat-repo/epel-release kaldırılır (sürüm
+# kayması önlemi). false → hiç dokunulmaz.
+repo_setup_prune_external: true

@@ -1,0 +1,10 @@
+# /etc/sysctl.d/92-self-fencing.conf
+# Node self-fencing — ansible self_fencing rolü yönetir, elle düzenlemeyin.
+# Diğer sysctl katmanları: 80-ha-security (security), 90/91-postgresql (pg_tune)
+#
+# Yarı ölü durumlar panic'e, panic otomatik reboot'a çevrilir.
+# Gerekçe: Patroni watchdog'u yalnızca leader'ı korur; yaşanmış bir vakada
+# global OOM'a giren lider reboot olmadan ~10,5 saat asılı kaldı.
+{% for key, value in self_fencing_sysctl.items() %}
+{{ key }} = {{ value }}
+{% endfor %}

@@ -1,0 +1,13 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# ENTERPRISE DAVRANIŞ: keepalived config değişikliği artık
+# RESTART DEĞİL RELOAD (SIGHUP) alır — VRRP durumu ve VIP korunur,
+# MASTER'da gereksiz VIP failover'ı oluşmaz.
+# 'try-reload-or-restart': servis çalışmıyorsa NO-OP (ilk kurulumda
+# başlatma 'keepalived başlat ve etkinleştir' görevine bırakılır).
+# NOT: systemd birim/capability değişiklikleri restart ister — bunlar
+# security rolünün kontrollü rolling restart mekanizmasıyla uygulanır.
+- name: reload keepalived
+  ansible.builtin.command: systemctl try-reload-or-restart keepalived
+  changed_when: true

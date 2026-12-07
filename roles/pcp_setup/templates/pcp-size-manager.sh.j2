@@ -1,0 +1,262 @@
+#!/bin/bash
+# =====================================================================
+#  pcp-size-manager.sh   (ansible-managed — pcp_setup rolü)
+#
+#  PCP pmlogger arşiv dizinini disk-duyarlı olarak döndürür:
+#
+#    • {{ pcp_fs_check_path }} AYRI bir mount (LV) ise  → "LV MODU":
+#        dosya sistemi %{{ pcp_lv_usage_high_pct }} dolunca, en eski arşiv setleri
+#        %{{ pcp_lv_usage_target_pct }} doluluğa inene kadar silinir (histerezis).
+#
+#    • Ayrı mount DEĞİLSE                               → "FALLBACK MODU":
+#        toplam log dizini {{ pcp_fallback_max_size_gb }}GB'a ulaşınca, altına inene kadar
+#        en eski arşiv setleri silinir.
+#
+#  En az gün tabanı ({{ pcp_retention_min_days }} gün, kurum kuralı):
+#    - FALLBACK modunda taban ASLA delinmez: paylaşımlı bölümü dolduran
+#      başka bir kiracı olabilir, PCP kanıtını silmek çözüm değildir.
+#    - LV modunda (PCP bölümün tek kiracısı) taban yalnız "bölüm doldurulmaz"
+#      üstün kuralı gerektirdiğinde (%{{ pcp_lv_usage_high_pct }} aşıldı) delinir ve UYARI yazılır.
+#
+#  Silici sayısı: pmlogger_daily -k (alana sığdırılmış gün) birincil
+#  silicidir; bu betik yalnız alan güvenlik ağıdır (pmlogger_daily
+#  çalışmazsa /var/log/pcp'yi sınırlayan tek iş budur).
+#
+#  Yük (lab ölçümü): koşu başına 25-30 ms; df + du -sb + iki düzey
+#  find, ~50 dosya. Çalışma dakikası sunucuya özgü sabittir (toplu yük yok).
+#
+#  Güvenlik:
+#    - flock ile eşzamanlı çalıştırma engellenir (idempotent/tekrar-güvenli)
+#    - AKTİF (en yeni) arşiv asla silinmez; en az bir arşiv seti korunur
+#    - pmlogger_daily (-k alana sığdırılmış {{ pcp_retention_min_days }}-{{ pcp_retention_max_days }} gün) ile çakışmadan çalışır
+#    - Harici bağımlılık yok (bc/numfmt gerekmez; saf awk/coreutils)
+#
+#  Çalıştırma : saatlik systemd timer (RHEL 9+) veya cron (RHEL 8)
+#  Log        : journald / syslog  (logger -t pcp-size-manager)
+# =====================================================================
+
+set -euo pipefail
+
+# ── Yapılandırma (ansible değişkenlerinden) ──────────────────────────
+LOG_DIR="{{ pcp_log_dir }}"
+FS_CHECK="{{ pcp_fs_check_path }}"
+LV_HIGH_PCT={{ pcp_lv_usage_high_pct }}
+LV_TARGET_PCT={{ pcp_lv_usage_target_pct }}
+FALLBACK_MAX_GB={{ pcp_fallback_max_size_gb }}
+FALLBACK_MAX_BYTES=$(( FALLBACK_MAX_GB * 1024 * 1024 * 1024 ))
+MIN_DAYS={{ pcp_retention_min_days }}
+TABAN_SINIR=$(date -d "-${MIN_DAYS} days" +%Y%m%d)   # bu tarih ve sonrası korunur
+TABAN_DELINEBILIR=0                                  # yalnız LV modunda eşik aşılınca 1
+TABAN_DELINDI=0
+ESIK_MSG=""                                          # ilk gerçek silmede bir kez yazılır
+TABAN_DURDU=0                                        # silme taban yüzünden durdu
+
+LOG_TAG="pcp-size-manager"
+LOCK_FILE="/run/${LOG_TAG}.lock"
+MAX_ITERATIONS=500   # sonsuz döngü koruması
+
+log()  { logger -t "$LOG_TAG"                 -- "$*"; }
+logw() { logger -t "$LOG_TAG" -p user.warning -- "WARN: $*"; }
+loge() { logger -t "$LOG_TAG" -p user.err     -- "ERROR: $*"; }
+
+# ── Log hijyeni (kalıcı kural): durum değişmedikçe sus ────────────────
+# Saatlik koşu "her şey yolunda" ya da aynı "taban korundu" uyarısını HER
+# SAAT yazmaz; yalnız durum anahtarı değişince bir kez yazar. Gerçek silme
+# olayları her zaman yazılır. /run tmpfs: açılıştan sonra ilk durum bir kez.
+DURUM_FILE="/run/${LOG_TAG}.durum"
+durum() {   # durum <anahtar> <log|logw> <mesaj...>
+    local key="$1" fn="$2"; shift 2
+    if [ "$(cat "$DURUM_FILE" 2>/dev/null)" != "$key" ]; then
+        echo "$key" > "$DURUM_FILE" 2>/dev/null || true
+        "$fn" "$*"
+    fi
+}
+
+# ── Eşzamanlılık kilidi ───────────────────────────────────────────────
+exec 9>"$LOCK_FILE" 2>/dev/null || true
+if command -v flock >/dev/null 2>&1; then
+    if ! flock -n 9; then
+        log "Başka bir örnek çalışıyor — atlanıyor"
+        exit 0
+    fi
+fi
+
+# ── Dizin yoksa çık ───────────────────────────────────────────────────
+if [ ! -d "$LOG_DIR" ]; then
+    durum dizin_yok log "Log dizini bulunamadı: $LOG_DIR — atlanıyor"
+    exit 0
+fi
+
+# ── İnsan-okunur boyut (bc/numfmt YOK; saf awk) ──────────────────────
+human() {
+    awk -v b="${1:-0}" 'BEGIN{
+        split("B KB MB GB TB", u, " "); i=1;
+        while (b >= 1024 && i < 5) { b/=1024; i++ }
+        printf (i==1 ? "%d%s" : "%.2f%s"), b, u[i]
+    }'
+}
+
+# ── Dosya sistemi doluluk yüzdesi (LOG_DIR bulunduğu FS) ──────────────
+fs_usage_pct() {
+    df -P "$LOG_DIR" 2>/dev/null | awk 'NR==2{gsub(/%/,"",$5); print $5+0}'
+}
+
+# ── Toplam arşiv dizini boyutu (byte) ────────────────────────────────
+dir_total_bytes() {
+    du -sb "$LOG_DIR" 2>/dev/null | awk '{print $1+0}'
+}
+
+# ── Arşiv seti sayısı (her set = 1 .meta / .meta.xz) ──────────────────
+archive_set_count() {
+    find "$LOG_DIR" -mindepth 2 -maxdepth 2 -type f \
+        \( -name '*.meta' -o -name '*.meta.xz' -o -name '*.meta.bz2' -o -name '*.meta.gz' \) \
+        2>/dev/null | wc -l
+}
+
+# ── LV modu tespiti ──────────────────────────────────────────────────
+#  df ile LOG_DIR'in mount hedefini bul; hedef FS_CHECK (veya daha derin)
+#  ise dizin kendine ait bir mount üzerindedir → LV MODU.
+detect_lv_mode() {
+    local target
+    target=$(df -P "$LOG_DIR" 2>/dev/null | awk 'NR==2{print $6}')
+    case "$target" in
+        "$FS_CHECK"|"$FS_CHECK"/*|"$LOG_DIR"|"$LOG_DIR"/*) echo 1 ;;
+        *) echo 0 ;;
+    esac
+}
+
+# ── En eski arşiv setini sil (AKTİF arşiv korunur) ───────────────────
+#  Dönüş: 0 = silindi, 1 = silinecek uygun set yok / tek set kaldı
+remove_oldest_archive() {
+    local n oldest_meta oldest_base host_dir removed_count removed_bytes sz f
+
+    n=$(archive_set_count)
+    if [ "$n" -le 1 ]; then
+        logw "Yalnızca $n arşiv seti kaldı — aktif arşiv korunuyor, döngü durduruldu"
+        return 1
+    fi
+
+    # En eski .meta (mtime'a göre); .meta yoksa sıkıştırılmışı dene
+    oldest_meta=$(find "$LOG_DIR" -mindepth 2 -maxdepth 2 -type f \
+        \( -name '*.meta' -o -name '*.meta.xz' -o -name '*.meta.bz2' -o -name '*.meta.gz' \) \
+        -printf '%T@ %p\n' 2>/dev/null | sort -n | head -1 | cut -d' ' -f2-)
+
+    if [ -z "$oldest_meta" ]; then
+        logw "Silinecek arşiv seti bulunamadı — döngü durduruldu"
+        return 1
+    fi
+
+    # Arşiv tabanı: .../hostname/YYYYMMDD.HH.MM  (uzantı zincirini soy)
+    oldest_base="$oldest_meta"
+    oldest_base="${oldest_base%.xz}"
+    oldest_base="${oldest_base%.bz2}"
+    oldest_base="${oldest_base%.gz}"
+    oldest_base="${oldest_base%.meta}"
+    host_dir=$(dirname "$oldest_meta")
+
+    # En az gün tabanı: arşiv adı YYYYMMDD.HH.MM[-NN]
+    local gun
+    gun=$(basename "$oldest_base" | grep -oE '^[0-9]{8}' || true)
+    if [ -n "$gun" ] && [ "$gun" -ge "$TABAN_SINIR" ]; then
+        if [ "$TABAN_DELINEBILIR" -ne 1 ]; then
+            # (uyarı döngü sonunda, durum değişince bir kez yazılır)
+            TABAN_DURDU=1
+            return 1
+        fi
+        # Taban yalnız GEREKTİĞİ kadar delinir: eşiğin altına inildiyse
+        # (hedef %{{ pcp_lv_usage_target_pct }}'e ulaşılmasa da) taban içi arşiv korunur.
+        if [ "$(fs_usage_pct)" -lt "$LV_HIGH_PCT" ]; then
+            # (sonuç döngü sonunda yazılır)
+            TABAN_DURDU=1
+            return 1
+        fi
+        if [ "$TABAN_DELINDI" -eq 0 ]; then
+            logw "BÖLÜM DOLULUĞU: ${MIN_DAYS} günlük taban DELİNİYOR (en eski $gun) — 'bölüm doldurulmaz' üstün kuralı"
+            TABAN_DELINDI=1
+        fi
+    fi
+
+    removed_count=0
+    removed_bytes=0
+
+    # Aynı tabana ait TÜM dosyalar: .index .meta .0 .0.xz vb. (düz + sıkıştırılmış)
+    while IFS= read -r f; do
+        [ -e "$f" ] || continue
+        sz=$(stat -c%s "$f" 2>/dev/null || echo 0)
+        if rm -f "$f"; then
+            removed_bytes=$(( removed_bytes + sz ))
+            removed_count=$(( removed_count + 1 ))
+        else
+            loge "Silinemedi: $f"
+        fi
+    done < <(find "$host_dir" -maxdepth 1 -type f \
+        -name "$(basename "$oldest_base").*" 2>/dev/null)
+
+    if [ "$removed_count" -eq 0 ]; then
+        logw "Dosya silinemedi: $(basename "$oldest_base") — döngü durduruldu"
+        return 1
+    fi
+
+    if [ -n "$ESIK_MSG" ]; then logw "$ESIK_MSG"; ESIK_MSG=""; fi
+    log "Silindi: $(basename "$oldest_base") — ${removed_count} dosya, $(human "$removed_bytes")"
+    return 0
+}
+
+# ═════════════════════════════════════════════════════════════════════
+#  Ana akış
+# ═════════════════════════════════════════════════════════════════════
+LV_MODE=$(detect_lv_mode)
+iterations=0
+
+if [ "$LV_MODE" -eq 1 ]; then
+    # ── LV MODU: doluluk %'sine göre döndür ──────────────────────────
+    usage=$(fs_usage_pct)
+    if [ "${usage:-0}" -lt "$LV_HIGH_PCT" ]; then
+        durum lv_ok log "LV MODU (ayrı mount) — doluluk OK: %${usage} < %${LV_HIGH_PCT} (hedef %${LV_TARGET_PCT}); durum değişene dek sessiz"
+        exit 0
+    fi
+
+    ESIK_MSG="Doluluk eşiği aşıldı: %${usage} ≥ %${LV_HIGH_PCT} — en eski arşivler siliniyor"
+    TABAN_DELINEBILIR=1
+    while [ "${usage:-0}" -gt "$LV_TARGET_PCT" ] && [ "$iterations" -lt "$MAX_ITERATIONS" ]; do
+        remove_oldest_archive || break
+        usage=$(fs_usage_pct)
+        iterations=$(( iterations + 1 ))
+    done
+
+    if [ "$iterations" -eq 0 ] && [ "$TABAN_DURDU" -eq 1 ]; then
+        durum lv_taban logw "Doluluk %${usage} ≥ %${LV_HIGH_PCT} ama silinecek arşiv yalnız ${MIN_DAYS} günlük taban içinde (durum değişene dek sessiz)"
+    elif [ "${usage:-0}" -le "$LV_TARGET_PCT" ]; then
+        echo lv_temizlendi > "$DURUM_FILE" 2>/dev/null || true
+        log "Temizlik tamamlandı: %${usage} ≤ %${LV_TARGET_PCT} (${iterations} arşiv seti silindi)"
+    elif [ "$TABAN_DURDU" -eq 1 ]; then
+        log "Doluluk %${usage} (eşik %${LV_HIGH_PCT} altında, hedef %${LV_TARGET_PCT} üstünde): ${MIN_DAYS} günlük taban korundu (${iterations} silindi)"
+    else
+        logw "Temizlik sonrası hâlâ yüksek: %${usage} > %${LV_TARGET_PCT} (${iterations} silindi) — yalnız aktif arşiv kaldı ya da silme başarısız"
+    fi
+else
+    # ── FALLBACK MODU: toplam boyuta göre döndür ─────────────────────
+    total=$(dir_total_bytes)
+    if [ "${total:-0}" -le "$FALLBACK_MAX_BYTES" ]; then
+        durum fb_ok log "FALLBACK MODU (ayrı mount yok) — boyut OK: $(human "$total") ≤ ${FALLBACK_MAX_GB}GB; durum değişene dek sessiz"
+        exit 0
+    fi
+
+    ESIK_MSG="Boyut eşiği aşıldı: $(human "$total") > ${FALLBACK_MAX_GB}GB — en eski arşivler siliniyor"
+    while [ "${total:-0}" -gt "$FALLBACK_MAX_BYTES" ] && [ "$iterations" -lt "$MAX_ITERATIONS" ]; do
+        remove_oldest_archive || break
+        total=$(dir_total_bytes)
+        iterations=$(( iterations + 1 ))
+    done
+
+    if [ "${total:-0}" -le "$FALLBACK_MAX_BYTES" ]; then
+        echo fb_temizlendi > "$DURUM_FILE" 2>/dev/null || true
+        log "Temizlik tamamlandı: $(human "$total") ≤ ${FALLBACK_MAX_GB}GB (${iterations} arşiv seti silindi)"
+    elif [ "$TABAN_DURDU" -eq 1 ]; then
+        durum fb_taban logw "Boyut sınırı hâlâ aşılıyor: $(human "$total") > ${FALLBACK_MAX_GB}GB — ${MIN_DAYS} günlük taban paylaşımlı bölümde delinmez (${iterations} silindi); /var/log/pcp için ayrı LV ya da pcp_fallback_max_size_gb artırımı değerlendirilmeli"
+    else
+        logw "Temizlik sonrası hâlâ eşik aşımı: $(human "$total") > ${FALLBACK_MAX_GB}GB (${iterations} silindi)"
+    fi
+fi
+
+exit 0

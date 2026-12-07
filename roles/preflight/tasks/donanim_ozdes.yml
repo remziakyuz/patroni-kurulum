@@ -1,0 +1,81 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  preflight — DB düğümleri DONANIM ÖZDEŞLİĞİ
+#  Hedef: patroni grubu — ölçüm TÜM gruba delegate (run_once), --limit'ten bağımsız
+#
+#  NEDEN: shared_buffers, work_mem, slot/WAL tavanları auto_tune ile
+#  düğüm başına hesaplanır ama DCS'e (tüm küme için tek değer) BOOTSTRAP
+#  düğümünün değerleri yazılır. RAM'i küçük bir düğüm lider/replika
+#  olduğunda: yerel hugepages havuzu DCS'teki shared_buffers'a yetmez
+#  (huge_pages=try → sessizce normal sayfalara düşer, ana segment
+#  Committed_AS'e girer, overcommit=2 altında commit alanı daralır) ve
+#  bellek baskısı altında ENOMEM riski artar. Farkı kurulumdan ÖNCE göster.
+#  vCPU farkı: paralel işçi/max_worker_processes ve HAProxy dışı yük
+#  dengesizliği — UYARI.
+# =====================================================================
+# Karşılaştırma ansible_play_hosts değil TÜM patroni grubu üzerinde —
+# '--limit yeni_dugum' ile (küçük RAM'li düğüm kümeye katılırken — asıl vaka)
+# ya da önceki bir kapı bir düğümü düşürdüyse de tam küme karşılaştırılır.
+# Salt okunur; her düğüm delegate_to ile ölçülür (tuzak T2: item kullanılır).
+- name: Donanım bilgisi (RAM MB, vCPU) — tüm patroni grubu
+  ansible.builtin.shell: |
+    set -o pipefail
+    echo "$(( $(awk '/^MemTotal/{print $2}' /proc/meminfo) / 1024 )) $(nproc)"
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['patroni'] }}"
+  register: _pf_hw_hepsi
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+  check_mode: false
+  run_once: true
+
+- name: Donanım farkını hesapla (küme geneli)
+  ansible.builtin.set_fact:
+    _pf_hw_ok: "{{ _pf_hw_hepsi.results | selectattr('rc', 'defined') | selectattr('rc', 'equalto', 0) | list }}"
+  run_once: true
+
+- name: Donanım farkı yüzdesi
+  ansible.builtin.set_fact:
+    _pf_hw_ram: "{{ _pf_hw_ok | map(attribute='stdout') | map('split') | map('first') | map('int') | list }}"
+    _pf_hw_cpu: "{{ _pf_hw_ok | map(attribute='stdout') | map('split') | map('last') | map('int') | list }}"
+    _pf_hw_n: "{{ _pf_hw_ok | length }}/{{ groups['patroni'] | length }}"
+    _pf_hw_ozet: >-
+      {% for r in _pf_hw_ok %}{{ r.item.split('.')[0] }}={{ r.stdout.split()[0] }}MB/{{ r.stdout.split()[1] }}vCPU {% endfor %}
+  run_once: true
+
+- name: Donanım farkı (RAM %)
+  ansible.builtin.set_fact:
+    _pf_hw_ram_fark: "{{ (((_pf_hw_ram | max - _pf_hw_ram | min) * 100 / (_pf_hw_ram | max)) | round(1)) if _pf_hw_ram | length > 0 else 0 }}"
+  run_once: true
+
+- name: "UYARI — bazı DB düğümleri ölçülemedi (karşılaştırılan {{ _pf_hw_n }})"
+  ansible.builtin.debug:
+    msg: "Donanım karşılaştırması eksik: {{ _pf_hw_n }} düğüm ölçüldü — {{ _pf_hw_ozet }}"
+  when: (_pf_hw_ok | length) < (groups['patroni'] | length)
+  run_once: true
+
+- name: "Donanım — RAM farkı DUR eşiğinin altında olmalı (%{{ preflight_hw_ram_fark_fail_pct }})"
+  ansible.builtin.assert:
+    that: (_pf_hw_ram_fark | float) <= (preflight_hw_ram_fark_fail_pct | float)
+    fail_msg: >-
+      DB düğümlerinin RAM'i çok farklı (%{{ _pf_hw_ram_fark }}): {{ _pf_hw_ozet }}.
+      DCS'e bootstrap düğümünün shared_buffers'ı yazılır; küçük düğümde hugepages
+      yetmez ve bellek baskısında ENOMEM riski doğar. Düğümleri eşitleyin ya da
+      bilerek geçmek için: -e preflight_hw_ram_fark_fail_pct=<yüzde>
+    success_msg: "DB donanımı ({{ _pf_hw_n }}): {{ _pf_hw_ozet }}(RAM farkı %{{ _pf_hw_ram_fark }})"
+    quiet: false
+  run_once: true
+
+- name: "UYARI — DB düğümlerinin donanımı özdeş değil"
+  ansible.builtin.debug:
+    msg: >-
+      RAM farkı %{{ _pf_hw_ram_fark }} (> %{{ preflight_hw_ram_fark_warn_pct }}) ya da vCPU
+      farklı: {{ _pf_hw_ozet }} — auto_tune değerleri düğüm başına farklı hesaplanır, DCS'e
+      bootstrap düğümününki yazılır; lider değişince kaynak kullanımı değişir.
+  when: >-
+    (_pf_hw_ram_fark | float) > (preflight_hw_ram_fark_warn_pct | float)
+    or (_pf_hw_cpu | unique | length) > 1
+  run_once: true

@@ -1,0 +1,138 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  pmproxy bekçisi
+#
+#  pcp 6.3.7 pmproxy'deki bağlam sızıntısında (bilinen üretici hatası) pmproxy'yi
+#  pmcd'nin 64 bağlam sınırı dolmadan yeniden başlatan yerel, yetkisiz servis.
+#
+#  VARSAYILAN KAPALI (pcp_pmproxy_bekcisi_enabled: false): sıra lab -> küçük
+#  test grubu -> dalgalar. Kapalıyken birim ve betik KALDIRILIR (geri alma).
+#
+#  YÜK: sunucuda dakikada bir dizin listesi + sleep (ayrıntı betik başlığında).
+#  Kurulumun kendisi: iki küçük dosya, daemon-reload, bir servis başlatma.
+#  pmproxy'ye, pmcd'ye, pmlogger'a DOKUNMAZ; yeniden başlatma üretmez.
+#  ÖLÇEK: 400-2000 sunucuda sunucu başına aynı; merkezi yük yok.
+#
+#  ÖN KOŞUL (hedefte denetlenir, karışık sürüm): pmproxy.service pcp
+#  kullanıcısıyla ve Restart=always ile çalışmalı. Değilse bekçi SIGTERM
+#  gönderemez ya da pmproxy geri gelmez; bu durumda kurulmaz, uyarı verilir.
+# =====================================================================
+
+- name: "pmproxy bekçisi: eşik tutarlılığı (ön eşik <= sağlıklı fd tabanı 21 + eşik)"
+  ansible.builtin.assert:
+    that:
+      - (pcp_pmproxy_bekcisi_on_esik_fd | int) <= 21 + (pcp_pmproxy_bekcisi_esik | int)
+      - (pcp_pmproxy_bekcisi_esik | int) >= 8
+      - (pcp_pmproxy_bekcisi_esik | int) < 64
+    fail_msg: >-
+      pcp_pmproxy_bekcisi_on_esik_fd ({{ pcp_pmproxy_bekcisi_on_esik_fd }}) en çok 21 + eşik
+      ({{ pcp_pmproxy_bekcisi_esik }}) olabilir; eşik 8-63 arasında olmalı (pmcd sınırı 64).
+    quiet: true
+  when: pcp_pmproxy_bekcisi_enabled | bool
+
+- name: "pmproxy bekçisi: pmproxy.service ön koşulları (salt okunur)"
+  ansible.builtin.command: systemctl show pmproxy.service -p User -p Restart -p LoadState
+  register: _pcp_bekci_onkosul
+  changed_when: false
+  check_mode: false
+  when: pcp_pmproxy_bekcisi_enabled | bool
+
+- name: "pmproxy bekçisi: kurulabilir mi"
+  ansible.builtin.set_fact:
+    _pcp_bekci_kur: >-
+      {{ (pcp_pmproxy_bekcisi_enabled | bool)
+         and ('LoadState=loaded' in (_pcp_bekci_onkosul.stdout | default('')))
+         and ('User=pcp' in (_pcp_bekci_onkosul.stdout_lines | default([])))
+         and ('Restart=always' in (_pcp_bekci_onkosul.stdout_lines | default([]))) }}
+
+- name: "pmproxy bekçisi: UYARI - ön koşul sağlanmıyor, kurulmadı"
+  ansible.builtin.debug:
+    msg: >-
+      pmproxy.service beklenen biçimde değil ({{ _pcp_bekci_onkosul.stdout_lines | default([]) | join(' ') }});
+      bekçi kurulmadı. Beklenen: LoadState=loaded, User=pcp, Restart=always.
+  when:
+    - pcp_pmproxy_bekcisi_enabled | bool
+    - not (_pcp_bekci_kur | bool)
+
+- name: "pmproxy bekçisi: betik"
+  ansible.builtin.template:
+    src: pmproxy-bekcisi.sh.j2
+    dest: /usr/local/sbin/pmproxy-bekcisi.sh
+    owner: root
+    group: root
+    mode: "0755"
+  register: _pcp_bekci_betik
+  when: _pcp_bekci_kur | bool
+
+- name: "pmproxy bekçisi: systemd birimi"
+  ansible.builtin.template:
+    src: pmproxy-bekcisi.service.j2
+    dest: /etc/systemd/system/pmproxy-bekcisi.service
+    owner: root
+    group: root
+    mode: "0644"
+  register: _pcp_bekci_birim
+  when: _pcp_bekci_kur | bool
+
+# Önceki koşu dosyaları yazıp servisi yenileyemeden kesildiyse
+# şablonlar bu koşuda "ok" döner. Karar "changed" kaydına değil canlı duruma bakar:
+# birim daemon-reload bekliyor mu, çalışan süreç betikten eski mi.
+- name: "pmproxy bekçisi: çalışan servis güncel mi (salt okunur)"
+  ansible.builtin.shell: |
+    y=0
+    [ "$(systemctl show pmproxy-bekcisi.service -p NeedDaemonReload --value)" = yes ] && y=1
+    b=$(systemctl show pmproxy-bekcisi.service -p ExecMainStartTimestamp --value)
+    if [ -n "$b" ] && systemctl is-active --quiet pmproxy-bekcisi.service; then
+      [ "$(stat -c %Y /usr/local/sbin/pmproxy-bekcisi.sh)" -gt "$(date -d "$b" +%s)" ] && y=1
+    fi
+    echo "yenile=$y"
+  register: _pcp_bekci_guncel
+  changed_when: false
+  check_mode: false
+  when: _pcp_bekci_kur | bool
+
+- name: "pmproxy bekçisi: etkinleştir ve başlat"
+  ansible.builtin.systemd:
+    name: pmproxy-bekcisi.service
+    daemon_reload: "{{ (_pcp_bekci_birim is changed) or ('yenile=1' in (_pcp_bekci_guncel.stdout | default(''))) }}"
+    enabled: true
+    state: "{{ 'restarted' if ((_pcp_bekci_betik is changed) or (_pcp_bekci_birim is changed) or ('yenile=1' in (_pcp_bekci_guncel.stdout | default('')))) else 'started' }}"
+  when:
+    - _pcp_bekci_kur | bool
+    - not ansible_check_mode
+
+# ── Kapalı (ya da ön koşul yok): kaldır ───────────────────────────────
+- name: "pmproxy bekçisi: birim var mı (kaldırma kararı, salt okunur)"
+  ansible.builtin.stat:
+    path: /etc/systemd/system/pmproxy-bekcisi.service
+  register: _pcp_bekci_birim_stat
+  when: not (_pcp_bekci_kur | bool)
+
+- name: "pmproxy bekçisi: durdur ve devre dışı bırak (kapalı)"
+  ansible.builtin.systemd:
+    name: pmproxy-bekcisi.service
+    enabled: false
+    state: stopped
+  when:
+    - not (_pcp_bekci_kur | bool)
+    - _pcp_bekci_birim_stat.stat.exists | default(false)
+    - not ansible_check_mode
+
+- name: "pmproxy bekçisi: dosyaları kaldır (kapalı)"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/pmproxy-bekcisi.service
+    - /usr/local/sbin/pmproxy-bekcisi.sh
+  register: _pcp_bekci_kaldir
+  when: not (_pcp_bekci_kur | bool)
+
+- name: "pmproxy bekçisi: daemon-reload (kaldırma sonrası)"
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when:
+    - _pcp_bekci_kaldir is changed
+    - not ansible_check_mode

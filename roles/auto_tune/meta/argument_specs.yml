@@ -1,0 +1,101 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# argument_specs — auto_tune rolü giriş sözleşmesi
+# Ansible, rol başında bu şemaya göre girişleri otomatik doğrular; hatalı
+# tip/aralık kurulumun ortasında değil, en başta net mesajla yakalanır.
+# Diğer roller için şablon niteliğindedir.
+argument_specs:
+  main:
+    short_description: Donanım bazlı PostgreSQL/HAProxy otomatik tuning
+    description:
+      - Ansible fact'lerinden (RAM/vCPU) PostgreSQL ve HAProxy parametrelerini
+        hesaplar ve set_fact ile override eder.
+    options:
+      auto_tune_enabled:
+        type: bool
+        default: true
+        description: Auto-tune açık/kapalı.
+
+      auto_tune_shared_buffers_ratio:
+        type: float
+        default: 0.25
+        description: shared_buffers = RAM × bu oran (0-1 arası).
+
+      auto_tune_effective_cache_ratio:
+        type: float
+        default: 0.75
+        description: effective_cache_size = RAM × bu oran (0-1 arası).
+
+      auto_tune_target_conn:
+        type: int
+        default: 0
+        description: >-
+          Hedef eşzamanlı uygulama bağlantısı. 0=kapalı (pg_max_connections
+          vars.yml'den). >0 ise pg_max_connections=(hedef+headroom) 10'a
+          yuvarlanarak hesaplanır (RESTART gerektirir).
+
+      auto_tune_target_conn_headroom:
+        type: int
+        default: 30
+        description: >-
+          Hedef bağlantıya eklenen pay (patroni + izleme + superuser +
+          yönetim bağlantıları).
+
+      auto_tune_work_mem_model:
+        type: str
+        default: budget
+        choices: [budget, legacy]
+        description: >-
+          work_mem hesap modeli. 'budget' = RAM-bütçeli + iş yükü profilli
+          (önerilen); 'legacy' = eski shared_buffers/(max_conn×factor).
+
+      auto_tune_work_mem_profile:
+        type: str
+        default: mixed
+        choices: [oltp, mixed, analytics]
+        description: >-
+          İş yükü profili; work_mem bütçesini ölçekler (oltp×0.5, mixed×1.0,
+          analytics×2.0).
+
+      auto_tune_work_mem_ram_ratio:
+        type: float
+        default: 0.05
+        description: work_mem havuzu = RAM × bu oran (mixed profil temeli).
+
+      auto_tune_work_mem_active_conn:
+        type: int
+        default: 0
+        description: >-
+          Eşzamanlı work_mem tüketicisi (bölen). 0=otomatik türet, >0=elle
+          sabit değer.
+
+      auto_tune_work_mem_active_ratio:
+        type: float
+        default: 0.25
+        description: Otomatik bölen için max_connections çarpanı (aktif oran).
+
+      auto_tune_work_mem_min_active:
+        type: int
+        default: 10
+        description: Otomatik bölen alt sınırı.
+
+      auto_tune_work_mem_sorts_per_query:
+        type: int
+        default: 2
+        description: Sorgu başına ortalama sort/hash düğümü.
+
+      auto_tune_work_mem_min_mb:
+        type: int
+        default: 8
+        description: work_mem alt sınırı (MB).
+
+      auto_tune_work_mem_max_mb:
+        type: int
+        default: 256
+        description: work_mem üst sınırı (MB).
+
+      auto_tune_work_mem_parallelism_factor:
+        type: int
+        default: 4
+        description: legacy model bölen çarpanı (yalnızca model=legacy).

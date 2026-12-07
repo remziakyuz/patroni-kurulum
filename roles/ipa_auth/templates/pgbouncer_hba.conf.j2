@@ -1,0 +1,31 @@
+# {{ ansible_managed }}
+# =====================================================================
+#  ipa_auth — PgBouncer HBA (auth_type=hba, auth_hba_file bunu referans alır)
+#  İlk-eşleşen mantığı (pg_hba gibi). Yerel admin/stats kullanıcıları
+#  scram ile (userlist.txt), diğer TÜM kullanıcılar LDAP → IdM.
+#
+#  NEDEN LDAP (PAM değil): PgBouncer HBA 'pam' metodunu DESTEKLEMEZ
+#  (1.25.2: "unsupported method: buf=pam"). LDAP simple
+#  bind aynı IdM parolasını StartTLS üzerinden doğrular; PgBouncer→PG
+#  hop'u pg_hba 'pam' (SSSD) ile İKİNCİ kez IdM'e doğrulanır.
+#  Bu dosya ipa_auth rolü tarafından YÖNETİLİR — elle düzenlemeyin.
+# =====================================================================
+
+# ── Yerel (IPA DIŞI) kullanıcılar → scram (konsol/izleme) ────────────
+# 'local' satırları UNIX SOCKET admin konsolu içindir (pb-pools,
+# psql -h /var/run/pgbouncer ...). Yalnız 'host'
+# kuralı varken socket bağlantısı hiçbir kurala uymaz →
+# "FATAL: no authentication method is found" (pb-* alias'ları kırılır).
+{% for u in ipa_auth_pgbouncer_local_users %}
+local   all    {{ u }}    scram-sha-256
+host    all    {{ u }}    0.0.0.0/0    scram-sha-256
+host    all    {{ u }}    ::/0         scram-sha-256
+{% endfor %}
+
+# ── Diğer tüm kullanıcılar (uygulama + insan) → LDAP → IdM ───────────
+{% set _ldap_opts = 'ldapserver=' ~ ipa_auth_pgb_ldap_server
+   ~ (' ldaptls=1' if ipa_auth_pgb_ldap_tls | bool else '')
+   ~ ' ldapprefix="' ~ ipa_auth_pgb_ldap_prefix ~ '"'
+   ~ ' ldapsuffix="' ~ ipa_auth_pgb_ldap_suffix ~ '"' %}
+host    all    all    0.0.0.0/0    ldap {{ _ldap_opts }}
+host    all    all    ::/0         ldap {{ _ldap_opts }}

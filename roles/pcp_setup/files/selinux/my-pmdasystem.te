@@ -1,0 +1,11 @@
+module my-pmdasystem 1.2;
+
+require {
+    type pcp_pmcd_t;
+    type syslogd_var_run_t;
+    class dir { read watch };
+    class file { getattr map open read };
+}
+
+allow pcp_pmcd_t syslogd_var_run_t:dir { read watch };
+allow pcp_pmcd_t syslogd_var_run_t:file { getattr map open read };

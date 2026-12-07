@@ -1,0 +1,120 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  ipa_auth — PostgreSQL tarafı (patroni grubu)
+#    1) PAM servisi (pam_sss)
+#    2) pg_hba IPA (pam) kuralları — scram catch-all'dan ÖNCE
+#    3) reload (pg_reload_conf — restart YOK)
+#    4) rol/yetki provizyonu (yalnız lider; standby'lara replike olur)
+#
+#  NOT: Patroni pg_hba.conf'u postgresql.pg_hba listesinden YENİDEN ÜRETİR.
+#  Bu projede pam kuralı patroni.yml.j2 şablonundadır
+#  (ipa_auth_pg_hba_via_patroni: true, varsayılan): kural 01-patroni.yml ile
+#  gelir, bu dosya yalnız VARLIĞINI doğrular. false verilirse (Patroni dışı
+#  küme) kural pg_hba.conf'a blockinfile ile yazılır.
+# =====================================================================
+
+- name: "ipa_auth: kaynak ağ(lar) tanımlı mı"
+  ansible.builtin.assert:
+    that:
+      - ipa_auth_pg_source_cidrs | length > 0
+    fail_msg: >-
+      ipa_auth_pg_source_cidrs boş — IPA bağlantılarının geldiği ağ(lar)ı
+      (ör. PgBouncer/LB ve DBA istemci ağı) tanımlayın.
+    quiet: true
+
+# --- 1) PostgreSQL için özel PAM servisi -----------------------------
+- name: "ipa_auth: PostgreSQL PAM servisi ({{ ipa_auth_pam_service_pg }})"
+  ansible.builtin.template:
+    src: pam_postgresql-ipa.j2
+    dest: "/etc/pam.d/{{ ipa_auth_pam_service_pg }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+# --- 2) pg_hba.conf IPA kuralları ------------------------------------
+- name: "ipa_auth: pg_hba.conf mevcut mu"
+  ansible.builtin.stat:
+    path: "{{ ipa_auth_pg_hba_file }}"
+  register: _pg_hba
+
+- name: "ipa_auth: pg_hba.conf bulunamadı — dur"
+  ansible.builtin.assert:
+    that:
+      - _pg_hba.stat.exists
+    fail_msg: "{{ ipa_auth_pg_hba_file }} yok — küme bootstrap edilmiş mi?"
+    quiet: true
+
+# Bu kümede pam kuralları patroni.yml.j2 pg_hba listesinde
+# üretilir (Patroni pg_hba.conf'u o listeden YENİDEN YAZAR;
+# blockinfile kalıcı olmazdı). Blockinfile yalnız patroni-dışı kümeler için
+# korunur (ipa_auth_pg_hba_via_patroni=false).
+- name: "ipa_auth: pg_hba IPA (pam) kuralları — scram catch-all'dan ÖNCE"
+  ansible.builtin.blockinfile:
+    path: "{{ ipa_auth_pg_hba_file }}"
+    marker: "# {mark} ANSIBLE MANAGED ipa_auth"
+    insertbefore: "{{ ipa_auth_pg_hba_anchor }}"
+    block: |
+      {% for cidr in ipa_auth_pg_source_cidrs %}
+      {{ ipa_auth_pg_hba_type }}    all    +{{ ipa_auth_umbrella_role }}    {{ cidr }}    pam pamservice={{ ipa_auth_pam_service_pg }}
+      {% endfor %}
+    owner: postgres
+    group: postgres
+    mode: "0600"
+  notify: reload postgresql hba
+  when: not (ipa_auth_pg_hba_via_patroni | bool)
+
+- name: "ipa_auth: pam kuralı pg_hba'da etkin mi (patroni-şablon modu)"
+  ansible.builtin.command:
+    cmd: >-
+      runuser -u postgres -- psql -h {{ ipa_auth_pg_socket_dir }}
+      -v ON_ERROR_STOP=1 -tAc
+      "SELECT count(*) FROM pg_hba_file_rules WHERE auth_method='pam';"
+  register: _pam_rule_count
+  changed_when: false
+  check_mode: false
+  when: ipa_auth_pg_hba_via_patroni | bool
+
+- name: "ipa_auth: pam kuralı yoksa açıkça dur (fail-fast)"
+  ansible.builtin.assert:
+    that:
+      - (_pam_rule_count.stdout | trim | int) >= 1
+    fail_msg: >-
+      pg_hba'da pam kuralı yok — patroni.yml.j2 IPA bloğu uygulanmamış.
+      Önce: ansible-playbook playbooks/01-patroni.yml (ipa_auth_enabled=true)
+    quiet: true
+  when: ipa_auth_pg_hba_via_patroni | bool
+
+# pg_hba değişikliği reload gerektirir; provizyondan ÖNCE uygulansın ki
+# yeni roller doğru kurallarla bağlanabilsin.
+- name: "ipa_auth: bekleyen reload'ları şimdi uygula (pg_hba)"
+  ansible.builtin.meta: flush_handlers
+
+# --- 4) Rol/yetki provizyonu (yalnız lider) --------------------------
+- name: "ipa_auth: bu düğüm lider (primary) mi"
+  ansible.builtin.command:
+    cmd: >-
+      runuser -u postgres -- psql -h {{ ipa_auth_pg_socket_dir }}
+      -v ON_ERROR_STOP=1 -tAc "SELECT NOT pg_is_in_recovery();"
+  register: _is_primary
+  changed_when: false
+  check_mode: false
+
+- name: "ipa_auth: provizyon SQL'ini lider düğüme yerleştir"
+  ansible.builtin.template:
+    src: provision.sql.j2
+    dest: /var/lib/pgsql/ipa_auth_provision.sql
+    owner: postgres
+    group: postgres
+    mode: "0640"
+  when: (_is_primary.stdout | default('') | trim) == 't'
+
+- name: "ipa_auth: rol/yetki provizyonu (idempotent — lider)"
+  ansible.builtin.command:
+    cmd: >-
+      runuser -u postgres -- psql -h {{ ipa_auth_pg_socket_dir }}
+      -v ON_ERROR_STOP=1 -f /var/lib/pgsql/ipa_auth_provision.sql
+  register: _provision
+  changed_when: "'ipa_auth:changed' in (_provision.stderr | default(''))"
+  when: (_is_primary.stdout | default('') | trim) == 't'

@@ -1,0 +1,17 @@
+module my-pmdahaproxy 1.0;
+
+# haproxy PMDA (pcp_pmcd_t) salt okunur izleme
+# soketine (/run/haproxy/izleme.sock, haproxy_var_run_t) bağlanamıyordu:
+# "[Errno 13] Permission denied" (root olarak). Görülen AVC
+# (audit.log — 19 kayıt, tek izin): { write } tclass=sock_file. connectto
+# ve dizin araması mevcut politikada izinli. audit2allow'un önerdiği
+# daemons_enable_cluster_mode boolean'ı TÜM daemon'lara geniş izin verir —
+# kullanılmaz; yalnız bu tek izin tanımlanır.
+require {
+	type pcp_pmcd_t;
+	type haproxy_var_run_t;
+	class sock_file write;
+}
+
+#============= pcp_pmcd_t ==============
+allow pcp_pmcd_t haproxy_var_run_t:sock_file write;

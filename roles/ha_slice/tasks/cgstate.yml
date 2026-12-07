@@ -1,0 +1,36 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  cgstate.yml — Birimlerin GERÇEK cgroup'unu ölç (ortak)
+#
+#  Çıktı fact'leri:
+#    _ha_cg        : { birim: ControlGroup }  (çalışmayan birim → "")
+#    _ha_misplaced : çalışan ama <ha_slice_name> DIŞINDA olan birimler
+#
+#  `systemctl show -p Slice` BİLİNÇLİ kullanılmaz: yapılandırmayı söyler,
+#  durumu değil (daemon-reload'dan hemen sonra yeni slice'ı der, süreçler
+#  eski cgroup'tadır — ölçümle doğrulandı).
+# =====================================================================
+
+- name: Birimlerin gerçek cgroup'u (ControlGroup)
+  ansible.builtin.command:
+    cmd: systemctl show {{ item }} -p ControlGroup --value
+  loop: "{{ ha_slice_units }}"
+  register: _ha_cg_raw
+  changed_when: false
+  check_mode: false   # salt okunur yoklama (--check'te de koşar)
+
+- name: cgroup haritası
+  ansible.builtin.set_fact:
+    _ha_cg: >-
+      {{ dict(_ha_cg_raw.results | map(attribute='item')
+              | zip(_ha_cg_raw.results | map(attribute='stdout') | map('trim'))) }}
+
+- name: Yanlış yerde çalışan birimler
+  ansible.builtin.set_fact:
+    _ha_misplaced: >-
+      {{ _ha_cg | dict2items
+         | selectattr('value', '!=', '')
+         | rejectattr('value', 'search', '^/' ~ (ha_slice_name | regex_escape) ~ '/')
+         | map(attribute='key') | list }}

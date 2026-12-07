@@ -1,0 +1,963 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  HAProxy + Keepalived + PgBouncer kurulumu
+#  Sürüm  : v1.0  (patroni-kurulum — enterprise)
+#
+#  Patroni kümesi kurulu ve çalışıyor olmalı (01-patroni.yml
+#  veya patroni-infra-kur.yml önceden çalıştırılmış olmalı).
+#
+#  Ön koşullar:
+#    1. inventory/infra.yml               → IP ve root parolalar (haproxy grubu)
+#    2. inventory/group_vars/all/vars.yml → patroni_nodes, VIP, parolalar
+#
+#  Varsayılan envanter (ansible.cfg): inventory/infra.yml
+#
+#  Kullanım:
+#    ansible-playbook playbooks/02-haproxy.yml
+#
+#  Seçici:
+#    ansible-playbook playbooks/02-haproxy.yml --tags haproxy
+#    ansible-playbook playbooks/02-haproxy.yml --tags keepalived
+#    ansible-playbook playbooks/02-haproxy.yml --tags pgbouncer
+#    ansible-playbook playbooks/02-haproxy.yml --tags limits
+#    ansible-playbook playbooks/02-haproxy.yml --tags verify
+#
+#  Vault parolası: .vault_pass dosyası okunur (ansible.cfg vault_password_file)
+#  Üretimde      : .vault_pass içindeki parolayı değiştirin ve 0400 yapın
+# =====================================================================
+
+# --- 0) Ön doğrulama ------------------------------------------------
+# AIDE onaylı değişiklik aralığının başı (yalnız denetleyicide değişken)
+- name: AIDE onaylı değişiklik aralığı başlangıcı
+  ansible.builtin.import_playbook: ortak/aide-onay-baslangic.yml
+
+- name: HAProxy/PgBouncer düğüm kontrolleri
+  hosts: haproxy
+  gather_facts: false
+  become: false
+  tags: [always]
+  tasks:
+    - name: SSH erişimini doğrula
+      ansible.builtin.ping:
+
+    # Kurulu PgBouncer sürümü sabitlemeden farklıysa (seri değişimi) koşu
+    # paket kuran rollerden ÖNCE durur; yükseltme 24-pgbouncer-guncelle.yml
+    # ile sıralı yapılır (ayrıntı: roles/pgbouncer/tasks/surum_kapisi.yml).
+    - name: PgBouncer sürüm kapısı
+      ansible.builtin.include_role:
+        name: pgbouncer
+        tasks_from: surum_kapisi
+
+    - name: Patroni node'larına erişimi kontrol et
+      ansible.builtin.wait_for:
+        host: "{{ item.ip }}"
+        port: "{{ patroni_rest_port }}"
+        timeout: 10
+      loop: "{{ patroni_nodes }}"
+      loop_control:
+        label: "{{ item.name }} ({{ item.ip }}:{{ patroni_rest_port }})"
+      run_once: true
+
+    # Saat dilimi hizası — tek doğruluk kaynağı: roles/timezone
+    # (LB'ler common almadığından EDT kalmıştı; ortak role taşındı)
+    - name: Saat dilimi hizası
+      ansible.builtin.include_role:
+        name: timezone
+
+    # Zaman senkronu — tek doğruluk kaynağı: roles/chrony
+    # (LB'ler common almadığından burada çağrılır; yoksa RHEL varsayılan
+    # pool ile kalır, saat eşitlenmeyebilir — keepalived/haproxy loglarının
+    # damgaları ve VIP olay korelasyonu için de senkron şart)
+    - name: Zaman senkronu (chrony)
+      ansible.builtin.include_role:
+        name: chrony
+
+    # Ad çözümleme — tek doğruluk kaynağı: roles/resolver
+    # (DNS = dns_servers; LB'ler common almadığından
+    # burada ayrıca çağrılır). Bu play 'always' etiketli: ağ profiline YAZAN
+    # rol seçici koşularda (--tags verify/pgbouncer) çalışmasın diye yalnız
+    # etiketsiz koşuda ya da configure/resolver etiketiyle koşar.
+    - name: Ad çözümleme (resolver)
+      ansible.builtin.include_role:
+        name: resolver
+      when: >-
+        (ansible_run_tags == ['all'])
+        or ('configure' in ansible_run_tags)
+        or ('resolver' in ansible_run_tags)
+
+# --- 1) Donanım tespiti ve otomatik parametre hesaplama --------------
+#  tags: [always] → her çalıştırmada tetiklenir
+#  gather_facts: true → ansible_memtotal_mb ve ansible_processor_vcpus gerekli
+- name: Donanım bazlı otomatik tuning — HAProxy/PgBouncer parametreleri
+  hosts: haproxy
+  become: false
+  gather_facts: true
+  tags: [always, auto_tune]
+  roles:
+    - auto_tune
+
+# --- 1a) TLS / PKI — sertifika üretimi ve dağıtımı ------------------
+#  infra_ssl_tls: disable iken neredeyse hiçbir şey yapmaz. haproxy/pgbouncer sertifikaları
+#  bu play'de yerine konur (stats HTTPS + PgBouncer TLS + REST check-ssl).
+#  tag'ler haproxy/keepalived/pgbouncer'ı da kapsar → seçici çalıştırmada
+#  da sertifikalar hazır olur.
+- name: TLS sertifikaları (HAProxy stats + PgBouncer)
+  hosts: haproxy
+  become: false
+  gather_facts: false
+  tags: [tls, haproxy, keepalived, pgbouncer]
+  roles:
+    - tls
+
+# --- 1b) cgroup slice tanımları (lb.slice) — servislerden ÖNCE ----------
+#  haproxy/keepalived/pgbouncer/pgbouncer-ro için lb.slice + Slice=
+#  drop-in'leri yazılır (servise dokunulmaz). Servis play'lerinden önce
+#  koşar → sıfırdan kurulumda birimler doğrudan lb.slice altında doğar.
+#  pg-replica-lag-guard BİLİNÇLİ dışarıda: kendi MemoryMax=128M +
+#  OOMScoreAdjust=800 ile feda edilebilir yardımcı; system.slice'ta kalır.
+- name: cgroup bellek yalıtımı — lb.slice tanımı (haproxy + keepalived + pgbouncer)
+  hosts: haproxy
+  become: false
+  gather_facts: false
+  tags: [slices, limits, haproxy, keepalived, pgbouncer]
+  vars:
+    ha_slice_name: lb.slice
+    ha_slice_description: "Yük dengeleyici yığını (HAProxy + Keepalived + PgBouncer)"
+    ha_slice_units: "{{ lb_slice_units }}"
+    ha_slice_memory_min_pct: "{{ lb_slice_memory_min_pct }}"
+    ha_slice_memory_low_pct: "{{ lb_slice_memory_low_pct }}"
+    system_slice_memory_high_pct: "{{ lb_node_system_slice_memory_high_pct }}"
+    system_slice_memory_max_pct: "{{ lb_node_system_slice_memory_max_pct }}"
+  roles:
+    - ha_slice
+
+# --- 2) HAProxy -------------------------------------------------------
+- name: HAProxy yük dengeleyici
+  hosts: haproxy
+  become: false
+  gather_facts: false
+  tags: haproxy
+  roles:
+    - haproxy
+
+# --- 2) Keepalived (VIP yönetimi) ------------------------------------
+- name: Keepalived VRRP — VIP yönetimi
+  hosts: haproxy
+  become: false
+  gather_facts: true
+  tags: keepalived
+  roles:
+    - keepalived
+
+# --- 3) PgBouncer (bağlantı havuzu) ----------------------------------
+- name: PgBouncer bağlantı havuzu
+  hosts: haproxy
+  become: false
+  gather_facts: false
+  tags: pgbouncer
+  roles:
+    - pgbouncer
+
+# --- 3b) OS profili (tuned) ve log yönetimi --------------------------
+#  os_tune : tuned proje profili (patroni-haproxy: network-throughput
+#            + force_latency=1) + KSM kapatma.
+#  logging : journald tavanları + HAProxy local0/local1 → /var/log/haproxy
+#            ayrıştırması (messages taşması önlenir) + logrotate.
+- name: OS tuned profili ve KSM yönetimi
+  hosts: haproxy
+  become: false
+  gather_facts: false
+  tags: os_tune
+  roles:
+    # Kurum kararları: MGLRU kapalı (KB 7079541) + PSI açık (KB 5211481)
+    - kernel_tune
+    - os_tune
+
+- name: Log yönetimi — journald + rsyslog ayrıştırma + logrotate
+  hosts: haproxy
+  become: false
+  gather_facts: false
+  tags: logging
+  roles:
+    - logging
+
+# --- 3c) Node self-fencing — donanım watchdog + panic sysctl ---------
+#  Yarı ölü HAProxy node'u trafiği bozar (keepalived VIP'i sağlıklı
+#  görünen ama işlemeyen node'da tutabilir); panic+reboot VIP'in temiz
+#  devrini garanti eder. Patroni node'larındaki Play 2d ile aynı rol;
+#  softdog yokken iTCO watchdog0 olur — udev identity eşlemesi bu
+#  yüzden cihaz numarasına değil sürücü kimliğine bağlanır.
+- name: Node self-fencing — donanım watchdog + panic sysctl
+  hosts: haproxy
+  become: false
+  gather_facts: false
+  tags: self_fencing
+  roles:
+    - self_fencing
+
+# --- 4) OOM koruması ve kullanıcı kaynak kısıtlaması -----------------
+- name: Kaynak limitleri — OOM koruması ve kullanıcı kısıtı
+  hosts: haproxy
+  become: false
+  gather_facts: false
+  tags: limits
+  vars:
+    protected_services:
+      - haproxy
+      - keepalived
+      - pgbouncer
+      - pgbouncer-ro
+  roles:
+    - resource_limits
+
+# --- 4b/4c/4d) cgroup bellek yalıtımı — taşıma + system.slice tavanı -----
+#  Sıra: önce VIP'siz düğüm (istemci etkisi yok), sonra VIP'li düğüm
+#  (keepalived durdurulur → VIP ~2 sn'de TAŞINMIŞ düğüme geçer, nopreempt
+#  ile geri dönmez), en son system.slice tavanı (ControlGroup assert'li).
+#  Sıfırdan kurulumda 4b/4c no-op'tur (birimler zaten lb.slice'ta).
+- name: cgroup bellek yalıtımı — VIP'siz düğümü lb.slice'a taşı
+  hosts: haproxy
+  become: false
+  gather_facts: false
+  serial: 1
+  tags: [slices, limits]
+  vars:
+    ha_slice_name: lb.slice
+    ha_slice_units: "{{ lb_slice_units }}"
+    ha_slice_migrate_phase: backup
+  tasks:
+    - name: Taşıma (backup geçişi)
+      ansible.builtin.include_role:
+        name: ha_slice
+        tasks_from: migrate_lb.yml
+      when: ha_slice_enabled | default(true) | bool
+
+- name: cgroup bellek yalıtımı — VIP'li düğümü lb.slice'a taşı
+  hosts: haproxy
+  become: false
+  gather_facts: false
+  serial: 1
+  tags: [slices, limits]
+  vars:
+    ha_slice_name: lb.slice
+    ha_slice_units: "{{ lb_slice_units }}"
+    ha_slice_migrate_phase: master
+  tasks:
+    - name: Taşıma (master geçişi)
+      ansible.builtin.include_role:
+        name: ha_slice
+        tasks_from: migrate_lb.yml
+      when: ha_slice_enabled | default(true) | bool
+
+- name: cgroup bellek yalıtımı — system.slice tavanı (asıl koruma)
+  hosts: haproxy
+  become: false
+  gather_facts: false
+  tags: [slices, limits]
+  vars:
+    ha_slice_name: lb.slice
+    ha_slice_units: "{{ lb_slice_units }}"
+    ha_slice_memory_min_pct: "{{ lb_slice_memory_min_pct }}"
+    ha_slice_memory_low_pct: "{{ lb_slice_memory_low_pct }}"
+    system_slice_memory_high_pct: "{{ lb_node_system_slice_memory_high_pct }}"
+    system_slice_memory_max_pct: "{{ lb_node_system_slice_memory_max_pct }}"
+  tasks:
+    - name: system.slice tavanı
+      ansible.builtin.include_role:
+        name: ha_slice
+        tasks_from: cap.yml
+
+# --- 5) Doğrulama — HAProxy düğümlerinden veri toplama ---------------
+- name: Servis durumu ve sağlık verisi toplama
+  hosts: haproxy
+  become: false
+  gather_facts: true
+  tags: verify
+  tasks:
+    - name: VIP hazır olmasını bekle — Keepalived VRRP yakınsaması (maks 30 sn)
+      ansible.builtin.wait_for:
+        host: "{{ haproxy_vip }}"
+        port: "{{ haproxy_stats_port }}"
+        timeout: 30
+        sleep: 2
+      delegate_to: localhost
+      run_once: true
+      failed_when: false
+
+    - name: HAProxy servis durumu
+      ansible.builtin.systemd:
+        name: haproxy
+      register: _svc_haproxy
+
+    - name: Keepalived servis durumu
+      ansible.builtin.systemd:
+        name: keepalived
+      register: _svc_keepalived
+
+    - name: PgBouncer yazma ({{ pgbouncer_write_port }}) servis durumu
+      ansible.builtin.systemd:
+        name: pgbouncer
+      register: _svc_pgbouncer
+
+    - name: PgBouncer okuma ({{ pgbouncer_read_port }}) servis durumu
+      ansible.builtin.systemd:
+        name: pgbouncer-ro
+      register: _svc_pgbouncer_ro
+
+    - name: VIP sahipliği kontrol
+      ansible.builtin.shell: |
+        set -o pipefail
+        ip addr show | grep -q "{{ haproxy_vip }}" && echo "MASTER (VIP sahibi)" || echo "BACKUP"
+      register: _vip_role
+      changed_when: false
+
+    - name: HAProxy backend sunucu durumu (CSV)
+      # Stats endpoint 'stats auth' ile korunuyor (yoksa 401). Kimlik curl'e
+      # stdin'den YAPILANDIRMA olarak verilir (-K -): eski '-u kullanıcı:parola'
+      # betik metninde → 'sh -c' argümanı olarak ps'te görünüyordu.
+      # Parola 'read' ile okunur, yerleşik printf ile yazılır → hiçbir
+      # sürecin argv'sinde yer almaz. grep eşleşme bulamazsa rc=1 → (|| true).
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          IFS= read -r P
+          P=${P//\\/\\\\}; P=${P//\"/\\\"}
+          printf 'user = "%s:%s"\n' "{{ haproxy_stats_user }}" "$P" \
+          | curl -sf -K - {% if infra_tls_enabled | bool %}--cacert {{ tls_dir_haproxy }}/ca.crt{% endif %} \
+            "{{ 'https' if (infra_tls_enabled | bool) else 'http' }}://127.0.0.1:{{ haproxy_stats_port }}/;csv;norefresh" 2>/dev/null \
+          | {{ '{' }} grep -E "^pg_(primary|replicas)," || true; {{ '}' }} \
+          | awk -F',' '{printf "  %-14s %-14s %s\n", $1, $2, $18}'
+        stdin: "{{ haproxy_stats_pass }}"
+      register: _haproxy_backends
+      changed_when: false
+      failed_when: false        # salt raporlama — stats hiccup deploy'u düşürmesin
+      no_log: true              # komut satırında stats parolası görünmesin
+      run_once: true
+
+    - name: OOM koruma durumu özeti
+      ansible.builtin.shell: |
+        for svc in haproxy keepalived pgbouncer pgbouncer-ro sshd; do
+          f="/etc/systemd/system/${svc}.service.d/oom-protect.conf"
+          if [ -f "$f" ]; then
+            printf "  %-14s : KORUNUYOR  (OOMScoreAdjust=-1000)\n" "$svc"
+          else
+            printf "  %-14s : UYGULANMADI\n" "$svc"
+          fi
+        done
+      register: _oom_summary
+      changed_when: false
+
+    - name: user.slice efektif değerleri (insan okunabilir)
+      ansible.builtin.shell: |
+        set -o pipefail
+        _conf=/etc/systemd/system/user.slice.d/10-limits.conf
+        if [ ! -f "$_conf" ]; then
+          echo "  UYGULANMADI — --tags limits ile çalıştırın"
+          exit 0
+        fi
+        # CPUQuota: conf dosyasından oku (systemctl show bazı RHEL 9 sürümlerinde boş döner)
+        _quota=$(grep "^CPUQuota=" "$_conf" 2>/dev/null | cut -d= -f2)
+        printf "    CPUQuota    : %s\n" "${_quota:-—}"
+        systemctl show user.slice \
+          -p CPUWeight,MemoryMax,MemoryHigh,MemorySwapMax,TasksMax 2>/dev/null | \
+        awk -F'=' '
+          /^CPUWeight=/     { printf "    CPUWeight   : %s  (system.slice=100; rekabette HA öncelikli)\n", $2 }
+          /^MemoryMax=/     {
+            v=$2+0
+            if (v>0 && v<1e18) printf "    MemoryMax   : %.0fM  (hard — aşılırsa OOM kill)\n", v/1048576
+            else printf "    MemoryMax   : —\n"
+          }
+          /^MemoryHigh=/    {
+            v=$2+0
+            if (v>0 && v<1e18) printf "    MemoryHigh  : %.0fM  (soft — throttle)\n", v/1048576
+            else printf "    MemoryHigh  : —\n"
+          }
+          /^MemorySwapMax=/ { printf "    MemorySwapMax: %s\n", ($2=="0" ? "0  (swap yasak)" : $2) }
+          /^TasksMax=/      { printf "    TasksMax    : %s\n", $2 }
+        '
+        # Kullanıcı-başına şablon (user-.slice.d) — asıl izolasyon katmanı
+        _uconf=/etc/systemd/system/user-.slice.d/50-user-limits.conf
+        if [ -f "$_uconf" ]; then
+          printf "    Kullanıcı-başına (her UID; root muaf):\n"
+          grep -E '^(CPUQuota|MemoryHigh|MemoryMax|TasksMax)=' "$_uconf" | \
+            awk -F'=' '{printf "      %-11s: %s\n", $1, $2}'
+        else
+          printf "    Kullanıcı-başına şablon YOK — --tags limits ile çalıştırın\n"
+        fi
+      register: _user_slice_summary
+      changed_when: false
+
+# --- 6) Bağlantı testleri ve rapor üretimi (Ansible controller) ------
+- name: Bağlantı testleri ve kurulum raporu
+  hosts: localhost
+  gather_facts: false
+  tags: verify
+  tasks:
+    # Yoklama düğümü: controller Patroni REST
+    # 8008'e ULAŞAMAZ (yalnız LB + patroni düğümlerine açık — curl rc=7) ve
+    # doğrudan VIP:5432/5433 kaynak listesinde değildir
+    # (controller trafiği ağ geçidinden NAT'lanır — listeye eklemek dışarıdan
+    # gelen TÜM trafiği açmak olurdu). Bu yoklamalar izinli bir LB'den koşar;
+    # eskiden yakınsama kapısı her kurulumda 10 dk boşa bekleyip raporu
+    # "yakınsamadı" gösteriyordu. PgBouncer/stats yoklamaları controller'da
+    # kalır (uygulama gözü — o portlar herkese açık).
+    - name: Yoklama düğümü (izinli LB)
+      ansible.builtin.set_fact:
+        _rapor_yoklama: "{{ groups['haproxy'] | first }}"
+        _rapor_ca: "{{ tls_dir_haproxy | default('/etc/haproxy/tls') }}/ca.crt"
+    - name: VIP TCP testi — PgBouncer yazma (:{{ pgbouncer_write_port }})
+      ansible.builtin.wait_for:
+        host: "{{ haproxy_vip }}"
+        port: "{{ pgbouncer_write_port }}"
+        timeout: 10
+      register: _tcp_write
+      failed_when: false
+
+    - name: VIP TCP testi — PgBouncer okuma (:{{ pgbouncer_read_port }})
+      ansible.builtin.wait_for:
+        host: "{{ haproxy_vip }}"
+        port: "{{ pgbouncer_read_port }}"
+        timeout: 10
+      register: _tcp_read
+      failed_when: false
+
+    - name: VIP HTTP(S) testi — HAProxy stats (:{{ haproxy_stats_port }})
+      ansible.builtin.uri:
+        url: "{{ 'https' if (infra_tls_enabled | bool) else 'http' }}://{{ haproxy_vip }}:{{ haproxy_stats_port }}/"
+        timeout: 10
+        status_code: 200
+        ca_path: "{{ (tls_local_dir ~ '/ca.crt') if (infra_tls_enabled | bool) else omit }}"
+        url_username: "{{ haproxy_stats_user }}"
+        url_password: "{{ haproxy_stats_pass }}"
+        force_basic_auth: true
+      register: _http_stats
+      failed_when: false
+      no_log: true
+
+    # Kurulum raporu KALICI durumu göstermeli: kapı olmadan replikalar
+    # henüz toparlanırken /health 503 döner → "1/3 Patroni Düğüm" kartı kırmızı
+    # görünür. Bu kapı Patroni REST /cluster ile tüm üyeler running/streaming
+    # olana kadar bekler (en çok 60×10 sn = 10 dk); erişilemeyen node atlanıp
+    # sıradaki denenir. failed_when: false — yakınsamazsa rapor yine üretilir,
+    # _patroni_converged bayrağı raporda UYARI olarak görünür.
+    - name: Patroni kümesinin yakınsamasını bekle (REST /cluster)
+      ansible.builtin.shell: |
+        set -o pipefail
+        for ip in {{ patroni_nodes | map(attribute='ip') | join(' ') }}; do
+          out=$(curl -s -m 5 \
+            {% if infra_tls_enabled | bool %}--cacert {{ _rapor_ca }}{% endif %} \
+            {{ 'https' if (infra_tls_enabled | bool) else 'http' }}://${ip}:{{ patroni_rest_port }}/cluster) \
+            || continue
+          [ -n "$out" ] && { echo "$out"; exit 0; }
+        done
+        exit 1
+      delegate_to: "{{ _rapor_yoklama }}"
+      ignore_unreachable: true   # yoklama LB'si erişilemezse rapor yine üretilir
+      register: _cluster_wait
+      changed_when: false
+      # --check'te shell atlanınca boş stdout until'deki
+      # from_json'da patlıyordu (02 --check rapor play'inde düşüyordu). Salt
+      # okunur REST GET -> kuru koşuda da gerçekten koşar.
+      check_mode: false
+      retries: 60
+      delay: 10
+      until: >-
+        _cluster_wait.rc == 0 and
+        ((_cluster_wait.stdout | from_json).members | default([])
+          | selectattr('role', 'equalto', 'leader') | list | length == 1) and
+        ((_cluster_wait.stdout | from_json).members | default([])
+          | rejectattr('state', 'in', ['running', 'streaming']) | list | length == 0)
+      failed_when: false
+
+    # failed_when: false kapının başarısızlığını maskeler; yakınsama durumu
+    # son deneme çıktısı üzerinden yeniden değerlendirilir (rapora girer).
+    - name: Yakınsama sonucunu değerlendir
+      ansible.builtin.set_fact:
+        _patroni_converged: >-
+          {{ _cluster_wait.rc | default(1) == 0 and
+             ((_cluster_wait.stdout | from_json).members | default([])
+               | selectattr('role', 'equalto', 'leader') | list | length == 1) and
+             ((_cluster_wait.stdout | from_json).members | default([])
+               | rejectattr('state', 'in', ['running', 'streaming']) | list | length == 0) }}
+        _patroni_converge_attempts: "{{ _cluster_wait.attempts | default(1) }}"
+
+    # /health endpoint'i her node'da (primary ve replica) 200 döndürür.
+    # Önceki / endpoint'i replica'da 503 dönderiyordu — raporda hata görünüyordu.
+    # Yakınsama kapısından geçildiyse tek denemede 200 beklenir; kısa retries
+    # yalnızca anlık REST hıçkırıklarına karşı emniyet kemeridir.
+    - name: Patroni REST API — /health ile her düğümün rolünü sorgula
+      ansible.builtin.uri:
+        url: "{{ 'https' if (infra_tls_enabled | bool) else 'http' }}://{{ item.ip }}:{{ patroni_rest_port }}/health"
+        timeout: 5
+        return_content: true
+        status_code: 200
+        ca_path: "{{ _rapor_ca if (infra_tls_enabled | bool) else omit }}"
+      delegate_to: "{{ _rapor_yoklama }}"
+      ignore_unreachable: true   # yoklama LB'si erişilemezse rapor yine üretilir
+      register: _patroni_api
+      check_mode: false   # uri --check desteklemez (devredilince düşer); salt okunur GET
+      retries: 3
+      delay: 5
+      until: _patroni_api.status | default(0) == 200
+      failed_when: false
+      loop: "{{ patroni_nodes }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    # Sorgu sınaması eskiden controller'da koşuyordu; controller'a
+    # kurulum yapılmadığı için psql yok -> sınama hiç koşmuyor, 11 deneme
+    # (~51 sn) boşa bekleniyordu. LB'deki psql 07'de gelir (02 anında yok).
+    # İlk DB düğümünde PGDG psql 01'den beri vardır; yol uçtan uçtur
+    # (DB düğümü -> VIP -> PgBouncer -> HAProxy -> lider) ve 05-db-test'in
+    # pgbench'i aynı yolu her kurulumda kullanır (izin/TLS/kimlik kanıtlı).
+    - name: Sorgu sınaması düğümü ve psql yolu
+      ansible.builtin.set_fact:
+        _rapor_psql_dugum: "{{ _rapor_psql_dugum | default(groups['patroni'] | first) }}"
+        _rapor_psql_bin: "/usr/pgsql-{{ postgres_version }}/bin/psql"
+
+    - name: Sorgu sınaması düğümünde psql var mı (salt okunur)
+      ansible.builtin.stat:
+        path: "{{ _rapor_psql_bin }}"
+      delegate_to: "{{ _rapor_psql_dugum }}"
+      ignore_unreachable: true
+      register: _pg_psql_var
+      check_mode: false   # salt okunur yoklama
+
+    # Kurulumdan hemen sonra HAProxy health-check'ler henüz oturmamış olabilir
+    # (fall 3 x inter -> ~10-15 sn); bu zaman aralığında yazma portu geçici
+    # olarak bir replikaya düşebilir. retries/until testi backend'ler oturana
+    # kadar bekletir → rapor kalıcı durumu yansıtır, yanlış alarm üretmez.
+    # Denemeler yalnız psql varken yapılır (yoksa görev atlanır, bekleme yok).
+    - name: PostgreSQL bağlantı testi — VIP:{{ pgbouncer_write_port }} üzerinden
+      # Parola stdin'den: betik metni 'sh -c' argümanıdır ve
+      # ps'te görünür; 'read' yerleşik komuttur, yeni süreç açmaz.
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          IFS= read -r PGPASSWORD; export PGPASSWORD
+          {{ _rapor_psql_bin }} -X -h {{ haproxy_vip }} -p {{ pgbouncer_write_port }} \
+            -U postgres -d postgres -t -A \
+            -c "SELECT inet_server_addr()::text || '|' || pg_is_in_recovery()::text;"
+        stdin: "{{ super_password }}"
+      environment:
+        PGCONNECT_TIMEOUT: "5"
+      delegate_to: "{{ _rapor_psql_dugum }}"
+      ignore_unreachable: true
+      register: _pg_test
+      retries: 10
+      delay: 5
+      # pg_is_in_recovery()::text 'false'/'true' döndürür ('f'/'t' DEĞİL —
+      # o, psql'in cast'siz boolean gösterimidir).
+      until: >-
+        _pg_test.rc | default(1) == 0 and
+        (_pg_test.stdout | default('') | trim).split('|') | last == 'false'
+      changed_when: false   # salt okunur sorgu
+      check_mode: false     # tek SELECT; kuru koşuda da sınanır
+      failed_when: false
+      no_log: true
+      when:
+        - _pg_psql_var.stat is defined
+        - _pg_psql_var.stat.exists | default(false)
+
+    # Rapor için sırsız özet (metin + HTML aynı sonucu gösterir).
+    - name: Sorgu sınaması sonucu (özet)
+      ansible.builtin.set_fact:
+        _pg_test_durum: >-
+          {{ 'ATLANDI' if (_pg_test is skipped or _pg_test.unreachable | default(false)
+                           or _pg_test.rc is not defined)
+             else ('BASARILI' if _pg_test.rc == 0 else 'BASARISIZ') }}
+        _pg_test_neden: >-
+          {{ (_rapor_psql_dugum ~ ' erişilemedi') if (_pg_psql_var.unreachable | default(false) or _pg_test.unreachable | default(false))
+             else ((_rapor_psql_bin ~ ' ' ~ _rapor_psql_dugum ~ ' üzerinde yok') if not (_pg_psql_var.stat.exists | default(false))
+             else ('rc=' ~ (_pg_test.rc | default('?')) ~ ' ' ~ (_pg_test.stderr | default('') | trim | regex_replace('\s+', ' ') | truncate(150, true, '...')))) }}
+        _pg_test_sunucu: "{{ (_pg_test.stdout | default('') | trim).split('|') | first }}"
+        # Etiket metin olarak tutulur: set_fact 'false'/'true' metnini mantıksal
+        # değere çevirir ("False" olur) ve karşılaştırma bozulurdu.
+        _pg_test_rol: "{{ _pg_rol_eslem.get(_pg_rec_ham, 'BELIRSIZ:' ~ _pg_rec_ham) }}"
+      vars:
+        _pg_rec_ham: "{{ (_pg_test.stdout | default('') | trim).split('|') | last | string | lower }}"
+        _pg_rol_eslem: {"false": "PRIMARY", "true": "REPLIKA"}
+
+    - name: VIP TCP testi — HAProxy yazma doğrudan (:{{ haproxy_write_port }})
+      ansible.builtin.wait_for:
+        host: "{{ haproxy_vip }}"
+        port: "{{ haproxy_write_port }}"
+        timeout: 10
+      delegate_to: "{{ _rapor_yoklama }}"   # izinli LB'den (controller kaynak listesinde değil)
+      ignore_unreachable: true   # LB erişilemezse rapor yine üretilir
+      register: _tcp_ha_write
+      failed_when: false
+
+    - name: VIP TCP testi — HAProxy okuma doğrudan (:{{ haproxy_read_port }})
+      ansible.builtin.wait_for:
+        host: "{{ haproxy_vip }}"
+        port: "{{ haproxy_read_port }}"
+        timeout: 10
+      delegate_to: "{{ _rapor_yoklama }}"   # izinli LB'den (controller kaynak listesinde değil)
+      ignore_unreachable: true   # LB erişilemezse rapor yine üretilir
+      register: _tcp_ha_read
+      failed_when: false
+
+    # RAPORLAMA KOŞUMU DÜŞÜRMEZ: rapor üretimi kurulumun
+    # sonucunu belirlemez; veri eksikse ya da şablon hata verirse koşum
+    # sürer ve neden tek satırda yazılır.
+    - name: HAProxy kurulum raporu (hata koşumu düşürmez)
+      block:
+        - name: Rapor zaman damgaları
+          ansible.builtin.set_fact:
+            _report_ts:      "{{ lookup('pipe', 'date \"+%Y-%m-%d %H:%M:%S\"') }}"
+            _report_ts_file: "{{ lookup('pipe', 'date \"+%Y-%m-%d-%H%M\"') }}"
+
+        - name: reports/ dizinini oluştur
+          ansible.builtin.file:
+            path: "{{ proje_rapor_dizin }}"
+            state: directory
+            mode: "0755"
+
+        - name: Raporu oluştur ve kaydet
+          ansible.builtin.copy:
+            dest: "{{ proje_rapor_dizin }}/haproxy-kurulum-{{ _report_ts_file }}.txt"
+            mode: "0644"
+            content: |
+              ╔══════════════════════════════════════════════════════════════════╗
+              ║         HAProxy + Keepalived + PgBouncer — KURULUM RAPORU      ║
+              ║         {{ _report_ts }}                                        ║
+              ╚══════════════════════════════════════════════════════════════════╝
+
+              ── ALTYAPI ────────────────────────────────────────────────────────
+              VIP           : {{ haproxy_vip }}/{{ haproxy_vip_prefix }}
+              {% for h in groups['haproxy'] %}
+              HAProxy-{{ '%02d' | format(loop.index) }}    : {{ hostvars[h].ansible_host }}
+              {% endfor %}
+              Patroni nodes :{% for n in patroni_nodes %} {{ n.ip }}({{ n.name }}){% endfor %}
+
+              ── HAProxy ────────────────────────────────────────────────────────
+              {% for h in groups['haproxy'] %}
+              {{ h }}: {{ hostvars[h]._svc_haproxy.status.ActiveState | upper }}  ({{ hostvars[h]._svc_haproxy.status.SubState }})
+              {% endfor %}
+              Stats : {{ 'https' if (infra_tls_enabled | bool) else 'http' }}://{{ haproxy_vip }}:{{ haproxy_stats_port }}/  → {% if _http_stats.status is defined and _http_stats.status == 200 %}ERİŞİLEBİLİR (HTTP 200){% else %}ERİŞİLEMİYOR{% endif %}
+
+              TLS   : {{ 'ETKİN (infra_ssl_tls=enable) — uçtan uca şifreli' if (infra_tls_enabled | bool) else 'KAPALI (infra_ssl_tls=disable) — düz metin' }}
+
+              ── Keepalived (VIP: {{ haproxy_vip }}) ────────────────────────────
+              {% for h in groups['haproxy'] %}
+              {{ h }}: {{ hostvars[h]._svc_keepalived.status.ActiveState | upper }}  — {{ hostvars[h]._vip_role.stdout }}
+              {% endfor %}
+
+              ── PgBouncer ──────────────────────────────────────────────────────
+              {% for h in groups['haproxy'] %}
+              {{ h }}:
+                Yazma  (:{{ pgbouncer_write_port }}) → {{ hostvars[h]._svc_pgbouncer.status.ActiveState | upper }}
+                Okuma  (:{{ pgbouncer_read_port }}) → {{ hostvars[h]._svc_pgbouncer_ro.status.ActiveState | upper }}
+              {% endfor %}
+
+              ── PostgreSQL Kümesi (Patroni /health) ────────────────────────────
+              {% if _patroni_converged | default(false) | bool %}
+              Yakınsama: TAMAM — tüm üyeler running/streaming, tek leader
+                         ({{ _patroni_converge_attempts | default(1) }}. denemede doğrulandı, kontrol aralığı 10 sn)
+              {% else %}
+              ⚠ UYARI: Patroni kümesi 10 dakika içinde YAKINSAMADI — aşağıdaki
+                       durumlar geçici olabilir. Kontrol: patronictl list
+              {% endif %}
+              {% for result in _patroni_api.results %}
+              {% if result.status is defined and result.status == 200 %}
+              {{ result.item.name }}: {{ result.json.role | upper }}  tl={{ result.json.get('timeline') | default('—', true) }}  state={{ result.json.get('state', '?') }}  repl={{ result.json.get('replication_state', '—') | default('—', true) }}
+              {% else %}
+              {{ result.item.name }}: ERİŞİLEMİYOR ({{ result.msg | default('timeout') }})
+              {% endif %}
+              {% endfor %}
+
+              ── HAProxy Backend Durumu ──────────────────────────────────────────
+              {{ hostvars[groups['haproxy'][0]]._haproxy_backends.stdout | default('  veri alınamadı') }}
+                Not: pg_primary'de sadece PRIMARY=UP (replica=DOWN beklenen)
+                     pg_replicas'da PRIMARY=DOWN (primary=DOWN beklenen)
+
+              ── Bağlantı Testleri ──────────────────────────────────────────────
+              PgBouncer:
+              VIP:{{ pgbouncer_write_port }} TCP (pgbouncer yazma)   : {% if _tcp_write.state is defined %}BAŞARILI{% else %}BAŞARISIZ — {{ _tcp_write.msg | default('') }}{% endif %}
+
+              VIP:{{ pgbouncer_read_port }} TCP (pgbouncer okuma)   : {% if _tcp_read.state is defined %}BAŞARILI{% else %}BAŞARISIZ — {{ _tcp_read.msg | default('') }}{% endif %}
+
+              HAProxy doğrudan:
+              VIP:{{ haproxy_write_port }} TCP (haproxy primary)  : {% if _tcp_ha_write.state is defined %}BAŞARILI{% else %}BAŞARISIZ — {{ _tcp_ha_write.msg | default('') }}{% endif %}
+
+              VIP:{{ haproxy_read_port }} TCP (haproxy replica)   : {% if _tcp_ha_read.state is defined %}BAŞARILI{% else %}BAŞARISIZ — {{ _tcp_ha_read.msg | default('') }}{% endif %}
+
+              PostgreSQL sorgu testi  : {% if _pg_test_durum | default('ATLANDI') == 'BASARILI' %}BAŞARILI ({{ _rapor_psql_dugum | default('?') }} üzerinden)
+                Sunucu   : {{ _pg_test_sunucu | default('?') }}
+                Recovery : {% if _pg_test_rol | default('') == 'PRIMARY' %}false (PRIMARY - doğru){% elif _pg_test_rol | default('') == 'REPLIKA' %}true (replica - HATA: yazma portu replikaya gidiyor!){% else %}belirsiz ({{ _pg_test_rol | default('') }}){% endif %}
+
+              {% elif _pg_test_durum | default('ATLANDI') == 'BASARISIZ' %}BAŞARISIZ ({{ _rapor_psql_dugum | default('?') }} üzerinden) - {{ _pg_test_neden | default('') }}
+              {% else %}ATLANDI - {{ _pg_test_neden | default('sınama koşmadı') }} (TCP testleri yukarıda){% endif %}
+
+              ── OOM Killer Koruması ─────────────────────────────────────────────
+              {% for h in groups['haproxy'] %}
+              {{ h }}:
+              {{ hostvars[h]._oom_summary.stdout }}
+                user.slice (cgroup):
+              {{ hostvars[h]._user_slice_summary.stdout }}
+              {% endfor %}
+
+              ══════════════════════════════════════════════════════════════════════
+               KURULUM SONRASI YAPILMASI ÖNERİLEN İŞLEMLER
+              ══════════════════════════════════════════════════════════════════════
+
+              [ VERİTABANI YÖNETİCİSİ ]
+
+              1. PostgreSQL kullanıcı parolalarını değiştirin:
+                   ALTER USER postgres   PASSWORD 'YeniGüçlüParola';
+                   ALTER USER replicator PASSWORD 'YeniGüçlüParola';
+                 Ansible Vault'u da güncelleyin (tek şifreli dosya):
+                   ansible-vault edit group_vars/all/vault.yml
+                   → vault_super_password ve vault_repl_password değerlerini değiştirin
+
+              2. Uygulama için ayrı PostgreSQL kullanıcısı oluşturun:
+                   CREATE USER appuser WITH PASSWORD 'AppParola' NOSUPERUSER;
+                   GRANT CONNECT ON DATABASE mydb TO appuser;
+                   GRANT USAGE ON SCHEMA public TO appuser;
+                 PgBouncer userlist'e ekleyin: /etc/pgbouncer/userlist.txt
+
+              3. Yedekleme stratejisi kurun (en az biri zorunlu):
+                 - pgBackRest : Artımlı yedek, PITR desteği (önerilir)
+                 - Barman     : Merkezi yedekleme yönetimi
+                 - pg_basebackup: Haftalık tam + WAL arşivleme (en basit)
+
+              4. pg_hba.conf'u uygulama subnet'ine kısıtlayın:
+                   patronictl -c /etc/patroni/patroni.yml edit-config
+                 postgresql.pg_hba içine sadece uygulama IP'lerini ekleyin.
+
+              5. Düzenli failover testi yapın:
+                   patronictl -c /etc/patroni/patroni.yml switchover pg-cluster
+                 Herhangi bir node için manuel test: patronictl list
+
+              [ SİSTEM YÖNETİCİSİ ]
+
+              6. Ansible Vault yapılandırılmıştır (.vault_pass — şablon varsayılanı DEĞİŞTİRİLMİŞ olmalı):
+                 Üretim için şifreli değerleri güncelleyin:
+                   ansible-vault edit group_vars/all/vault.yml
+                   → vault_super_password, vault_repl_password,
+                     vault_keepalived_auth_pass değerlerini değiştirin
+                 Vault şifresini değiştirmek için:
+                   echo 'YeniVaultParolasi' > .vault_pass && chmod 0400 .vault_pass
+                   ansible-vault rekey group_vars/all/vault.yml
+
+              7. HAProxy stats sayfasını şifreyle koruyun:
+                 haproxy.cfg → listen stats bloğuna ekleyin:
+                   stats auth admin:GüçlüParola
+
+              8. TLS/SSL durumu:
+              {% if infra_tls_enabled | bool %}
+                 ETKİN (infra_ssl_tls=enable) — HAProxy stats HTTPS, health-check
+                 check-ssl; PgBouncer client+server TLS; Keepalived https curl.
+                 Veri düzlemi (5432/5433) mode tcp pass-through: PG kendi TLS'ini
+                 uçtan uca yapar. İç CA: controller {{ tls_local_dir }}.
+              {% else %}
+                 KAPALI (infra_ssl_tls=disable). Etkinleştirmek için vars.yml →
+                 infra_ssl_tls: enable, sonra 01 ve 02'yi yeniden çalıştırın (tek
+                 anahtar; HAProxy/PgBouncer/Keepalived otomatik TLS'e geçer).
+              {% endif %}
+
+              9. Log rotasyonu ve merkezi log:
+                   /etc/logrotate.d/haproxy, /etc/logrotate.d/pgbouncer
+                 Kurumsal: rsyslog/fluentd → ELK/Graylog
+
+              10. İzleme ve alarm kurun:
+                  - Prometheus + postgres_exporter + haproxy_exporter
+                  - Alertmanager: replica lag > eşik, etcd quorum kaybı, VIP geçişi
+                  - patronictl list çıktısını cron ile izleyin
+
+              11. etcd snapshot yedeklemesi otomatik kurulur (--tags etcd, 04:00):
+                  Manuel yedek/doğrulama (Patroni node'larından birinde çalıştırın —
+                  etcd yalnızca cluster ağında dinler: 10.20.0.x:2379):
+                    etcdctl \
+                      --endpoints={{ etcd_scheme }}://{{ patroni_nodes[0].cluster_ip }}:2379 {{ etcdctl_tls_flags }} \
+                      snapshot save /backup/etcd-$(date +%F).db
+                    etcdctl snapshot info /backup/etcd-<tarih>.db --write-out=table
+                  etcd quorum kaybında bu snapshot'tan kurtarabilirsiniz.
+
+              12. Patroni TTL ve watchdog değerlerini ayarlayın:
+                  patroni.yml → bootstrap.dcs: ttl / loop_wait / retry_timeout
+                  Ağ gecikmesine göre conservative değerler kullanın.
+
+              ══════════════════════════════════════════════════════════════════════
+               AUTO-TUNE RAPORU — DONANIM BAZLI OTOMATİK PARAMETRE HESAPLAMA
+              ══════════════════════════════════════════════════════════════════════
+
+              auto_tune_enabled={{ auto_tune_enabled | default(true) }}
+              Not: Kapatmak için vars.yml → auto_tune_enabled: false
+              {% for h in groups['haproxy'] %}
+              {{ hostvars[h]._auto_tune_report | default('  (auto_tune çalışmadı — always tag ile tekrar çalıştırın)') }}
+              {% endfor %}
+
+              ══════════════════════════════════════════════════════════════════════
+               İLAVE SERVİS KAYNAK LİMİTLENDİRMESİ
+               (Monitoring / Güvenlik / Yedekleme ve diğer servisler)
+              ══════════════════════════════════════════════════════════════════════
+
+              Bu sunucular kritik HA altyapısıdır. Sisteme ekleyeceğiniz HER yeni
+              servis için CPU, bellek, disk I/O ve ağ limiti belirlemeniz gerekir.
+              Aksi takdirde yeni bir servis anlık spike ile HA servislerini etkileyebilir.
+
+              ── Şablon: /etc/systemd/system/<servis>.service.d/limits.conf ────────
+
+              [Service]
+              # CPU: 50% = 0.5 çekirdek, 100% = 1 çekirdek, 200% = 2 çekirdek
+              CPUQuota=50%
+
+              # Bellek: hard limit — aşılırsa servis OOM kill edilir
+              MemoryMax=1024M
+              # Soft limit — aşılınca throttle edilir ama öldürülmez
+              MemoryHigh=768M
+              # Swap kullanımını engelle
+              MemorySwapMax=0
+
+              # OOM önceliği: -1000=asla öldürme, 0=normal, 1000=ilk öldür
+              OOMScoreAdjust=900
+
+              # Disk I/O (cihaz adını uygun şekilde değiştirin)
+              IOReadBandwidthMax=/dev/sda 100M    # maksimum 50 MB/s okuma
+              IOWriteBandwidthMax=/dev/sda 100M   # maksimum 20 MB/s yazma
+              IOWeight=10                         # ağırlık: 1-10000 (varsayılan=100)
+
+              # CPU scheduler önceliği: nice değeri (19=en düşük, -20=en yüksek)
+              Nice=10
+              # IO scheduler sınıfı: 3=idle (sistem boşken disk kullanır)
+              IOSchedulingClass=3
+              IOSchedulingPriority=7
+
+              Uygula:
+                systemctl daemon-reload
+                systemctl restart <servis>
+
+              ── Örnek Servis Limitleri ──────────────────────────────────────────
+
+              [ Prometheus node_exporter — İzleme ]
+              CPUQuota=20%
+              MemoryMax=128M
+              OOMScoreAdjust=800
+              Nice=15
+
+              [ pgBackRest / Barman — Yedekleme ]
+              CPUQuota=50%          # Yedekleme sırasında max 0.5 çekirdek
+              MemoryMax=2G
+              IOReadBandwidthMax=/dev/sda 100M
+              IOWriteBandwidthMax=/dev/sda 50M
+              IOSchedulingClass=3   # Idle IO — disk baskısı yaratmaz
+              Nice=19               # CPU önceliği: en düşük
+
+              [ Fail2ban — Güvenlik ]
+              CPUQuota=10%
+              MemoryMax=128M
+              OOMScoreAdjust=900
+
+              [ Logstash / Fluentd — Log iletimi ]
+              CPUQuota=100%
+              MemoryMax=1G
+              MemoryHigh=1024M
+              OOMScoreAdjust=700
+              IOSchedulingClass=3
+
+              ── Ağ Bant Genişliği Kısıtlama (tc ile) ────────────────────────────
+
+              Systemd ağ bant genişliğini doğrudan kısıtlamaz.
+              tc (traffic control) ile kısıtlayın:
+
+              # Servis başlatıldığında çalıştır (ExecStartPost):
+              ExecStartPost=/sbin/tc qdisc add dev eth0 root handle 1: htb default 10
+              ExecStartPost=/sbin/tc class add dev eth0 parent 1: classid 1:10 htb rate 50mbit ceil 100mbit
+
+              # Veya basit sabit limit:
+              ExecStartPost=/sbin/tc qdisc add dev eth0 root tbf rate 50mbit burst 32kbit latency 400ms
+              ExecStopPost=/sbin/tc qdisc del dev eth0 root
+
+              ── SSH Kullanıcı Kaynak Limitleri (KATMANLI, kullanıcı-başına) ─────
+
+              Mimari (cgroup v2):
+                user.slice               → TOPLAM güvenlik ağı (per-user'dan BÜYÜK)
+                ├─ user-0.slice          → ROOT: muaf (90-root-exempt.conf)
+                └─ user-<UID>.slice      → HER KULLANICI: user-.slice.d ŞABLONU
+                                           (LDAP/SSSD yüksek UID'ler dahil, otomatik)
+
+              KULLANICI-BAŞINA (asıl izolasyon — komşuyu ETKİLEYEMEZ):
+                user_slice_user_cpu_quota  : "100%"  → kişi başı en fazla 1 çekirdek
+                user_slice_user_memory_max : ""      → otomatik: RAM≤4G→768M, >4G→1G (hard)
+                user_slice_user_memory_high: ""      → otomatik: RAM≤4G→512M, >4G→768M (soft)
+                user_slice_user_tasks_max  : 256     → fork bomb burada durur (PAM nproc=256 hizalı)
+
+              TOPLAM (güvenlik ağı — root'a her senaryoda headroom kalır):
+                user_slice_cpu_quota    : "200%"   → per-user 100%'ün 2 katı
+                user_slice_cpu_weight   : 10       → system.slice(=100) rekabetinde HA öncelikli
+                user_slice_memory_max   : ""       → otomatik: RAM≤4G→1536M, >4G→3G
+                user_slice_tasks_max    : 32768
+                (Toplama MemoryHigh KONMAZ: parent soft-limit throttle'ı root dahil
+                 herkesi yavaşlatır — soft limit yalnızca kullanıcı-başınadır)
+
+              ROOT: user-0.slice muaf — bir kullanıcı limitini doldursa da root
+                SSH ve yönetim işlemleri etkilenmez.
+
+              Non-root SSH OOM skoru : 500 (PAM hook — toplam dolarsa önce onlar ölür)
+              Servis OOM skoru       : -1000 → OOM Killer asla seçmez
+
+              Kullanıcının kendi durumunu görüntüle (limitler status'ta görünür):
+                systemctl status user-$(id -u).slice     → Memory (high/max), Tasks
+                systemd-cgtop                            → canlı slice tüketimi
+
+              Özel limit ile yeniden uygula (örnek: kişi başı 2G / 2 çekirdek):
+                # inventory/group_vars/all/vars.yml veya envantere ekle:
+                user_slice_user_memory_max: "2G"
+                user_slice_user_cpu_quota: "200%"
+                user_slice_memory_max: "6G"        # toplamı da büyüt (KURAL: toplam > per-user)
+                # Sonra:
+                ansible-playbook playbooks/02-haproxy.yml --tags limits
+
+              Belirli BİR kullanıcıya farklı limit (şablonu ezmek için 90- öneki):
+                mkdir -p /etc/systemd/system/user-1001.slice.d/
+                cat > /etc/systemd/system/user-1001.slice.d/90-ozel.conf <<'EOF'
+                [Slice]
+                CPUQuota=50%
+                MemoryMax=1536M
+                EOF
+                systemctl daemon-reload
+
+              ══════════════════════════════════════════════════════════════════════
+              TXT : {{ proje_rapor_dizin }}/haproxy-kurulum-{{ _report_ts_file }}.txt
+              HTML: {{ proje_rapor_dizin }}/haproxy-kurulum-{{ _report_ts_file }}.html
+              ══════════════════════════════════════════════════════════════════════
+
+          register: _report_file
+
+        - name: HTML raporu oluştur
+          ansible.builtin.template:
+            src: "{{ proje_kok }}/templates/haproxy-install-report.html.j2"
+            dest: "{{ proje_rapor_dizin }}/haproxy-kurulum-{{ _report_ts_file }}.html"
+            mode: "0644"
+
+        - name: Raporları ilk patroni düğümüne yayınla
+          ansible.builtin.include_role:
+            name: rapor_yayin
+          vars:
+            rapor_yayin_dosyalar:
+              - "{{ proje_rapor_dizin }}/haproxy-kurulum-{{ _report_ts_file }}.txt"
+              - "{{ proje_rapor_dizin }}/haproxy-kurulum-{{ _report_ts_file }}.html"
+
+        - name: Rapor yolları
+          ansible.builtin.debug:
+            msg:
+              - "TXT : {{ proje_rapor_dizin }}/haproxy-kurulum-{{ _report_ts_file }}.txt"
+              - "HTML: {{ proje_rapor_dizin }}/haproxy-kurulum-{{ _report_ts_file }}.html"
+      rescue:
+        - name: "SORUN — rapor üretilemedi (koşum etkilenmedi)"
+          ansible.builtin.debug:
+            msg: >-
+              SORUN: HAProxy kurulum raporu üretilemedi. Kurulumun kendisi bundan ETKİLENMEZ; düğüm durumu PLAY RECAP ve servis kontrolleriyle değerlendirilmelidir.
+              Ayrıntı: {{ ansible_failed_result.msg | default('neden bilinmiyor') | truncate(200) }}
+
+# Bu playbook /etc ya da /usr altını değiştirir; gece AIDE taraması
+# tabanı bu işarete göre ek okuma yapmadan günceller (playbooks/ortak/aide-onay-isareti.yml).
+- name: AIDE onaylı değişiklik işareti
+  ansible.builtin.import_playbook: ortak/aide-onay-isareti.yml
+  vars:
+    aide_onay_hedef: haproxy
+    aide_onay_kaynak: 02-haproxy

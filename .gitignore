@@ -1,0 +1,22 @@
+# Vault parolası — ASLA depoya girmez / never commit
+.vault_pass
+*.pass
+
+# Çalışma zamanı çıktıları / runtime output
+reports/
+logs/
+tmp/
+*.retry
+
+# Controller tarafı PKI (CA + üretilen sertifikalar) — yalnız kök dizindeki tls/
+# ('/' ile sabitlendi; roles/tls/ rolü YANLIŞLIKLA dışlanmasın diye).
+/tls/
+*.key
+*.pem
+*.csr
+
+# Python / editör / işletim sistemi
+*.pyc
+__pycache__/
+.DS_Store
+.ansible/

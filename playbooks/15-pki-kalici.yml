@@ -1,0 +1,170 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  15-pki-kalici.yml — İç CA'yı KALICI hâle getir (vault'a taşı)
+#
+#  SORUN: iç CA yalnız controller'daki tls/
+#  dizininde duruyordu ve tls/ .gitignore'da. AWX'te controller geçici
+#  EE konteyneridir → her koşu YENİ CA üretiyordu. Sonuçları:
+#   • kısmi koşumda düğümlerde KARIŞIK CA → "tls: unknown certificate
+#     authority",
+#   • canlı sertifikaları imzalayan CA hiçbir yerde saklanmıyor → sonradan
+#     düğüm eklemek için tüm PKI'yı döndürmek gerekiyor,
+#   • her koşuda gereksiz PKI dönüşü.
+#
+#  ÇÖZÜM: CA özel anahtarı ansible-vault ile ŞİFRELENİP depoda tutulur
+#  (satır-içi vault deseni — projede zaten kullanılıyor). Böylece CLI ve
+#  AWX AYNI CA'yı kullanır; ansible-core yeten her ortamda çalışır.
+#
+#  Kullanım:
+#    ansible-playbook playbooks/15-pki-kalici.yml
+#      → tls/ca.key varsa onu KALICILAŞTIRIR (canlı küme etkilenmez)
+#      → yoksa yeni CA üretip kalıcılaştırır
+#    ansible-playbook playbooks/15-pki-kalici.yml -e pki_zorla=true
+#      → vault'ta CA varken bile üzerine yazar (DİKKAT: PKI döner)
+#
+#  Sonrasında: vault.yml commit edilir. .vault_pass / AWX vault
+#  credential'ı olan herkes aynı CA ile sertifika üretebilir.
+# =====================================================================
+
+- name: İç CA'yı kalıcı hâle getir (vault)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    # Kullanılan envanterin vault dosyası (birden çok küme/envanter
+    # aynı depodan koşulur; sabit yol başka kümenin CA'sını ezerdi).
+    # Envanter CA'yı ayrı dosyada tutuyorsa pki_vault_dosya ile verilir.
+    _vault_dosya: "{{ pki_vault_dosya | default(inventory_dir ~ '/group_vars/all/vault.yml') }}"
+  tasks:
+    - name: Vault dosyasında CA zaten var mı?
+      ansible.builtin.shell: |
+        set -o pipefail
+        grep -c "^vault_tls_ca_key:" "{{ _vault_dosya }}" 2>/dev/null || true
+      register: _ca_var
+      changed_when: false
+
+    - name: "CA zaten kalıcı — çıkılıyor"
+      ansible.builtin.fail:
+        msg: >-
+          vault.yml içinde 'vault_tls_ca_key' ZATEN VAR. Üzerine yazmak tüm
+          PKI'yı döndürür (her düğümün sertifikası yenilenir ve servisler
+          yeniden başlatılmalıdır). Gerçekten istiyorsanız:
+          -e pki_zorla=true
+      when:
+        - (_ca_var.stdout | trim | int) > 0
+        - not (pki_zorla | default(false) | bool)
+
+    - name: TLS çalışma dizini
+      ansible.builtin.file:
+        path: "{{ tls_local_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Mevcut CA dosyaları var mı?
+      ansible.builtin.stat:
+        path: "{{ tls_local_dir }}/{{ item }}"
+      loop: [ca.key, ca.crt]
+      register: _ca_dosya
+
+    - name: "Kaynak: mevcut CA mı yeni CA mı"
+      ansible.builtin.set_fact:
+        _ca_mevcut: "{{ (_ca_dosya.results | selectattr('stat.exists') | list | length) == 2 }}"
+
+    # ── Yeni CA (yalnız mevcut yoksa) ────────────────────────────────
+    - name: Yeni CA üret (mevcut yoksa)
+      when: not _ca_mevcut
+      block:
+        - name: CA özel anahtarı (ECDSA secp384r1)
+          community.crypto.openssl_privatekey:
+            path: "{{ tls_local_dir }}/ca.key"
+            type: ECC
+            curve: secp384r1
+            mode: "0600"
+
+        - name: CA CSR
+          community.crypto.openssl_csr:
+            path: "{{ tls_local_dir }}/ca.csr"
+            privatekey_path: "{{ tls_local_dir }}/ca.key"
+            common_name: "{{ tls_ca_common_name }}"
+            basic_constraints: ["CA:TRUE"]
+            basic_constraints_critical: true
+            key_usage: ["keyCertSign", "cRLSign", "digitalSignature"]
+            key_usage_critical: true
+            mode: "0644"
+
+        - name: CA sertifikası (self-signed kök)
+          community.crypto.x509_certificate:
+            path: "{{ tls_local_dir }}/ca.crt"
+            privatekey_path: "{{ tls_local_dir }}/ca.key"
+            csr_path: "{{ tls_local_dir }}/ca.csr"
+            provider: selfsigned
+            selfsigned_not_after: "+{{ tls_ca_valid_days | default(3650) }}d"
+            mode: "0644"
+
+    # ── Vault'a aktar ────────────────────────────────────────────────
+    # ÖN KONTROL (no_log YOK): vault parolası erişilebilir mi? Asıl şifreleme
+    # görevi no_log ile korunduğu için hatası görünmez — bu görev sorunu
+    # AÇIK mesajla yakalar (chdir olmadan 'tools/vault-pass.sh'
+    # göreli yolu çözülemiyordu ve hata no_log altında kayboldu).
+    - name: "Ön kontrol: ansible-vault kullanılabilir mi?"
+      ansible.builtin.command:
+        cmd: ansible-vault encrypt_string --stdin-name _pki_on_kontrol
+        stdin: "kontrol"
+        chdir: "{{ proje_kok }}"
+      register: _vault_on
+      changed_when: false
+      failed_when: _vault_on.rc != 0
+
+    - name: CA anahtarını vault ile şifrele
+      ansible.builtin.command:
+        cmd: ansible-vault encrypt_string --stdin-name vault_tls_ca_key
+        stdin: "{{ lookup('file', tls_local_dir ~ '/ca.key') }}"
+        chdir: "{{ proje_kok }}"
+      register: _ca_sifreli
+      changed_when: true
+      no_log: true
+
+    - name: Eski CA girdilerini vault.yml'den temizle (pki_zorla)
+      ansible.builtin.shell: |
+        set -o pipefail
+        python3 - "{{ _vault_dosya }}" <<'PYEOF'
+        import io, re, sys
+        p = sys.argv[1]
+        s = io.open(p, encoding='utf-8').read()
+        s = re.sub(r'\n# ── İç PKI.*?(?=\n[a-zA-Z_]|\Z)', '', s, flags=re.S)
+        s = re.sub(r'\nvault_tls_ca_key: !vault \|\n(?:\s+.*\n)+', '\n', s)
+        s = re.sub(r'\ntls_ca_crt: \|\n(?:\s+.*\n)+', '\n', s)
+        io.open(p, 'w', encoding='utf-8').write(s.rstrip('\n') + '\n')
+        PYEOF
+      changed_when: true
+      when: (_ca_var.stdout | trim | int) > 0
+
+    - name: "CA'yı vault.yml'e yaz (anahtar şifreli, sertifika açık)"
+      ansible.builtin.blockinfile:
+        path: "{{ _vault_dosya }}"
+        marker: "# {mark} İÇ PKI — 15-pki-kalici.yml tarafından yönetilir"
+        block: |
+          # ── İç PKI ─────────────────────────────────────────────────
+          # CA özel anahtarı ŞİFRELİ, CA sertifikası AÇIK (zaten geneldir).
+          # Amaç: CLI ve AWX AYNI CA'yı kullansın. Controller (ya da EE)
+          # geçici olsa bile PKI kimliği depoda taşınır.
+          # Yenileme: ansible-playbook playbooks/15-pki-kalici.yml -e pki_zorla=true
+          {{ _ca_sifreli.stdout }}
+          tls_ca_crt: |
+            {{ lookup('file', tls_local_dir ~ '/ca.crt') | indent(2) }}
+      no_log: true
+
+    - name: Doğrula — vault.yml hâlâ geçerli YAML mi?
+      ansible.builtin.command: >-
+        ansible-inventory -i {{ proje_kok }}/inventory/infra.yml --list --limit localhost
+      register: _dogrula
+      changed_when: false
+
+    - name: "PKI kalıcı"
+      ansible.builtin.debug:
+        msg:
+          - "CA kaynağı : {{ 'mevcut tls/ca.key kalıcılaştırıldı (canlı küme ETKİLENMEZ)' if _ca_mevcut else 'yeni CA üretildi' }}"
+          - "Yazıldı    : inventory/group_vars/all/vault.yml (vault_tls_ca_key + tls_ca_crt)"
+          - "ŞİMDİ      : vault.yml dosyasını COMMIT EDİN — CLI ve AWX bundan sonra aynı CA'yı kullanır."

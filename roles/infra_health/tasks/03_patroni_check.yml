@@ -1,0 +1,242 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# ── Patroni servis durumu ─────────────────────────────────────────────
+- name: Patroni servis durumu
+  ansible.builtin.shell: |
+    set -o pipefail
+    state=$(systemctl is-active patroni 2>/dev/null || echo "not-installed")
+    enabled=$(systemctl is-enabled patroni 2>/dev/null || echo "not-installed")
+    pid=$(systemctl show -p MainPID patroni 2>/dev/null | cut -d= -f2)
+    since=$(systemctl show -p ActiveEnterTimestamp patroni 2>/dev/null | cut -d= -f2)
+    echo "state=$state enabled=$enabled pid=$pid since=$since"
+  register: _patroni_svc
+  changed_when: false
+
+# ── Patroni küme listesi ─────────────────────────────────────────────
+- name: patronictl list (tablo formatı)
+  ansible.builtin.shell: |
+    patronictl -c {{ health_patroni_config }} list 2>/dev/null \
+      || echo "patronictl-error"
+  register: _patroni_list
+  changed_when: false
+  ignore_errors: true
+
+- name: patronictl list (JSON formatı — ayrıştırma için)
+  ansible.builtin.shell: |
+    patronictl -c {{ health_patroni_config }} list --format=json 2>/dev/null \
+      || echo "[]"
+  register: _patroni_list_json
+  changed_when: false
+  ignore_errors: true
+
+# ── Patroni REST API ─────────────────────────────────────────────────
+- name: Patroni REST API — /health
+  ansible.builtin.uri:
+    url: "{{ health_rest_scheme }}://{{ ansible_default_ipv4.address }}:{{ health_patroni_rest_port }}/health"
+    method: GET
+    timeout: 5
+    status_code: [200, 503]
+    return_content: true
+    ca_path: "{{ (tls_dir_patroni ~ '/ca.crt') if (infra_tls_enabled | bool) else omit }}"
+  register: _patroni_api_health
+  ignore_errors: true
+  no_log: false
+
+- name: Patroni REST API — /cluster
+  ansible.builtin.uri:
+    url: "{{ health_rest_scheme }}://{{ ansible_default_ipv4.address }}:{{ health_patroni_rest_port }}/cluster"
+    method: GET
+    timeout: 5
+    return_content: true
+    ca_path: "{{ (tls_dir_patroni ~ '/ca.crt') if (infra_tls_enabled | bool) else omit }}"
+  register: _patroni_api_cluster
+  ignore_errors: true
+
+- name: Patroni REST API — /config
+  ansible.builtin.uri:
+    url: "{{ health_rest_scheme }}://{{ ansible_default_ipv4.address }}:{{ health_patroni_rest_port }}/config"
+    method: GET
+    timeout: 5
+    return_content: true
+    ca_path: "{{ (tls_dir_patroni ~ '/ca.crt') if (infra_tls_enabled | bool) else omit }}"
+  register: _patroni_api_config
+  ignore_errors: true
+
+# ── Patroni log analizi ───────────────────────────────────────────────
+- name: Patroni hata ve uyarı logları (son {{ health_since_hours }} saat)
+  ansible.builtin.shell: |
+    journalctl -u patroni --since "{{ health_since_hours }} hours ago" \
+      --no-pager -p warning -n {{ health_log_lines }} 2>/dev/null \
+      || echo "journalctl-error"
+  register: _patroni_errors
+  changed_when: false
+  ignore_errors: true
+
+- name: Patroni lider değişimleri / failover (son {{ health_since_hours }} saat)
+  ansible.builtin.shell: |
+    _n={{ health_log_lines }}
+    result=$(journalctl -u patroni --since "{{ health_since_hours }} hours ago" \
+      --no-pager -n "$_n" \
+      -g "demote|promote|failover|new leader|becoming|acquiring|released|following" 2>/dev/null \
+      | grep -v "no action\|^-- ")
+    if [ -z "$result" ]; then
+      result=$(grep -iE 'demote|promote|failover|new leader|becoming' \
+        /var/log/patroni*.log 2>/dev/null | tail -"$_n")
+    fi
+    if [ -z "$result" ]; then echo "no-failover-events"; else echo "$result"; fi
+  register: _patroni_failover
+  changed_when: false
+  ignore_errors: true
+
+- name: Patroni son 10 journal kaydı
+  ansible.builtin.shell: |
+    journalctl -u patroni --no-pager -n 20 2>/dev/null || echo "no-journal"
+  register: _patroni_recent
+  changed_when: false
+  ignore_errors: true
+
+# ── Timeline ve geçmiş ────────────────────────────────────────────────
+- name: Patroni timeline geçmişi
+  ansible.builtin.shell: |
+    patronictl -c {{ health_patroni_config }} history 2>/dev/null \
+      || echo "no-history"
+  register: _patroni_history
+  changed_when: false
+  ignore_errors: true
+
+# ── etcd bağlantısı ───────────────────────────────────────────────────
+- name: etcd servis durumu
+  ansible.builtin.shell: |
+    state=$(systemctl is-active etcd 2>/dev/null || echo "not-installed")
+    echo "state=$state"
+    etcdctl endpoint health \
+      --endpoints={{ etcd_scheme }}://127.0.0.1:2379 {{ etcdctl_tls_flags }} 2>/dev/null \
+      || echo "etcd-health-check-skipped"
+  register: _etcd_status
+  changed_when: false
+  ignore_errors: true
+
+# =====================================================================
+#  Doğrulama katalogu v2 ek kontrolleri (PAT-05/06, ETCD-03/04/06)
+# =====================================================================
+
+# PAT-05: yanlışlıkla açık kalan pause modu otomatik failover'ı sessizce
+# kapatır — bakım dışında pause olmamalı (patronictl resume).
+- name: Patroni pause modu kontrolü
+  ansible.builtin.shell: |
+    set -o pipefail
+    CFG=$(patronictl -c /etc/patroni/patroni.yml show-config 2>/dev/null)
+    if [ -z "$CFG" ]; then echo "patronictl-not-accessible"; exit 0; fi
+    if echo "$CFG" | grep -qE '^pause:[[:space:]]*true'; then
+      echo "pause=true"
+    else
+      echo "pause=false"
+    fi
+  register: _patroni_pause
+  changed_when: false
+  ignore_errors: true
+
+# PAT-06: watchdog cihazı (softdog) — fencing güvencesi. Cihaz yoksa
+# Patroni watchdog'suz çalışır → split-brain koruması zayıflar.
+- name: Watchdog cihazı ve Patroni watchdog kullanımı
+  ansible.builtin.shell: |
+    set -o pipefail
+    DEV=$([ -c /dev/watchdog ] && echo present || echo missing)
+    MOD=$(lsmod | awk '$1=="softdog"{print "loaded"}' | head -1)
+    USE=$(journalctl -u patroni --since '24 hours ago' 2>/dev/null \
+          | grep -ci 'watchdog' || true)
+    echo "device=$DEV|softdog=${MOD:-not-loaded}|patroni_watchdog_log_24h=$USE"
+  register: _watchdog_state
+  changed_when: false
+  ignore_errors: true
+
+# PAT-07 / TIME-04: OLAY İMZASI bileşik kontrolü. Saat/gözcü kaynaklı
+# lider kaybının belirtileri tek tek değil BİRLİKTE aranır:
+#   • gözcü etkin + chrony hiç eşitlenmemiş (RefID 00000000) = KRİTİK
+#   • loop_wait + 2×retry_timeout <= ttl kuralı
+#   • gözcü süresi çapraz doğrulaması: günlükteki "activated with N second
+#     timeout" değeri ttl - safety_margin (5) ile aynı olmalı
+- name: Saat/gözcü olay imzası (ttl kuralı + senkron + gözcü çapraz)
+  ansible.builtin.shell: |
+    set -o pipefail
+    CFG=$(timeout 15 patronictl -c /etc/patroni/patroni.yml show-config 2>/dev/null)
+    TTL=$(printf '%s\n' "$CFG" | awk '/^ttl:/{print $2}' | head -1)
+    LW=$(printf '%s\n' "$CFG"  | awk '/^loop_wait:/{print $2}' | head -1)
+    RT=$(printf '%s\n' "$CFG"  | awk '/^retry_timeout:/{print $2}' | head -1)
+    KURAL=bilinmiyor
+    if [ -n "$TTL" ] && [ -n "$LW" ] && [ -n "$RT" ]; then
+      if [ $(( LW + 2 * RT )) -le "$TTL" ]; then KURAL=OK; else KURAL=IHLAL; fi
+    fi
+    # Pencere = CALISAN Patroni surecinin baslangici: aranan satir servis
+    # acilisinda yazilir ve YURURLUKTEKI gozcu suresini verir. Tum
+    # journal taramasi 1 GB boyutta ~19 sn suruyordu; bu pencere ile
+    # ~0,02 sn (olculdu) ve anlamsal olarak da dogrudur.
+    # (Kabuk blogu icinde kesme isareti KULLANILMAZ — ansible-lint
+    #  argüman ayristiricisi tek tirnak sayisini dengesiz gorur.)
+    BAS=$(systemctl show patroni -p ActiveEnterTimestamp --value 2>/dev/null)
+    WDLOG=""
+    if [ -n "$BAS" ]; then
+      WDLOG=$(journalctl -u patroni --no-pager --since "$BAS" -o cat \
+              -g 'Software Watchdog activated with' 2>/dev/null \
+              | tail -1 | grep -o '[0-9]\+ second' | grep -o '[0-9]\+' | head -1)
+    fi
+    BEKL=""
+    [ -n "$TTL" ] && BEKL=$(( TTL - 5 ))
+    # Gozcu aktivasyon satiri YALNIZ liderde yazilir (Patroni, kilidi
+    # aldiginda watchdog aygitini acar) — yedekte satirin olmamasi normaldir ve
+    # "bilinmiyor" degil "uygulanmaz" olarak raporlanir.
+    REC=$(timeout 10 su - postgres -c "psql -Atqc 'select pg_is_in_recovery()'" 2>/dev/null) || REC=""
+    ROL=bilinmiyor
+    case "$REC" in f) ROL=lider ;; t) ROL=yedek ;; esac
+    CAPRAZ=bilinmiyor
+    if [ -n "$WDLOG" ] && [ -n "$BEKL" ]; then
+      if [ "$WDLOG" -eq "$BEKL" ]; then CAPRAZ=OK; else CAPRAZ=SAPMA; fi
+    elif [ "$ROL" = "yedek" ]; then
+      CAPRAZ=uygulanmaz-yedek
+    fi
+    REFID=$(chronyc tracking 2>/dev/null | awk -F': ' '/Reference ID/{print $2}' | awk '{print $1}')
+    LEAP=$(chronyc tracking 2>/dev/null | awk -F': ' '/Leap status/{print $2}')
+    SENKRON=hayir
+    if [ -n "$REFID" ] && [ "$REFID" != "00000000" ] && [ "$LEAP" = "Normal" ]; then SENKRON=evet; fi
+    GOZCU=hayir
+    if [ -c /dev/watchdog ] && [ -n "$WDLOG" ]; then GOZCU=evet; fi
+    IMZA=temiz
+    if [ "$GOZCU" = "evet" ] && [ "$SENKRON" != "evet" ]; then IMZA=KRITIK; fi
+    if [ "$KURAL" = "IHLAL" ] || [ "$CAPRAZ" = "SAPMA" ]; then
+      [ "$IMZA" = "temiz" ] && IMZA=SAPMA
+    fi
+    echo "rol=${ROL}|ttl=${TTL:-?}|loop_wait=${LW:-?}|retry=${RT:-?}|kural=${KURAL}|gozcu_log=${WDLOG:-?}|beklenen=${BEKL:-?}|capraz=${CAPRAZ}|refid=${REFID:-?}|senkron=${SENKRON}|gozcu=${GOZCU}|IMZA=${IMZA}"
+  register: _clock_guard
+  changed_when: false
+  ignore_errors: true
+
+# ETCD-03/04: alarm listesi (özellikle NOSPACE) + DB boyutu / 2GB kota oranı.
+# NOSPACE = etcd yazma-kapalı → küme çapında kesinti (defrag + disarm).
+- name: etcd alarm listesi ve DB boyutu
+  ansible.builtin.shell: |
+    set -o pipefail
+    ALARMS=$(etcdctl --endpoints={{ etcd_scheme }}://127.0.0.1:2379 \
+      {{ etcdctl_tls_flags }} alarm list 2>/dev/null)
+    DBSIZE=$(etcdctl --endpoints={{ etcd_scheme }}://127.0.0.1:2379 \
+      {{ etcdctl_tls_flags }} endpoint status --write-out=json 2>/dev/null \
+      | grep -o '"dbSize":[0-9]*' | cut -d: -f2)
+    QUOTA=2147483648
+    PCT=$([ -n "$DBSIZE" ] && echo $(( DBSIZE * 100 / QUOTA )) || echo "?")
+    echo "alarms=${ALARMS:-none}|db_size_bytes=${DBSIZE:-?}|quota_pct=${PCT}"
+  register: _etcd_alarms
+  changed_when: false
+  ignore_errors: true
+
+# ETCD-06: DCS'in kendi yedeği — son snapshot 24 saatten eski olmamalı
+# (etcd rolündeki günlük 04:00 cron'u üretir).
+- name: etcd snapshot tazeliği (/backup)
+  ansible.builtin.shell: |
+    set -o pipefail
+    LAST=$(ls -t /backup/etcd-*.db 2>/dev/null | head -1)
+    if [ -z "$LAST" ]; then echo "no-snapshot-found"; exit 0; fi
+    AGE_H=$(( ($(date +%s) - $(stat -c %Y "$LAST")) / 3600 ))
+    echo "last=$LAST|age_hours=$AGE_H"
+  register: _etcd_snap
+  changed_when: false
+  ignore_errors: true

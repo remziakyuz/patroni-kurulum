@@ -1,0 +1,21 @@
+module my-haproxy 1.1;
+
+require {
+    type init_t;
+    type haproxy_t;
+    type var_log_t;
+    class process2 nnp_transition;
+    class sock_file write;
+}
+
+# NoNewPrivileges=true (systemd drop-in'den) bir servis başlatıldığında
+# systemd (init_t), hedef servis SELinux tipine (haproxy_t) "nnp_transition"
+# yapmalıdır. RHEL 9 varsayılan politikası bu geçişe örtük olarak izin verse
+# de "NoNewPrivileges" bayrağıyla birlikte explicit allow gerekir.
+# Bu kural olmadan: haproxy başlarken "cannot bind UNIX socket" hatası alınır.
+allow init_t haproxy_t:process2 nnp_transition;
+
+# haproxy chroot içinde (/var/lib/haproxy) syslog'a sendmsg() ile yazar.
+# Chroot içindeki /dev/log → /var/lib/haproxy/dev/log (var_log_t) soketidir.
+# AVC: haproxy_t → var_log_t:sock_file { write } (denied)
+allow haproxy_t var_log_t:sock_file write;

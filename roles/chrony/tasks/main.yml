@@ -1,0 +1,322 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  chrony — küme genelinde zaman senkronu (TEK doğruluk kaynağı) — v1.1
+#
+#  v1.0: chrony görevleri yalnız common (patroni düğümleri)
+#  içindeydi; LB düğümleri RHEL varsayılan 'pool 2.rhel.pool.ntp.org'
+#  ile kaldı ve bir LB düğümü HİÇ eşitlenemedi (Reference ID 00000000).
+#  Sahada görülen sonuç: eşitlenmemiş
+#  chrony + saat adımlaması → 4 lider düğüm gözcü tarafından sıfırlandı.
+#  Zaman senkronu ERİŞİLEBİLİRLİK ön koşuludur (ttl 20 → gözcü 15 sn);
+#  bu rol TÜM düğüm tiplerinde (patroni + haproxy + backup) çalışır.
+#
+#  Bu rolün güvenlik kapıları (v1.1):
+#   1) SAAT ADIMI GÜVENLİK KAPISI: chronyd'yi yeniden başlatmak büyük
+#      ofsette saati ADIMLAR. Gözcü yalnız LİDERDE kuruludur ve zaman
+#      aşımı ttl-safety_margin (=15 sn); Patroni uykuyu duvar saatiyle
+#      hesapladığından ≈10 sn'yi (15 − loop_wait − döngü) aşan GERİ adım
+#      lideri SIFIRLATIR.
+#      Restart/makestep öncesi rol tespit edilir, ofset 'chronyd -Q'
+#      ile ÖLÇÜLÜR (saat değişmez) ve lider + büyük/ölçülemeyen ofsette
+#      yeniden başlatma ATLANIR (yapılandırma yine de yazılır).
+#   2) TEK SAAT DÜZENLEYİCİ: saati yalnız chronyd düzenlemelidir. İkinci
+#      düzenleyici (systemd-timesyncd, ntpd, hipervizör guest-set-time,
+#      Centrify adclient) habersiz periyodik adımlama üretir — saha kök
+#      neden incelemesinde kaynak tam olarak buydu.
+#
+#  Davranış: ntp_servers kaynaklarına kısa poll (minpoll 0 / maxpoll 2 =
+#  1-4 sn) ile bağlanır; |offset| > eşik ise HER ZAMAN anında adımlar
+#  (makestep sınırsız) — 40-50 sn'lik hipervizör sıçraması dahil.
+# =====================================================================
+
+# minsources, kaynak sayısından büyükse chrony HİÇBİR ZAMAN eşitlenmez
+# (sessiz ölüm: waitsync düşer ama neden görünmez) → önce reddedilir.
+- name: "NTP kaynak sayısı ≥ minsources ({{ ntp_servers | length }} kaynak, minsources {{ ntp_minsources | default(1) }})"
+  ansible.builtin.assert:
+    that:
+      - ntp_servers | length >= 1
+      - (ntp_minsources | default(1) | int) >= 1
+      - (ntp_minsources | default(1) | int) <= (ntp_servers | length)
+    fail_msg: >-
+      ntp_minsources={{ ntp_minsources | default(1) }} ama ntp_servers {{ ntp_servers | length }}
+      kaynak içeriyor — chrony hiçbir zaman eşitlenemezdi. vars.yml'de düzeltin.
+    quiet: true
+
+- name: chrony kur
+  ansible.builtin.dnf:
+    name: chrony
+    state: present
+
+# ─── Tek saat düzenleyici ────────────────────────────────────────────
+# Önce TESPİT (bilgi kipi), sonra uygulanabilir olanları kapat.
+- name: "Saat düzenleyici envanteri (tek düzenleyici ilkesi)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    TSD=$(systemctl list-unit-files systemd-timesyncd.service --no-legend 2>/dev/null | awk '{print $2}')
+    TSD_AKTIF=$(systemctl is-active systemd-timesyncd 2>/dev/null || true)
+    NTPD=$(rpm -qa 'ntp' 'ntpsec' 'openntpd' 2>/dev/null | tr '\n' ',' | sed 's/,$//')
+    QGA=$(systemctl is-active qemu-guest-agent 2>/dev/null || true)
+    QGA_SETTIME=yok
+    if [ -f /etc/sysconfig/qemu-ga ]; then
+      if grep -q 'allow-rpcs=.*guest-set-time' /etc/sysconfig/qemu-ga; then
+        QGA_SETTIME=izinli
+      elif grep -q 'block-rpcs=.*guest-set-time' /etc/sysconfig/qemu-ga; then
+        QGA_SETTIME=engelli-blocklist
+      elif grep -q 'allow-rpcs=' /etc/sysconfig/qemu-ga; then
+        # İzin listesi var ama guest-set-time İÇİNDE DEĞİL → fiilen engelli
+        QGA_SETTIME=engelli-izinlistesi-disi
+      else
+        # Liste yok → qemu-ga TÜM RPC çağrılarına izin verir (guest-set-time dahil).
+        # Eski ad "tanimsiz" bu durumu güvenli gösteriyordu.
+        QGA_SETTIME=izinli-varsayilan
+      fi
+    fi
+    ADC=$(command -v adinfo >/dev/null 2>&1 && echo var || echo yok)
+    echo "timesyncd_unit=${TSD:-yok}|timesyncd_aktif=${TSD_AKTIF:-yok}|ntp_paketleri=${NTPD:-yok}|qemu_ga=${QGA:-yok}|qemu_ga_settime=${QGA_SETTIME}|adclient=${ADC}"
+  register: _saat_duzenleyici
+  changed_when: false
+  check_mode: false
+
+- name: "Saat düzenleyici durumu"
+  ansible.builtin.debug:
+    msg: "{{ _saat_duzenleyici.stdout }}"
+
+# systemd-timesyncd: RHEL 9'da varsayılan olarak KURULU DEĞİLDİR; birim
+# varsa maskelenir (kurulursa da etkinleşemez).
+- name: systemd-timesyncd maskele (ikinci NTP istemcisi)
+  ansible.builtin.systemd_service:
+    name: systemd-timesyncd
+    state: stopped
+    enabled: false
+    masked: true
+  when:
+    - chrony_single_regulator_enforce | bool
+    - chrony_mask_timesyncd | bool
+    - "'timesyncd_unit=yok' not in _saat_duzenleyici.stdout"
+
+# qemu-guest-agent 'guest-set-time' RPC'si hipervizörün misafir saatini
+# DOĞRUDAN adımlamasına izin verir (virsh domtime --sync; snapshot/
+# suspend-resume sonrası libvirt otomatik çağırır). chrony devre dışı
+# kalır, gözcü toleransı aşılabilir. RPC izin listesinden çıkarılır;
+# 'guest-get-time' (salt okuma) korunur.
+- name: "qemu-ga — guest-set-time RPC'sini izin listesinden çıkar"
+  ansible.builtin.replace:
+    path: /etc/sysconfig/qemu-ga
+    regexp: ',guest-set-time(?=[,"])'
+    replace: ''
+  when:
+    - chrony_single_regulator_enforce | bool
+    - chrony_block_qemu_ga_settime | default(true) | bool
+    - "'qemu_ga_settime=izinli' in _saat_duzenleyici.stdout"
+  notify: restart qemu-guest-agent
+
+# Liste yokken otomatik düzeltme YAPILMAZ: FILTER_RPC_ARGS biçimi dağıtıma göre
+# değişir (RHEL izin listesi ile gelir; OL9/aarch64 imajlarında yok) ve bu yol
+# lab'da sınanmadı. Operatöre açık SORUN verilir.
+- name: "SORUN — qemu-ga RPC listesi yok: guest-set-time varsayılan olarak İZİNLİ"
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: /etc/sysconfig/qemu-ga izin/engel listesi tanımlamıyor — hipervizör
+      guest-set-time ile saati doğrudan adımlayabilir (gözcü toleransı). Elle:
+      FILTER_RPC_ARGS="--block-rpcs=guest-set-time" ekleyip qemu-guest-agent yeniden başlatın
+      (önce yedek düğümde sınayın).
+  when: "'qemu_ga_settime=izinli-varsayilan' in _saat_duzenleyici.stdout and 'qemu_ga=active' in _saat_duzenleyici.stdout"
+
+- name: "SORUN — ikinci saat düzenleyici tespit edildi"
+  ansible.builtin.debug:
+    msg: >-
+      SORUN: chronyd dışında saat düzenleyici izi var
+      ({{ _saat_duzenleyici.stdout }}). Linux'ta saati YALNIZ chronyd
+      düzenlemelidir; adclient/ntpd zaman
+      eşitlemesi kapatılmalı ya da aynı NTP hiyerarşisine bağlanmalıdır.
+  when: >-
+    ('ntp_paketleri=yok' not in _saat_duzenleyici.stdout)
+    or ('adclient=var' in _saat_duzenleyici.stdout)
+
+# ─── Donanım saati (RTC) UTC olmalı ──────────────────────────────────
+# NEDEN: `leapsectz right/UTC` yalnız chrony'ye sıçrama saniyesi bilgisi
+# verir; RTC'nin nasıl yorumlandığına KARIŞMAZ. Asıl risk RTC'nin YEREL
+# saatte tutulmasıdır:
+#   • `rtcsync` çekirdeğin 11 dakikalık kipini açar ve çekirdek RTC'ye
+#     UTC yazar; kullanıcı alanı ise RTC'yi yerel saat sanar → RTC, UTC
+#     farkı kadar (bu ortamda 3 saat) kayar.
+#   • Sonraki açılışta sistem saati bu kaymayla başlar, ardından chronyd
+#     büyük bir ADIM atar. Bu adım lideri sıfırlatabilir —
+#     üstelik her yeniden başlatmada tekrarlanır.
+#   • Yaz saati geçişlerinde RTC ikinci kez kayar.
+# Bu yüzden RTC UTC'ye sabitlenir. `set-local-rtc 0` SİSTEM SAATİNİ
+# DEĞİŞTİRMEZ, yalnız RTC'yi UTC olarak yeniden yazar → lider düğümde de
+# güvenlidir (adım üretmez).
+- name: "RTC kipi (yerel saat mi?)"
+  ansible.builtin.command: timedatectl show -p LocalRTC --value
+  register: _rtc_kip
+  changed_when: false
+  check_mode: false
+
+- name: "RTC'yi UTC'ye sabitle (yerel saatte tutulan RTC açılışta saat adımı üretir)"
+  ansible.builtin.command: timedatectl set-local-rtc 0
+  when:
+    - chrony_rtc_utc_enforce | bool
+    - (_rtc_kip.stdout | trim) in ['yes', '1', 'true']
+  changed_when: true
+
+# `leapsectz right/UTC` ancak bu dosya varsa iş görür (tzdata ile gelir).
+# Yoksa chronyd tek satır hata yazıp sıçrama saniyesi bilgisi olmadan
+# çalışır — sessiz bir eksiklik olmasın diye açıkça denetlenir.
+- name: "Sıçrama saniyesi veri dosyası (leapsectz için)"
+  ansible.builtin.stat:
+    path: /usr/share/zoneinfo/right/UTC
+  register: _leap_dosya
+
+- name: "SORUN — leapsectz için right/UTC yok (tzdata eksik)"
+  ansible.builtin.debug:
+    msg: >-
+      SORUN ({{ inventory_hostname }}): /usr/share/zoneinfo/right/UTC yok;
+      chrony.conf'daki 'leapsectz right/UTC' etkisiz kalır.
+      Çözüm: dnf install -y tzdata
+  when: not _leap_dosya.stat.exists
+
+# ─── Yapılandırma ────────────────────────────────────────────────────
+# Ortak NTP kaynağını (ntp_servers) /etc/chrony.conf'a yaz. Değişirse
+# handler chronyd'yi yeniden başlatır — ANCAK aşağıdaki güvenlik kapısı
+# lideri korur.
+- name: "chrony.conf — ortak NTP kaynağı ({{ ntp_servers | join(', ') }})"
+  ansible.builtin.template:
+    src: chrony.conf.j2
+    dest: /etc/chrony.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: chronyd yeniden başlat
+
+- name: chronyd etkinleştir
+  ansible.builtin.service:
+    name: chronyd
+    state: started
+    enabled: true
+
+# ─── Saat adımı güvenlik kapısı ──────────────────────────────────────
+# 1) Rol: patronictl list (Member adı patroni.yml 'name:' ile eşlenir);
+#    okunamazsa pg_is_in_recovery; o da okunamazsa LİDER varsayılır
+#    (güvenli taraf).
+# 2) Ofset: 'chronyd -Q' YALNIZ ÖLÇER (man chronyd: "only prints the
+#    offset without making any corrections of the clock"); çalışan
+#    chronyd'yi etkilemez, sunucu portu açmaz.
+- name: "Saat adımı güvenlik kapısı — rol ve ofset ölçümü"
+  ansible.builtin.shell: |
+    set -o pipefail
+    ROL=yok
+    if [ -f /etc/patroni/patroni.yml ] && systemctl is-active --quiet patroni; then
+      ROL=bilinmiyor
+      AD=$(awk '/^name:/{print $2}' /etc/patroni/patroni.yml 2>/dev/null)
+      OUT=$(timeout 15 patronictl -c /etc/patroni/patroni.yml list -f tsv 2>/dev/null) || OUT=""
+      if [ -n "$OUT" ]; then
+        R=$(printf '%s\n' "$OUT" | awk -F'\t' -v n="$AD" 'NR>1 && $2==n {print tolower($4)}' | head -1)
+        if [ -n "$R" ]; then
+          case "$R" in *leader*) ROL=lider ;; *) ROL=yedek ;; esac
+        fi
+      fi
+      if [ "$ROL" = "bilinmiyor" ]; then
+        REC=$(timeout 10 su - postgres -c "psql -Atqc 'select pg_is_in_recovery()'" 2>/dev/null) || REC=""
+        case "$REC" in f) ROL=lider ;; t) ROL=yedek ;; esac
+      fi
+    fi
+    OFSET=bilinmiyor
+    Q=$(timeout 20 chronyd -Q 2>&1 | grep 'System clock wrong by' | tail -1) || Q=""
+    if [ -n "$Q" ]; then
+      OFSET=$(printf '%s\n' "$Q" | sed -n 's/.*System clock wrong by \(-\?[0-9.]*\) seconds.*/\1/p')
+      [ -z "$OFSET" ] && OFSET=bilinmiyor
+    fi
+    echo "rol=${ROL}|ofset=${OFSET}"
+  register: _chrony_kapi
+  changed_when: false
+  check_mode: false
+  when: chrony_step_guard_enabled | bool
+
+- name: "Kapı kararı (rol + ofset → yeniden başlatma izni)"
+  ansible.builtin.set_fact:
+    _chrony_rol: "{{ (_chrony_kapi.stdout | default('rol=yok|ofset=bilinmiyor')).split('|')[0].split('=')[1] }}"
+    _chrony_ofset: "{{ (_chrony_kapi.stdout | default('rol=yok|ofset=bilinmiyor')).split('|')[1].split('=')[1] }}"
+
+- name: "Kapı kararı — chronyd yeniden başlatma izni"
+  ansible.builtin.set_fact:
+    # Kapı kapalıysa (veya lider değilse / Patroni yoksa) izin verilir.
+    _chrony_restart_izinli: >-
+      {{ (not (chrony_step_guard_enabled | bool))
+         or (chrony_leader_force | bool)
+         or (_chrony_rol in ['yok', 'yedek'])
+         or ((_chrony_ofset != 'bilinmiyor')
+             and ((_chrony_ofset | float | abs) <= (chrony_safe_offset_sec | float))) }}
+
+- name: "SORUN — lider düğümde chronyd yeniden başlatma ATLANIYOR"
+  ansible.builtin.debug:
+    msg: >-
+      SORUN: bu düğüm {{ _chrony_rol }} ve ofset={{ _chrony_ofset }} sn
+      (eşik {{ chrony_safe_offset_sec }} sn). chronyd yeniden başlatmak
+      saati adımlayabilir; gözcü toleransı ttl-5 sn olduğundan lider
+      SIFIRLANABİLİR. Yapılandırma dosyası
+      yazıldı, servis DOKUNULMADI. Öneri: 'patronictl switchover' ile
+      lideri taşıyın ve playbook'u yeniden koşun; ya da bakım
+      penceresinde -e chrony_leader_force=true verin.
+  when: not (_chrony_restart_izinli | bool)
+
+# Yapılandırma değiştiyse restart'ı ŞİMDİ uygula ki aşağıdaki doğrulama
+# yeni ayarlarla koşsun (handler normalde play sonunda çalışırdı).
+- name: chrony handler'larını şimdi uygula
+  ansible.builtin.meta: flush_handlers
+
+# Deploy anında senkron KANITI: |offset| < 1 sn oluncaya kadar en fazla
+# ~60 sn bekle (12 deneme × 5 sn aralık). Eşitlenmiş düğümde anında döner.
+# Başarısızlık = NTP kaynağına erişim yok → açık hata (ttl 20 ortamında
+# eşitlenmemiş saatle devam etmek lider sıfırlanmasını davet etmektir).
+# Kapı restart'ı atladıysa hata verilmez (bilinçli atlama — SORUN olarak
+# yukarıda raporlandı). Acil durumda: -e chrony_waitsync_required=false
+- name: "Senkron doğrula (chronyc waitsync — en fazla ~60 sn)"
+  ansible.builtin.command: chronyc waitsync 12 1.0 0.0 5
+  register: _chrony_waitsync
+  changed_when: false
+  failed_when: >-
+    (_chrony_waitsync.rc != 0)
+    and (chrony_waitsync_required | default(true) | bool)
+    and (_chrony_restart_izinli | bool)
+
+# Kaynak görünürlüğü (bilgi + SORUN): minsources, SEÇİLEBİLİR kaynak
+# sayısına bakar (durum * seçili, + aday, - dışlanmış-ama-geçerli); x
+# (falseticker), ~ (oynak), ? (yetersiz örnek) sayılmaz — reach≠0 olsa da.
+# Seçilebilir < minsources ise chrony saati DÜZELTMEZ;
+# waitsync bunu göstermez (eski eşitlenmişlik yeterli sayılır).
+# 'ulasilan' (Reach sütunu 5 ≠ 0) bilgi için kalır.
+- name: "NTP kaynak görünürlüğü"
+  ansible.builtin.shell: |
+    set -o pipefail
+    # Satır = kaynak: 1. karakter kip (^ sunucu, = akran, # refclock), 2. karakter
+    # durum (* + - x ? ~), sonra boşluk. '=====' başlık çizgisi böyle sayılmaz.
+    S=$(chronyc -n sources 2>/dev/null | awk '/^[\^=#][*+x?~-] /')
+    TOP=$(printf '%s\n' "$S" | grep -c . || true)
+    ULAS=$(printf '%s\n' "$S" | awk '$5 != "0" {n++} END {print n+0}')
+    SEC=$(printf '%s\n' "$S" | grep -c '^\^\*' || true)
+    SECILEBILIR=$(printf '%s\n' "$S" | grep -c '^[\^=#][*+-] ' || true)
+    echo "kaynak=${TOP}|ulasilan=${ULAS}|secilebilir=${SECILEBILIR}|secili=${SEC}"
+  register: _chrony_kaynak
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+# Görev adı SABİT: çok hostlu play'de ad ilk hostla şablonlanır (T9).
+- name: "NTP kaynakları"
+  ansible.builtin.debug:
+    msg: "{{ _chrony_kaynak.stdout | default('okunamadı') }}"
+
+- name: "SORUN — seçilebilir NTP kaynağı minsources'ın altında"
+  ansible.builtin.debug:
+    msg: >-
+      SORUN ({{ inventory_hostname }}): {{ _chrony_kaynak.stdout | default('') }} —
+      minsources {{ ntp_minsources | default(1) }} sağlanmıyor; chrony saati
+      DÜZELTMİYOR (serbest kayma). chronyd çalışıyor mu (kaynak=0 ise hayır),
+      ntp_servers erişimi (UDP/123) ve kaynak kalitesi ('chronyc sources -v':
+      x=falseticker, ~=oynak, ?=yetersiz örnek) kontrol edilmeli.
+  when: >-
+    (_chrony_kaynak.stdout | default('') | regex_search('secilebilir=([0-9]+)', '\\1') | default(['0'], true) | first | int)
+    < (ntp_minsources | default(1) | int)

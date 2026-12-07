@@ -1,0 +1,37 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  Sysctl / Kernel Güvenlik Parametreleri
+#
+#  Kapsam:
+#    - Bellek saldırıları: ASLR, kptr_restrict, dmesg_restrict
+#    - Ağ saldırıları   : SYN flood, IP spoofing, ICMP amplification
+#    - Proses güvenliği : ptrace kısıtlama, SUID core dump engeli
+#    - Dosya sistemi    : hardlink/symlink koruması
+#
+#  vm.overcommit_memory = 2 (sıkı mod/strict) etkinleştirildi.
+#  CommitLimit = (RAM − HugeTLB) × overcommit_ratio/100 + swap; aşılırsa
+#  malloc() ENOMEM. PG ana segmenti anonim paylaşımlı mmap'tir; overcommit=2 güvenli.
+#
+#  vm.swappiness tabanını da BU ROL yazar (80-ha-security.conf); DB
+#  düğümlerinde pg_tune (90-postgresql.conf) 1 ile ezer.
+# =====================================================================
+
+- name: Sysctl güvenlik yapılandırma dosyasını yaz
+  ansible.builtin.template:
+    src: sysctl-security.conf.j2
+    dest: /etc/sysctl.d/80-ha-security.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: apply sysctl
+
+# Anlık uygula (reboot bekleme)
+- name: Sysctl parametrelerini hemen uygula
+  ansible.builtin.command: sysctl --system
+  changed_when: false
+
+# vm.swappiness = 1 KESİN KURALI — tüm sunucular, etkin değer kanıtlı
+- name: vm.swappiness koruması (tüm sunucular)
+  ansible.builtin.include_tasks: swappiness_guard.yml

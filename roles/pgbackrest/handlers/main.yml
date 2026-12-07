@@ -1,0 +1,30 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# PG düğümünde tek TLS sunucusu (pgbackrest-tls-server); yedek sunucusunda küme
+# (stanza) başına örnek (pgbackrest-tls-server@<stanza>).
+- name: restart pgbackrest tls-server
+  ansible.builtin.systemd:
+    name: >-
+      {{ ('pgbackrest-tls-server@' ~ pgbackrest_stanza ~ '.service')
+         if inventory_hostname in groups.get('backup', [])
+         else 'pgbackrest-tls-server.service' }}
+    state: restarted
+    daemon_reload: true
+  # Kuru koşuda birim henüz yazılmamış olabilir (servis yok hatası): atlanır
+  when: not ansible_check_mode
+
+- name: restart pg-arsiv-bekcisi
+  ansible.builtin.systemd:
+    name: pg-arsiv-bekcisi.service
+    state: restarted
+    daemon_reload: true
+  # Kuru koşuda birim henüz yazılmamış olabilir (servis yok hatası): atlanır
+  when: pgbackrest_arsiv_bekcisi_enabled | bool and not ansible_check_mode
+
+- name: restart pg-yedek-durum
+  ansible.builtin.systemd:
+    name: "pg-yedek-durum@{{ pgbackrest_stanza }}.service"
+    state: restarted
+    daemon_reload: true
+  when: pgbackrest_yedek_durum_enabled | bool and not ansible_check_mode

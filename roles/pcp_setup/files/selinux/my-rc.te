@@ -1,0 +1,15 @@
+module my-rc 1.2;
+
+require {
+    type init_t;
+    type pcp_var_lib_t;
+    type tmp_t;
+    class file { create getattr open read unlink write };
+    class dir  { add_name create getattr search write };
+}
+
+# pcp_pmlogger rc wrapper script /var/tmp/pmlogger_rc.XXXX/ altinda
+# gecici dizin + dosya olusturur; bu script init_t kontekstinde calisir.
+allow init_t tmp_t:dir  { add_name create getattr search write };
+allow init_t tmp_t:file { create getattr open read unlink write };
+allow init_t pcp_var_lib_t:file { open read };

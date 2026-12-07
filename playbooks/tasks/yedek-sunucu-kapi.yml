@@ -1,0 +1,55 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  Ortak yedek sunucusu yeniden başlatma kapısı
+#
+#  Yedek sunucusu birden çok kümeye (stanza) hizmet verebilir. Bir kümenin
+#  playbook'u (03 sertleştirme, 19 yama) onu yeniden başlatırsa öbür
+#  kümelerin arşiv itmesi ve sürmekte olan yedeği kesilir. Bu görev:
+#    1) sunucudaki stanzaları yoklar (pgbackrest/tasks/yokla.yml, salt okunur)
+#    2) bu kümeden başka stanza varsa ve ortak_yedek_reboot_izni=false ise
+#       yeniden başlatmayı İPTAL eder (_yedek_kapi_reboot_yok=true) ve neden
+#       yazar; yeniden başlatma ortak bakım işinde yapılır
+#    3) izin verildiyse sürmekte olan pgBackRest yedek/expire/restore süreci
+#       bitene dek bekler (en çok ortak_yedek_bekleme_sn); bitmezse iptal eder
+#  Girdi : ortak_yedek_reboot_izni (varsayılan false), ortak_yedek_bekleme_sn
+#  Çıktı : _yedek_kapi_reboot_yok (bool), _yedek_kapi_neden (metin)
+#  YÜK: dosya okuması + 30 sn'de bir pgrep; ihmal edilebilir.
+# =====================================================================
+- name: Ortak yedek sunucusu yoklaması
+  ansible.builtin.include_role:
+    name: pgbackrest
+    tasks_from: yokla
+
+- name: Ortak yedek sunucusu kararı
+  ansible.builtin.set_fact:
+    _yedek_kapi_reboot_yok: "{{ (_pgb_ortak | bool) and not (ortak_yedek_reboot_izni | default(false) | bool) }}"
+    _yedek_kapi_neden: >-
+      {{ 'ortak yedek sunucusu (öbür stanzalar: '
+         ~ (_pgb_duzen.stanzalar | reject('equalto', pgbackrest_stanza) | join(', '))
+         ~ '); yeniden başlatma ortak bakım işinde yapılır (ortak_yedek_reboot_izni=true ile izin verilir)'
+         if _pgb_ortak | bool else '' }}
+
+- name: Sürmekte olan pgBackRest işi bitene dek bekle (yedek/expire/restore)
+  ansible.builtin.shell: |
+    set -o pipefail
+    pgrep -u {{ pgbackrest_repo_user | default('pgbackrest') }} -f 'pgbackrest .*(backup|expire|restore)( |$)' | wc -l
+  register: _yedek_kapi_is
+  changed_when: false
+  check_mode: false
+  retries: "{{ ((ortak_yedek_bekleme_sn | default(1800) | int) / 30) | int }}"
+  delay: 30
+  until: (_yedek_kapi_is.stdout | trim | int) == 0
+  failed_when: false
+  when: not (_yedek_kapi_reboot_yok | bool)
+
+- name: Süren yedek işi bitmedi - yeniden başlatma iptal
+  ansible.builtin.set_fact:
+    _yedek_kapi_reboot_yok: true
+    _yedek_kapi_neden: >-
+      sürmekte olan pgBackRest işi {{ ortak_yedek_bekleme_sn | default(1800) }} sn içinde bitmedi
+      ({{ _yedek_kapi_is.stdout | trim }} süreç)
+  when:
+    - not (_yedek_kapi_reboot_yok | bool)
+    - (_yedek_kapi_is.stdout | default('0') | trim | int) > 0

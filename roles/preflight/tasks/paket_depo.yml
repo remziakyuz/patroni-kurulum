@@ -1,0 +1,191 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  preflight — paket deposu erişimi ve ANA SÜRÜM teyidi
+#  (00-preflight.yml içinden bu role TAŞINDI; preflight
+#   mantığı tek yerde toplanır — dağınık satır-içi görev kalmadı.)
+#  Hedef: all:!localhost
+# =====================================================================
+
+- name: dnf depo metaverisi erişilebilir mi
+  ansible.builtin.shell: |
+    set -o pipefail
+    # makecache kullanılır ('repolist --refresh' bazı hataları yutuyor —
+    # bozuk entitlement/SSL durumunu yakalayamıyor; makecache
+    # TÜM etkin repoların metaverisini fiilen indirir).
+    OUT=$(timeout 180 dnf -q makecache 2>&1); RC=$?
+    if [ $RC -ne 0 ] || echo "$OUT" | grep -qiE 'Cannot download|Failed to download|All mirrors were tried'; then
+      echo "DEPO ERİŞİM HATASI — kurulum paket adımında düşecekti:"
+      echo "$OUT" | grep -iE 'Cannot download|Failed|mirrors|SSL|certificate' | head -3
+      exit 1
+    fi
+    echo "depo-erisimi-ok"
+  register: _repo_check
+  changed_when: false
+  when: preflight_repo_check | default(true) | bool
+  failed_when: _repo_check.rc | default(0) != 0
+
+# ── Paket ANA sürüm teyidi (sessiz major yükseltme koruması) ─────────
+# Örnek vaka: Satellite'a pgdg-rhel9-extras eklenince HAProxy
+# 2.4 → 3.4 yükseldi (dnf en yüksek sürümü seçer); 3.4 chroot dizinini
+# mode 0700 yapınca keepalived VIP arızası oluştu. Bu adım, HİÇBİR işleme
+# başlamadan, hedefte kurulacak/kurulu her kritik paketin ANA sürümünü
+# (expected_pkg_major_versions) doğrular; sapma varsa net mesajla durur.
+# Atlamak: -e preflight_pkg_version_check=false
+#
+# Kontrol eskiden repodaki EN YENİ sürümü sorguluyordu —
+# oysa kurulum artık pkg_version_pins ile SABİTLENMİŞ sürümü kurar.
+# PGDG etcd 3.7.1 yayınlayınca taze kurulum bu yüzden durmuştu: kurulacak
+# sürüm (3.6.9) doğruyken kontrol 3.7.1'e bakıyordu. Artık kontrol
+# KURULACAK adayı doğrular; repo daha yeni bir ana sürüm sunuyorsa bu
+# BİLGİ olarak raporlanır (kurulum DURMAZ — sabitleme zaten koruyor).
+- name: "Preflight — paket ana sürüm teyidi ({{ item.pkg }} = {{ item.major }})"
+  ansible.builtin.shell: |
+    set -o pipefail
+    # Sabitleme varsa dnf komutuna verilecek GERCEK spec ile sorgula.
+    # (Kabuk blogu icinde kesme isareti KULLANILMAZ - ansible arguman
+    #  ayristiricisi tek tirnak sayisini dengesiz gorur.)
+    SPEC="$PKG"
+    [ -n "$PIN" ] && SPEC="$PKG-$PIN*"
+    # NEVRA satirini al (repoquery: kurulacak en yuksek; yoksa kurulu rpm).
+    # queryformat KULLANILMAZ: Ansible '%{version}' ifadesini Jinja gibi
+    # gorup parse hatasi veriyor. NEVRA'dan surumu sed ile ayikla.
+    line=$(dnf -q repoquery --latest-limit=1 "$SPEC" 2>/dev/null | sort -V | tail -1)
+    if [ -z "$line" ]; then
+      line=$(rpm -q "$PKG" 2>/dev/null | grep -vi 'not installed' | sort -V | tail -1)
+    fi
+    if [ -z "$line" ]; then
+      echo "PAKET-BULUNAMADI $SPEC ne repoda ne kurulu - envanter/repo/sabitleme hatasi"
+      exit 3
+    fi
+    surum_ayikla() {
+      echo "$1" | sed -e "s/^$PKG-//" -e 's/^[0-9]*://' -e 's/-.*$//'
+    }
+    ana_ayikla() {
+      n=$(echo "$WANT" | grep -o "[.]" | wc -l)   # major'daki nokta sayisi
+      n=$((n + 1))                                  # bilesen sayisi = nokta + 1
+      echo "$1" | cut -d. -f1-"$n"
+    }
+    ver=$(surum_ayikla "$line")
+    got=$(ana_ayikla "$ver")
+    if [ "$got" != "$WANT" ]; then
+      echo "SURUM-UYUMSUZ $SPEC repoda/kurulu=$ver ana=$got - BEKLENEN ana surum=$WANT"
+      echo "Bu proje $WANT ile dogrulandi. Repo farkli bir ana surum sunuyor."
+      echo "expected_pkg_major_versions (ve varsa pkg_version_pins) guncellenip"
+      echo "yeniden dogrulanmadan DEVAM EDILMEMELIDIR."
+      exit 2
+    fi
+    # BILGI: repo daha yeni bir ANA surum sunuyor mu? (sabitleme koruyor)
+    ek=""
+    yeni_line=$(dnf -q repoquery --latest-limit=1 "$PKG" 2>/dev/null | sort -V | tail -1)
+    if [ -n "$yeni_line" ]; then
+      yver=$(surum_ayikla "$yeni_line")
+      ygot=$(ana_ayikla "$yver")
+      if [ "$ygot" != "$WANT" ]; then
+        ek=" | BILGI: repoda daha yeni ana surum var ($yver)"
+        if [ -n "$PIN" ]; then
+          ek="$ek - pkg_version_pins ile SABITLENDI, kurulmayacak"
+        else
+          ek="$ek - SABITLEME YOK, dogrulanmadan yukseltme riski"
+        fi
+      fi
+    fi
+    echo "$PKG=$ver ana=$WANT OK${ek}"
+  environment:
+    PKG: "{{ item.pkg }}"
+    WANT: "{{ item.major }}"
+    PIN: "{{ pkg_version_pins[item.pkg] | default('') }}"
+  loop: "{{ expected_pkg_major_versions }}"
+  loop_control:
+    label: "{{ item.pkg }} (beklenen {{ item.major }}{{ ', sabit ' ~ pkg_version_pins[item.pkg] if item.pkg in (pkg_version_pins | default({})) else '' }})"
+  when:
+    - preflight_pkg_version_check | default(true) | bool
+    - inventory_hostname in (groups[item.group] | default([]))
+  register: _pkg_ver_check
+  changed_when: false
+  failed_when: _pkg_ver_check.rc | default(0) != 0
+
+# Sabitleme yüzünden kurulmayacak yeni ana sürümler görünür olsun
+# (log hijyeni: yalnız BİLGİ satırı OLAN düğümlerde yazılır).
+- name: "BİLGİ — repoda doğrulanmamış yeni ana sürüm var"
+  ansible.builtin.debug:
+    msg: "{{ _pkg_ver_check.results | map(attribute='stdout', default='') | select('search', 'BILGI:') | list }}"
+  when:
+    - _pkg_ver_check.results is defined
+    - _pkg_ver_check.results | map(attribute='stdout', default='') | select('search', 'BILGI:') | list | length > 0
+
+# -- pgBackRest sürüm eşliği (düğüm ile yedek sunucusu) -----------------
+# pgBackRest, veritabanı düğümünde ve yedek sunucusunda AYNI sürüm olmalıdır;
+# farklıysa arşivleme çalışmaz. Bu eşlik eskiden yalnız 08-backup içinde
+# (roles/pgbackrest/tasks/client.yml) denetleniyordu. Sıfırdan kurulumda bu
+# geçtir: küme 01 adımında arşiv açık kurulur, 08 kapısı durduğunda stanza
+# oluşmaz ve WAL birikir. Lab vakası (sıfırdan kurulum): yedek sunucusu başka
+# bir kümeyle ortaktı ve 2.59.1 kullanıyordu; depoda 2.60.1 de vardı, yalnız
+# ana sürüm ("2") sabiti düğümlere 2.60.1 kurdu, zincir 08 adımında durdu ve
+# liderde 135 başarısız arşiv denemesi birikti.
+# Bu denetim aynı karşılaştırmayı HİÇBİR şey kurulmadan yapar: her sunucuda
+# kurulu sürüme, kurulu değilse sabitlemeye (pkg_version_pins) göre depodan
+# kurulacak adaya bakar.
+# Yük: yalnız okur. Sunucu başına bir rpm sorgusu ve (paket kurulu değilse) bir
+# dnf repoquery; metaveri önceki adımda indirilmiştir. Yedek sunucusu küme
+# başına bir kez sorgulanır.
+# Sınır: yedek sunucusuna erişilemezse ya da sürüm okunamazsa koşu DURMAZ,
+# uyarı yazılır (08 kapısı ayrıca denetler).
+# Atlamak: -e preflight_pgbackrest_surum_check=false
+- name: "pgBackRest sürüm eşliği: bu sunucuda kurulu ya da kurulacak sürüm"
+  ansible.builtin.shell: |
+    set -o pipefail
+    SPEC="pgbackrest"
+    [ -n "$PIN" ] && SPEC="pgbackrest-$PIN*"
+    line=$(rpm -q pgbackrest 2>/dev/null | grep -vi "not installed" | sort -V | tail -1 || true)
+    if [ -z "$line" ]; then
+      line=$(dnf -q repoquery --latest-limit=1 "$SPEC" 2>/dev/null | sort -V | tail -1 || true)
+    fi
+    if [ -z "$line" ]; then
+      echo "BILINMIYOR"
+      exit 0
+    fi
+    echo "$line" | sed -e "s/^pgbackrest-//" -e "s/^[0-9]*://" -e "s/-.*$//"
+  environment:
+    PIN: "{{ (pkg_version_pins | default({}))['pgbackrest'] | default('') }}"
+  register: _pf_pgb_dugum
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - preflight_pgbackrest_surum_check | default(true) | bool
+    - backup_enabled | default(false) | bool
+    - inventory_hostname in ((groups['patroni'] | default([])) + (groups['backup'] | default([])))
+
+- name: "KAPI: pgBackRest sürümü düğümde ve yedek sunucusunda aynı olmalı"
+  ansible.builtin.assert:
+    that:
+      - _pf_pgb_dugum_s == 'BILINMIYOR' or _pf_pgb_depo_s == 'BILINMIYOR' or _pf_pgb_dugum_s == _pf_pgb_depo_s
+    fail_msg: >-
+      DURDURULDU (hiçbir şey kurulmadı): pgBackRest sürümü uyuşmuyor. Bu düğümde kurulu ya da kurulacak
+      sürüm '{{ _pf_pgb_dugum_s }}', yedek sunucusunda ({{ groups['backup'][0] }}) '{{ _pf_pgb_depo_s }}'.
+      Sürümler farklıyken arşivleme çalışmaz; kurulum sürerse küme arşiv açık kurulur, 08-backup durur ve
+      WAL birikir. Çözüm: envanterde pkg_version_pins içindeki pgbackrest değerini yedek sunucusundaki
+      sürüme sabitleyin (örnek: pgbackrest: "{{ _pf_pgb_depo_s }}"); ya da yedek sunucusu ortaksa sürümü
+      ortak bakımda, onu kullanan bütün kümelerle birlikte yükseltin.
+      Atlamak (bilinçli): -e preflight_pgbackrest_surum_check=false
+    success_msg: >-
+      pgBackRest sürüm eşliği: düğüm '{{ _pf_pgb_dugum_s }}', yedek sunucusu '{{ _pf_pgb_depo_s }}'{{
+      ' (sürüm okunamadı; denetim yapılamadı, 08 kapısı ayrıca denetler)'
+      if 'BILINMIYOR' in [_pf_pgb_dugum_s, _pf_pgb_depo_s] else ' (aynı)' }}.
+  vars:
+    _pf_pgb_dugum_s: "{{ (_pf_pgb_dugum.stdout | default('') | trim) or 'BILINMIYOR' }}"
+    _pf_pgb_depo_s: >-
+      {{ ((hostvars[groups['backup'][0]]['_pf_pgb_dugum'] | default({})).stdout | default('') | trim)
+         or 'BILINMIYOR' }}
+  when:
+    - preflight_pgbackrest_surum_check | default(true) | bool
+    - backup_enabled | default(false) | bool
+    - (groups['backup'] | default([])) | length > 0
+    - inventory_hostname in (groups['patroni'] | default([]))
+
+# ─────────────────────────────────────────────────────────────────────
+#  LB ağ ön kontrolleri — yapılandırma asert'leri preflight
+#  rolündedir; burada AĞIN kendisi ölçülür. İkisi de kurulum başlamadan
+#  koşar, hiçbir şeyi değiştirmez.

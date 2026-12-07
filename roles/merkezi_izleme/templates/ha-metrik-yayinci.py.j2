@@ -1,0 +1,307 @@
+#!/usr/bin/python3
+# =====================================================================
+#  ha-metrik-yayinci - küçük durum dosyalarını PCP metriği (MMV) olarak yayınlar
+#  (Ansible tarafından yönetilir: roles/merkezi_izleme - elle düzenlemeyin)
+#
+#  NEDEN: arşivleyici ve yedek durumu PCP'nin postgresql
+#  PMDA'sında yok. Yeni bir ajan ya da dinleyen kapı AÇMADAN, PCP'nin kendi
+#  bellek eşlemeli değer (MMV) yoluyla yayınlanır: değerler pmcd -> pmproxy
+#  üzerinden Prometheus/Grafana'ya, istenirse pmlogger arşivine gider.
+#
+#  Kaynaklar (anahtar=değer satırları, tmpfs):
+#    arsiv : /run/pg-arsiv-bekcisi/durum   (DB düğümleri; pg-arsiv-bekcisi yazar)
+#    yedek : /run/pg-yedek-durum/<stanza>/durum (depo sunucusu; pg-yedek-durum@<stanza>
+#            yazar). Ortak yedek sunucusunda küme (stanza) başına bir dosya; metrikler
+#            ÖRNEK alanlıdır: örnek adı = stanza (Prometheus: instname etiketi).
+#            Eski düzen (tek küme) dosyası /run/pg-yedek-durum/durum, eski betikteki
+#            STANZA adıyla (okunamazsa "eski-duzen") okunur. Stanza listesi
+#            değişirse yayıncı bunu bir kez günlüğe yazıp çıkar
+#            (çıkış kodu 3); systemd yeniden başlatır ve yeni liste ile kaydolur
+#            (MMV örnek listesi kayıtta sabittir).
+#    lb    : dosya yok; yük dengeleyici düğümünde doğrudan okunur:
+#            servis_<ad> = 1/0 (servisin cgroup'unda süreç var mı:
+#            /sys/fs/cgroup/*/<birim>/pids.current), vip_sahibi = 1/0
+#            (VIP bu düğümde mi: /proc/net/fib_trie), guncelleme_zamani
+#    pgb   : /run/pgb-durum/durum          (yük dengeleyici; pgb-durum-toplayici
+#            yazar: PgBouncer iç havuz istatistikleri, örnek başına yazma_* / okuma_*)
+#    sistem: her sunucuda: saat_esitli (1/0) ve saat_azami_hata_us doğrudan çekirdekten
+#            (adjtimex çağrısı; chronyc çağrılmaz); sertifika_en_yakin_bitis_gun /
+#            sertifika_sayisi / sertifika_okunamayan /run/ha-sertifika-durum/durum
+#            dosyasından (ha-sertifika-durum yazar)
+#  Metrik adları: mmv.ha.<grup>.<anahtar>  (Prometheus: mmv_ha_<grup>_<anahtar>)
+#
+#  YÜK: {{ izleme_metrik_yayinci_aralik_sn }} sn'de bir en çok iki küçük dosya okuması (tmpfs) ve
+#  bellek eşlemeli alana birkaç sayı yazımı; ağ yok, disk yok, alt süreç yok.
+#  lb grubu: tur başına servis sayısı kadar küçük sysfs okuması ve bir
+#  /proc/net/fib_trie okuması (çekirdek yönlendirme tablosu dökümü; küçük
+#  tabloda birkaç KB). Alt süreç YOK (systemctl / ip çağrılmaz).
+#  Lab ölçümü: süreç belleği 6,9 MB (Python +
+#  libpcp), başlangıç 50 ms CPU. pmproxy üzerinden mmv.ha isteği 15-16 ms.
+#  sistem grubu: tur başına bir adjtimex çağrısı (salt okuma, ayrıcalık gerekmez)
+#  ve bir küçük tmpfs dosyası okuması. Alt süreç YOK.
+#  Ölçek: tümü yereldir; düğüm sayısıyla ortak yük üretmez.
+#  Günlük: yalnız başlangıç hatasında yazar; normal durumda sessizdir.
+# =====================================================================
+import ctypes
+import glob
+import signal
+import struct
+import sys
+import time
+
+from pcp import mmv, pmapi
+import cpmapi as pcpapi
+import cmmv as mmvapi
+
+ARALIK = {{ izleme_metrik_yayinci_aralik_sn }}
+# ha-sertifika-durum okuma aralığı; durum dosyası bundan çok daha eskiyse bayat sayılır
+SERTIFIKA_ARALIK = {{ izleme_sertifika_aralik_sn | int }}
+GRUPLAR = {
+    "arsiv": ("/run/pg-arsiv-bekcisi/durum",
+              ["durum_kodu", "basarisiz_sayisi", "son_basari_zamani", "son_hata_zamani",
+               "bekleyen_parca", "onarim_toplam", "guncelleme_zamani"]),
+    "yedek": ("/run/pg-yedek-durum",
+              ["stanza_kodu", "yedek_sayisi", "son_yedek_zamani", "son_tam_zamani",
+               "arsiv_azami_parca", "guncelleme_zamani"]),
+}
+LB_BIRIMLER = {{ izleme_lb_servisler | to_json }}
+# Yalnız yük dengeleyicide anlamlı; diğer sunucularda boş (ortak yedek sunucusunda
+# kümelerin farklı VIP'i şablonu değiştirip yayıncıyı her koşuda yeniden başlatmasın)
+LB_VIP = {{ (haproxy_vip | default('') if inventory_hostname in groups.get('haproxy', []) else '') | string | to_json }}
+GRUPLAR["lb"] = (None, ["servis_" + b.replace("-", "_") for b in LB_BIRIMLER]
+                 + ["vip_sahibi", "guncelleme_zamani"])
+_PGB_OLCUM = ["erisim", "istemci_aktif", "istemci_bekleyen", "azami_bekleme_ms",
+              "sunucu_aktif", "sunucu_bosta", "sunucu_giris", "havuz_sayisi",
+              "istemci_kullanilan", "istemci_doluluk_binde", "db_doluluk_binde",
+              "toplam_islem", "toplam_sorgu", "toplam_bekleme_us", "toplam_islem_us"]
+GRUPLAR["pgb"] = ("/run/pgb-durum/durum",
+                  ["%s_%s" % (o, a) for o in ("yazma", "okuma") for a in _PGB_OLCUM]
+                  + ["guncelleme_zamani"])
+GRUPLAR["sistem"] = (None, ["saat_esitli", "saat_azami_hata_us", "sertifika_en_yakin_bitis_gun",
+                            "sertifika_sayisi", "sertifika_okunamayan", "guncelleme_zamani"])
+_libc = None
+_cgroup = {}
+
+
+def servis_calisiyor(birim):
+    # cgroup v2: servisin kendi dizininde süreç sayısı. Yol bir kez aranır ve saklanır;
+    # servis durup dizin kalkarsa yeniden aranır.
+    yol = _cgroup.get(birim)
+    for _ in (1, 2):
+        if yol:
+            try:
+                with open(yol) as f:
+                    return 1 if int(f.read().strip() or 0) > 0 else 0
+            except (OSError, ValueError):
+                yol = None
+        adaylar = (glob.glob("/sys/fs/cgroup/*/%s.service/pids.current" % birim)
+                   + glob.glob("/sys/fs/cgroup/*/*/%s.service/pids.current" % birim))
+        yol = adaylar[0] if adaylar else None
+        _cgroup[birim] = yol
+        if not yol:
+            return 0
+    return 0
+
+
+def vip_bende():
+    if not LB_VIP:
+        return 0
+    try:
+        with open("/proc/net/fib_trie") as f:
+            onceki = ""
+            for satir in f:
+                s = satir.strip()
+                if s.startswith("/32 host LOCAL") and onceki.endswith("|-- " + LB_VIP):
+                    return 1
+                onceki = s
+    except OSError:
+        pass
+    return 0
+
+
+def oku_lb():
+    d = {"servis_" + b.replace("-", "_"): servis_calisiyor(b) for b in LB_BIRIMLER}
+    d["vip_sahibi"] = vip_bende()
+    d["guncelleme_zamani"] = int(time.time())
+    return d
+
+
+def saat_durumu():
+    # adjtimex(modes=0): salt okuma. struct timex (x86_64): maxerror 24. baytta (long,
+    # mikrosaniye), status 40. baytta (int). STA_UNSYNC=0x40.
+    # NEDEN maxerror: chrony saati kendisi yonettigi icin cekirdegin "offset" alani hep 0
+    # kalir (lab olcumu). maxerror ise her esitlemede kuculur (lab: 5-70 ms),
+    # esitleme durunca saniyede 500 mikrosaniye buyur: chronyd durursa ya da zaman
+    # sunucusuna ulasamazsa yaklasik 30 dakikada 1 saniyeyi gecer. Cekirdek STA_UNSYNC
+    # isaretini ancak 16 saniyede (yaklasik 9 saat sonra) koyar; o yuzden tek basina yetmez.
+    global _libc
+    try:
+        if _libc is None:
+            _libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        tampon = ctypes.create_string_buffer(256)
+        if _libc.adjtimex(tampon) < 0:
+            return {}
+        azami_hata = struct.unpack_from("q", tampon.raw, 24)[0]
+        durum = struct.unpack_from("i", tampon.raw, 40)[0]
+        return {"saat_esitli": 0 if (durum & 0x40) else 1, "saat_azami_hata_us": max(0, azami_hata)}
+    except (OSError, AttributeError, struct.error):
+        return {}
+
+
+def sertifika_durumu():
+    # ha-sertifika-durum servisinin yazdığı özet (bitiş anı) kalan güne çevrilir.
+    # Durum dosyası yoksa ya da BAYATSA (ha-sertifika-durum durmuş;
+    # systemd süreç bitince /run dizinini siler) son "kalan gün" değeri yayınlanmaya devam
+    # ETMEZ. Önceden değer donuyor, bu yayıncı guncelleme_zamani'nı kendi saatiyle bastığı
+    # için bayatlık alarmı da görmüyor, sertifika bitene dek hiçbir alarm çalmıyordu.
+    # Artık sertifika_sayisi=0 yazılır: "sertifika-okunamadi" kuralı (30 dk) çalar,
+    # bitiş kuralları (sayi > 0 koşullu) susar. Bayatlık eşiği: iki okuma aralığı + 10 dk.
+    s = oku("/run/ha-sertifika-durum/durum")
+    if "sayisi" not in s or time.time() - s.get("guncelleme_zamani", 0) > 2 * SERTIFIKA_ARALIK + 600:
+        return {"sertifika_sayisi": 0, "sertifika_okunamayan": 0}
+    d = {"sertifika_sayisi": s["sayisi"], "sertifika_okunamayan": s.get("okunamayan", 0)}
+    if s.get("en_yakin_bitis_zamani", 0) > 0:
+        d["sertifika_en_yakin_bitis_gun"] = max(0, int((s["en_yakin_bitis_zamani"] - time.time()) // 86400))
+    return d
+
+
+def oku_sistem():
+    d = saat_durumu()
+    d.update(sertifika_durumu())
+    d["guncelleme_zamani"] = int(time.time())
+    return d
+
+
+def oku(yol):
+    d = {}
+    try:
+        with open(yol) as f:
+            for satir in f:
+                k, _, v = satir.strip().partition("=")
+                if v.isdigit():
+                    d[k] = int(v)
+    except OSError:
+        pass
+    return d
+
+
+YEDEK_KOK = "/run/pg-yedek-durum"
+YEDEK_ESKI = "eski-duzen"
+ESKI_BETIK = "/usr/local/sbin/pg-yedek-durum.sh"   # eski düzen (tek küme) betiği, 0755
+_eski_ad = [None]
+
+
+def eski_stanza_adi():
+    # Eski düzen dosyası stanza adını taşımaz; eski betikteki STANZA="..." satırından
+    # okunur (alarm süzgeci instname=<stanza> ile eşleşsin).
+    # Okunamazsa "eski-duzen".
+    try:
+        for satir in open(ESKI_BETIK):
+            if satir.startswith('STANZA="'):
+                ad = satir.split('"')[1]
+                if ad and "/" not in ad:
+                    return ad
+    except OSError:
+        pass
+    return YEDEK_ESKI
+
+
+def yedek_stanzalari():
+    # Küme (stanza) başına durum dosyaları; eski düzen tek dosyası eski betikteki adla.
+    adlar = sorted(y.split("/")[-2] for y in glob.glob(YEDEK_KOK + "/*/durum"))
+    _eski_ad[0] = None
+    try:
+        open(YEDEK_KOK + "/durum").close()
+        ad = eski_stanza_adi()
+        if ad in adlar:            # aynı ad yeni düzende de varsa çakışmasın
+            ad = YEDEK_ESKI
+        _eski_ad[0] = ad
+        adlar.append(ad)
+    except OSError:
+        pass
+    return adlar
+
+
+def yedek_yolu(ad):
+    return YEDEK_KOK + ("/durum" if ad == _eski_ad[0] else "/%s/durum" % ad)
+
+
+def main():
+    secili = [g for g in sys.argv[1:] if g in GRUPLAR]
+    if not secili:
+        print("kullanım: ha-metrik-yayinci.py <arsiv|yedek|lb|pgb|sistem> [...]", file=sys.stderr)
+        return 2
+    birim = pmapi.pmUnits(0, 0, 0, 0, 0, 0)
+    # yedek grubu: stanza başına örnek. Hiç dosya yoksa tek yer tutucu örnek
+    # ("yok"): değerleri 0 kalır, "guncellenmiyor" alarmı bunu yakalar.
+    stanzalar = yedek_stanzalari() if "yedek" in secili else []
+    yedek_ornek = stanzalar or ["yok"]
+    indomlar = []
+    if "yedek" in secili:
+        yedek_indom = mmv.mmv_indom(serial=1, shorttext="pgBackRest stanza",
+                                    helptext="Yedek sunucusundaki stanza (küme) adı")
+        yedek_indom.set_instances([mmv.mmv_instance(i, ad) for i, ad in enumerate(yedek_ornek)])
+        indomlar.append(yedek_indom)
+    metrikler, no = [], 1
+    for g in secili:
+        for anahtar in GRUPLAR[g][1]:
+            metrikler.append(mmv.mmv_metric(
+                name="%s.%s" % (g, anahtar), item=no,
+                typeof=mmvapi.MMV_TYPE_U64,
+                # toplam_* birikimli sayaçtır (oran hesabı için); diğerleri anlık değer
+                semantics=(mmvapi.MMV_SEM_COUNTER if "_toplam_" in anahtar
+                           else mmvapi.MMV_SEM_INSTANT),
+                dimension=birim, indom=(1 if g == "yedek" else mmvapi.MMV_INDOM_NULL),
+                shorttext="patroni-kurulum %s %s" % (g, anahtar)))
+            no += 1
+    # MMV_FLAG_PROCESS: süreç bitince pmdammv metrikleri kaldırır (bayat değer kalmaz)
+    degerler = mmv.MemoryMappedValues("ha", flags=getattr(mmvapi, "MMV_FLAG_PROCESS", 0))
+    if indomlar:
+        degerler.add_indoms(indomlar)
+    degerler.add_metrics(metrikler)
+    degerler.start()
+    if not degerler.started():
+        print("SORUN: MMV alanı açılamadı (PCP_TMP_DIR/mmv yazılabilir mi?)", file=sys.stderr)
+        return 1
+    esleme = {(g, a): degerler.lookup_mapping("%s.%s" % (g, a), None)
+              for g in secili if g != "yedek" for a in GRUPLAR[g][1]}
+    yedek_esleme = {(ad, a): degerler.lookup_mapping("yedek.%s" % a, ad)
+                    for ad in yedek_ornek for a in GRUPLAR["yedek"][1]} if "yedek" in secili else {}
+
+    def dur(*_):
+        degerler.stop()
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, dur)
+    signal.signal(signal.SIGINT, dur)
+
+    while True:
+        if "yedek" in secili:
+            simdi = yedek_stanzalari()
+            if simdi != stanzalar:
+                # Örnek listesi kayıtta sabittir: yeniden kayıt için çık (systemd başlatır)
+                print("BILGI: yedek stanza listesi degisti (%s -> %s); yeniden kayit icin cikiliyor"
+                      % (",".join(stanzalar) or "-", ",".join(simdi) or "-"), file=sys.stderr)
+                degerler.stop()
+                return 3
+            for ad in stanzalar:
+                d = oku(yedek_yolu(ad))
+                for a in GRUPLAR["yedek"][1]:
+                    if a in d:
+                        degerler.set(yedek_esleme[(ad, a)], d[a])
+        for g in secili:
+            if g == "yedek":
+                continue
+            if g == "lb":
+                d = oku_lb()
+            elif g == "sistem":
+                d = oku_sistem()
+            else:
+                d = oku(GRUPLAR[g][0])
+            for a in GRUPLAR[g][1]:
+                if a in d:
+                    degerler.set(esleme[(g, a)], d[a])
+        time.sleep(ARALIK)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

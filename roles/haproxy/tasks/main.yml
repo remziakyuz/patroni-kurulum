@@ -1,0 +1,495 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  haproxy  —  kurulum + SELinux + yapılandırma  — v1.0
+# =====================================================================
+
+- name: firewalld başlat ve etkinleştir
+  ansible.builtin.service:
+    name: firewalld
+    state: started
+    enabled: true
+
+- name: HAProxy ve SELinux araçlarını kur
+  ansible.builtin.dnf:
+    name:
+      # Sürüm sabitlemesi: pkg_version_pins -> pkg_spec (tek kaynak)
+      - "{{ (pkg_spec | default({})).haproxy | default('haproxy') }}"
+      - policycoreutils-python-utils   # semanage için
+      - checkpolicy                    # checkmodule için (custom policy module)
+      - socat                          # pg-replica-lag-guard HAProxy admin soketi
+                                       # (yalnız admin_aliases kuruyordu;
+                                       # o rol atlanınca lag-guard sessizce işlevsizdi)
+    state: present
+
+# --- SELinux (servis başlatılmadan önce) ----------------------------
+#
+# haproxy_connect_any: Patroni REST API (8008) gibi standart dışı
+# portlara bağlantı kurmasına izin verir.
+- name: SELinux — haproxy_connect_any boolean
+  ansible.posix.seboolean:
+    name: haproxy_connect_any
+    state: true
+    persistent: true
+
+# Port etiketleri: HAProxy bu VM'de aşağıdaki portlara BIND eder.
+#   5432 → postgresql_port_t  (sistem tanımlı)
+#   5433 → tanımsız
+#   7000 → gatekeeper_port_t  (sistem tanımlı)
+# community.general.seport -m flag'i ile yerel politikaya override ekler.
+- name: "SELinux — {{ haproxy_write_port }}/tcp → http_port_t"
+  community.general.seport:
+    ports: "{{ haproxy_write_port }}"
+    proto: tcp
+    setype: http_port_t
+    state: present
+
+- name: "SELinux — {{ haproxy_read_port }}/tcp → http_port_t"
+  community.general.seport:
+    ports: "{{ haproxy_read_port }}"
+    proto: tcp
+    setype: http_port_t
+    state: present
+
+- name: "SELinux — yerel PgBouncer ön uçları → http_port_t"
+  community.general.seport:
+    ports: "{{ item }}"
+    proto: tcp
+    setype: http_port_t
+    state: present
+  loop:
+    - "{{ haproxy_pgb_write_port }}"
+    - "{{ haproxy_pgb_read_port }}"
+
+- name: "SELinux — {{ haproxy_stats_port }}/tcp → http_port_t"
+  community.general.seport:
+    ports: "{{ haproxy_stats_port }}"
+    proto: tcp
+    setype: http_port_t
+    state: present
+
+# Yerel SELinux policy dosyaları için kalıcı dizin.
+# /tmp yerine burada saklanır: reboot sonrası silinmez, idempotency bozulmaz.
+- name: /etc/selinux/targeted/local dizini
+  ansible.builtin.file:
+    path: /etc/selinux/targeted/local
+    state: directory
+    mode: "0755"
+
+# ── rhsmcertd-gpg modülü ─────────────────────────────────────────────
+# RHSM daemon'u (rhsmcertd_t) dnf GPG doğrulaması sırasında
+# gpg-agent'ı execute etmeye çalışır; RHEL 9 politikası buna izin vermiyor.
+- name: rhsmcertd-gpg SELinux policy — .te dosyası (kalıcı konum)
+  ansible.builtin.copy:
+    dest: /etc/selinux/targeted/local/rhsmcertd-gpg.te
+    mode: "0644"
+    content: |
+      module rhsmcertd-gpg 1.0;
+
+      require {
+          type gpg_agent_exec_t;
+          type rhsmcertd_t;
+          class file execute;
+      }
+
+      #============= rhsmcertd_t ==============
+      allow rhsmcertd_t gpg_agent_exec_t:file execute;
+  register: _rhsmcertd_te
+
+- name: rhsmcertd-gpg — yüklü mü kontrol et
+  ansible.builtin.shell: |
+      set -o pipefail
+      semodule -l | grep -qE "^rhsmcertd-gpg\b"
+  register: _rhsmcertd_installed
+  changed_when: false
+  failed_when: false
+
+- name: rhsmcertd-gpg SELinux policy — derle ve kur
+  ansible.builtin.shell: |
+    # Geçici dizin mktemp ile: /tmp/<sabit ad> root kabuğunda öngörülebilirdir;
+    # set -e olmadan saldırganın .pp dosyası kurulabilirdi.
+    set -euo pipefail
+    d=$(mktemp -d)
+    trap 'rm -rf "$d"' EXIT
+    checkmodule -M -m -o "$d/rhsmcertd-gpg.mod" /etc/selinux/targeted/local/rhsmcertd-gpg.te
+    semodule_package -o "$d/rhsmcertd-gpg.pp" -m "$d/rhsmcertd-gpg.mod"
+    semodule -X 300 -i "$d/rhsmcertd-gpg.pp"
+  when: _rhsmcertd_installed.rc != 0 or _rhsmcertd_te.changed
+  changed_when: true
+
+# ── haproxy-local modülü ─────────────────────────────────────────────
+# Daraltma: eski kural dac_override idi ve gerekçesi ("chroot
+# için") yanlıştı — chroot CAP_SYS_CHROOT ister. Gerçek ihtiyaç root-sahipli
+# cert/dizin OKUMASI; security rolü (systemd_hardening) aynı işi bilinçli
+# olarak daha dar CAP_DAC_READ_SEARCH ile çözer ve CapabilityBoundingSet
+# DAC_OVERRIDE'ı zaten dışlar (geniş kural ölüydü). SELinux izni de aynı
+# dar yetkiye çekildi.
+- name: HAProxy SELinux custom policy — .te dosyası (kalıcı konum)
+  ansible.builtin.copy:
+    dest: /etc/selinux/targeted/local/haproxy-local.te
+    mode: "0644"
+    content: |
+      module haproxy-local 1.1;
+
+      require {
+          type haproxy_t;
+          class capability dac_read_search;
+      }
+
+      #============= haproxy_t ==============
+      allow haproxy_t self:capability dac_read_search;
+  register: _haproxy_te
+
+- name: haproxy-local — yüklü mü kontrol et
+  ansible.builtin.shell: |
+      set -o pipefail
+      semodule -l | grep -qE "^haproxy-local\b"
+  register: _haproxy_local_installed
+  changed_when: false
+  failed_when: false
+
+- name: HAProxy SELinux custom policy — derle ve kur
+  ansible.builtin.shell: |
+    # Geçici dizin mktemp ile: /tmp/<sabit ad> root kabuğunda öngörülebilirdir;
+    # set -e olmadan saldırganın .pp dosyası kurulabilirdi.
+    set -euo pipefail
+    d=$(mktemp -d)
+    trap 'rm -rf "$d"' EXIT
+    checkmodule -M -m -o "$d/haproxy-local.mod" /etc/selinux/targeted/local/haproxy-local.te
+    semodule_package -o "$d/haproxy-local.pp" -m "$d/haproxy-local.mod"
+    semodule -X 300 -i "$d/haproxy-local.pp"
+  when: _haproxy_local_installed.rc != 0 or _haproxy_te.changed
+  changed_when: true
+
+# /run/haproxy pakette tmpfiles.d ile oluşturulur; ilk boot'ta
+# systemd-tmpfiles çalışmamışsa admin.sock için dizin eksik olabilir.
+# mode 0775: security rolü (RuntimeDirectoryMode=0775) ve tmpfiles.d ile
+# HİZALI — eski 0755 değeri iki rol arasında ping-pong "changed" üretiyordu.
+# SELinux: dizin var_run_t etiketiyle
+# oluşursa haproxy_t admin.sock'u BAĞLAYAMAZ ("cannot bind UNIX socket
+# (Permission denied)") ve servis hiç başlamaz. Kalıcı fcontext +
+# haproxy_var_run_t etiketi servis başlamadan ÖNCE burada verilir; security
+# rolü (03) aynı kuralı idempotent olarak yineler.
+# Sahiplik root:root olmalıdır: dizin
+# haproxy:haproxy iken root olarak başlayan master, sahibi olmadığı dizine
+# admin.sock yazmak için CAP_DAC_OVERRIDE ister; SELinux haproxy_t'ye bunu
+# vermez (AVC: dac_override) ve 03-security bounding set'i de bilinçli
+# olarak DAC_OVERRIDE içermez → servis ilk kurulumda hiç başlamaz.
+# RuntimeDirectory=haproxy (03-security) zaten her başlatmada dizini
+# root:root oluşturur; buradaki sahiplik onunla HİZALI tutulur.
+- name: /run/haproxy SELinux bağlamı kalıcı yap (haproxy_var_run_t)
+  community.general.sefcontext:
+    # equivalency '/run → /var/run': spec /var/run ile yazılmalı
+    target: '/var/run/haproxy(/.*)?'
+    setype: haproxy_var_run_t
+    state: present
+
+- name: /run/haproxy dizini oluştur
+  ansible.builtin.file:
+    path: /run/haproxy
+    state: directory
+    owner: root
+    group: root
+    mode: "0775"
+    setype: haproxy_var_run_t
+
+# --- HAProxy yapılandırması ------------------------------------------
+# ── Master CLI ─────────────────────────────────────────
+# Eski worker'lar admin.sock'a da yanıt verir; komutların GÜNCEL worker'a
+# gitmesi için master CLI gerekir (haproxy-cli başlığı). '-S' OPTIONS'a
+# KONULAMAZ: paket birimi aynı $OPTIONS'ı ExecStartPre'deki '-c' denetimine
+# de verir ve '-S' master-worker (-W) olmadan reddedilir → servis HİÇ
+# başlamaz. Yalnız ExecStart geçersiz kılınır.
+- name: haproxy.service.d dizini (ha_slice kapalıyken de var olsun)
+  ansible.builtin.file:
+    path: /etc/systemd/system/haproxy.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: HAProxy master CLI — systemd drop-in (yalnız ExecStart)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/haproxy.service.d/20-master-cli.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Ansible yönetir (roles/haproxy) — master CLI: /run/haproxy/master.cli
+      [Service]
+      ExecStart=
+      ExecStart=/usr/sbin/haproxy -Ws -S /run/haproxy/master.cli,mode,600 -f $CONFIG -p $PIDFILE $OPTIONS
+  register: _ha_master_cli
+
+- name: systemd daemon-reload (master CLI drop-in)  # noqa: no-handler — start'tan ÖNCE gerekli
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: _ha_master_cli is changed
+
+- name: haproxy-cli sarmalayıcısı (güncel worker'a komut)
+  ansible.builtin.template:
+    src: haproxy-cli.j2
+    dest: /usr/local/sbin/haproxy-cli
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: HAProxy yapılandırmasını dağıt
+  ansible.builtin.template:
+    src: haproxy.cfg.j2
+    dest: /etc/haproxy/haproxy.cfg
+    owner: root
+    group: haproxy
+    mode: "0640"
+    validate: haproxy -c -f %s
+  # stats auth parolası içerir: --diff çıktısına basılmasın.
+  # no_log yerine diff: false — validate hata iletisi görünür kalır.
+  diff: false
+  notify: restart haproxy
+
+- name: HAProxy başlat ve etkinleştir
+  ansible.builtin.service:
+    name: haproxy
+    state: started
+    enabled: true
+
+# Drop-in çalışan master'a reload ile GEÇMEZ (master yeniden exec edilirken
+# eski argv'sini kullanır) — restart gerekir. VIP sahibinde restart istemci
+# oturumlarını keser ve bu sürümde durdurma ~90 sn asılabilir:
+# OTOMATİK yapılmaz; önce VIP'siz LB, VIP sahibinde önce VIP taşınır.
+- name: Master CLI soketi etkin mi
+  ansible.builtin.stat:
+    path: /run/haproxy/master.cli
+  register: _ha_master_sock
+
+# Kalıcı önlem: master CAP_KILL olmadan worker'lara sinyal gönderemez
+# → reload yarım uygulanır (eski worker'lar yeni bağlantı alır), stop 90 sn
+# asılır. Sertleştirme drop-in'i değişse bile ETKİN yetki burada ölçülür.
+- name: HAProxy master etkin yetkisinde CAP_KILL var mı
+  ansible.builtin.shell: |
+    set -o pipefail
+    M=$(systemctl show -p MainPID --value haproxy)
+    [ -n "$M" ] && [ "$M" != "0" ] || { echo "calismiyor"; exit 0; }
+    B=$(awk '/^CapBnd/{print $2}' /proc/"$M"/status)
+    [ $(( 0x$B & 0x20 )) -ne 0 ] && echo "var" || echo "YOK"
+  register: _ha_capkill
+  changed_when: false
+  check_mode: false
+
+- name: "SORUN — HAProxy master'da CAP_KILL YOK (reload yarım uygulanır)"
+  ansible.builtin.fail:
+    msg: >-
+      Çalışan HAProxy master'ının yetki kümesinde CAP_KILL yok: reload sonrası
+      eski worker'lar durmaz ve yeni bağlantı almaya devam eder, stop 90 sn asılır.
+      security rolünü koşun (03-security --tags systemd) ve bakım
+      penceresinde haproxy'yi yeniden başlatın (VIP sahibinde önce VIP'i taşıyın).
+  when: (_ha_capkill.stdout | trim) == 'YOK'
+
+- name: "UYARI — HAProxy master CLI için restart bekleniyor"
+  ansible.builtin.debug:
+    msg: >-
+      /run/haproxy/master.cli yok — haproxy-cli admin.sock'a düşüyor (worker
+      belirsiz; lag-guard DRAIN'i güncel worker'a ulaşmayabilir). Bakım
+      penceresinde 'systemctl restart haproxy' (VIP sahibinde önce VIP'i taşıyın).
+  when: not _ha_master_sock.stat.exists
+
+# --- Firewall --------------------------------------------------------
+- name: Firewall — HAProxy stats portu
+  ansible.posix.firewalld:
+    port: "{{ haproxy_stats_port }}/tcp"
+    permanent: true
+    immediate: true
+    state: enabled
+
+# Doğrudan 5432/5433 YALNIZ izinli kaynaklardan. Eskiden
+# port kaynak kısıtsız açıktı — hatalı/yetkisiz bir istemci PgBouncer'ı
+# atlayıp PG yuvalarını tüketebiliyordu. İzinli: patroni + LB düğümleri
+# (db_test, kesinti sondası, HA doğrulaması, VIP testleri), VIP, sıçrama
+# sunucusu (fw_pg_extra_sources) ve lb_dogrudan_pg_kaynaklari.
+# SIRA: önce kaynak kuralları, SONRA açık port kaldırılır → izinli trafik
+# hiç kesilmez. (Yerel 127.0.0.1 PgBouncer ön uçları güvenlik duvarından geçmez.)
+- name: Doğrudan PG kaynak listesi
+  ansible.builtin.set_fact:
+    _lb_pg_kaynaklar: >-
+      {{ ((groups.get('patroni', []) + groups.get('haproxy', []))
+          | map('extract', hostvars, 'ansible_host') | list
+          + [haproxy_vip] + (fw_pg_extra_sources | default([]))
+          + (lb_dogrudan_pg_kaynaklari | default([]))) | unique }}
+
+- name: Firewall — doğrudan 5432/5433 yalnız izinli kaynaklardan
+  ansible.posix.firewalld:
+    zone: "{{ fw_public_zone | default('public') }}"
+    rich_rule: >-
+      rule family="ipv4" source address="{{ item.0 }}{{ '' if '/' in item.0 else '/32' }}"
+      port port="{{ item.1 }}" protocol="tcp" accept
+    permanent: true
+    immediate: true
+    state: enabled
+  loop: "{{ _lb_pg_kaynaklar | product([haproxy_write_port | string, haproxy_read_port | string]) | list }}"
+  loop_control:
+    label: "{{ item.0 }}:{{ item.1 }}"
+
+# Kaynak listesinden çıkan (envanterden silinen düğüm, listeden
+# alınan uygulama ağı) adreslerin kuralı kalıcı izinli kalmasın.
+# DİKKAT: karşılaştırma CIDR biçiminde (firewalld '/32' ekler). İlk sürüm
+# '\\1/32' geri başvurusu kullanıyordu; katlanmış YAML + Jinja kaçışında
+# bozulup TÜM kaynakları "fazla" saydı — kuru koşu yakaladı, uygulanmadı.
+# Kaçış gerektirmeyen '$' → '/32' eki kullanılır.
+- name: Firewall — mevcut 5432/5433 kaynak kuralları
+  ansible.builtin.shell: |
+    set -o pipefail
+    firewall-cmd --permanent --zone={{ fw_public_zone | default('public') }} --list-rich-rules \
+      | grep -E 'port port="({{ haproxy_write_port }}|{{ haproxy_read_port }})"' \
+      | grep -oE 'source address="[^"]+"' | cut -d'"' -f2 | sort -u || true
+  register: _lb_pg_mevcut
+  changed_when: false
+  check_mode: false
+
+- name: Firewall — listeden çıkmış kaynakların 5432/5433 kurallarını kaldır
+  ansible.posix.firewalld:
+    zone: "{{ fw_public_zone | default('public') }}"
+    rich_rule: >-
+      rule family="ipv4" source address="{{ item.0 }}"
+      port port="{{ item.1 }}" protocol="tcp" accept
+    permanent: true
+    immediate: true
+    state: disabled
+  loop: >-
+    {{ (_lb_pg_mevcut.stdout_lines
+        | reject('in', (_lb_pg_kaynaklar | select('search', '/') | list)
+                       + (_lb_pg_kaynaklar | reject('search', '/') | map('regex_replace', '$', '/32') | list))
+        | list)
+       | product([haproxy_write_port | string, haproxy_read_port | string]) | list }}
+  loop_control:
+    label: "{{ item.0 }}:{{ item.1 }}"
+
+- name: Firewall — kaynak kısıtsız eski 5432/5433 port kuralını kaldır
+  ansible.posix.firewalld:
+    port: "{{ item }}"
+    permanent: true
+    immediate: true
+    state: disabled
+  loop:
+    - "{{ haproxy_write_port }}/tcp"
+    - "{{ haproxy_read_port }}/tcp"
+
+# --- TLS bind protokol geçişi — kendini-iyileştirme -----------------
+# 'restart haproxy' handler'ı reloaded (SIGUSR2) kullanır → sıfır-kesinti
+# (veri düzlemi 5432/5433 bağlantıları korunur; bu bind'ler her iki modda
+# da 'mode tcp' olduğundan protokol değişmez). ANCAK stats bind protokolü
+# TLS aç/kapa ile http↔https değişince hitless reload eski worker'ı eski
+# soketle canlı tutar → yanlış protokolde dinlemeye devam eder (TLS açıkken
+# düz-http hâlâ kimlik-bilgili stats sunar = güvenlik açığı). Bu geçişte
+# tek seferlik restart şarttır. Fresh install'da ve kararlı durumda
+# TETİKLENMEZ (ilk başlatma doğru protokolde bind eder).
+- name: Bekleyen handler'ları uygula (reload'u şimdi tetikle)
+  ansible.builtin.meta: flush_handlers
+
+- name: "HAProxy stats — yanlış protokol dinleyicisi (eski worker) tespiti"
+  ansible.builtin.shell: |
+    # curl -w '%{http_code}' bağlantı başarısızsa zaten "000" yazar; ayrıca
+    # '|| echo 000' EKLEME (aksi halde "000000" oluşur → yanlış STALE).
+    http=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:{{ haproxy_stats_port }}/ --max-time 3 2>/dev/null); http=${http:-000}
+    https=$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:{{ haproxy_stats_port }}/ --max-time 3 2>/dev/null); https=${https:-000}
+    if {{ 'true' if (infra_tls_enabled | bool) else 'false' }}; then
+      [ "$http" != "000" ] && echo STALE || echo CLEAN
+    else
+      [ "$https" != "000" ] && echo STALE || echo CLEAN
+    fi
+  register: _haproxy_stale
+  changed_when: false
+  failed_when: false
+
+- name: "HAProxy — bind protokol geçişi: eski worker temizleniyor (restart)"
+  ansible.builtin.service:
+    name: haproxy
+    state: restarted
+  when: "'STALE' in _haproxy_stale.stdout"
+
+# =====================================================================
+#  Replika lag-guard — geciken replikayı okuma havuzundan DRAIN et
+#  (Patroni /cluster + HAProxy admin soketi; health-check'e dokunmaz —
+#   /replica?lag= yaklaşımının 503→RST gürültüsü bilinçli olarak
+#   kullanılmadı, gerekçe script başlığında ve README.md'de)
+# =====================================================================
+# LOG HİJYENİ: timer + oneshot modeli KALDIRILDI — her 15s
+# tetikte systemd 3 INFO satırı yazıyordu (Starting/Finished/Deactivated
+# ≈ günde 5700+ satır /var/log/messages). Yeni model: script kendi içinde
+# {{ haproxy_lag_guard_interval_sec }}s döngü kuran SÜREKLİ daemon; unit bir
+# kez başlar, normal durumda hiç log üretmez (yalnızca durum değişiminde).
+- name: pg-replica-lag-guard scripti
+  ansible.builtin.template:
+    src: pg-replica-lag-guard.sh.j2
+    dest: /usr/local/sbin/pg-replica-lag-guard.sh
+    owner: root
+    group: root
+    mode: "0750"
+  when: haproxy_lag_guard_enabled | bool
+  notify: restart pg-replica-lag-guard
+
+- name: pg-replica-lag-guard systemd service (sürekli daemon)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/pg-replica-lag-guard.service
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Geciken PostgreSQL replikasini HAProxy okuma havuzundan al
+      After=haproxy.service network-online.target
+      # PartOf: haproxy stop/restart bu servise de yansır (yalnız başına koşmaz)
+      PartOf=haproxy.service
+
+      [Service]
+      Type=simple
+      ExecStart=/usr/local/sbin/pg-replica-lag-guard.sh
+      Restart=on-failure
+      RestartSec=10
+      # HA düğümünde her ilave servis limitli çalışır (README.md kuralı)
+      CPUQuota=10%
+      MemoryMax=128M
+      OOMScoreAdjust=800
+      Nice=10
+
+      [Install]
+      WantedBy=multi-user.target
+  when: haproxy_lag_guard_enabled | bool
+  notify:
+    - systemd daemon-reload (haproxy)
+    - restart pg-replica-lag-guard
+
+# Eski timer birimini temizle (migration — timer modelli eski kurulumlar)
+- name: Eski timer birimi var mı?
+  ansible.builtin.stat:
+    path: /etc/systemd/system/pg-replica-lag-guard.timer
+  register: _lag_guard_timer_unit
+
+- name: pg-replica-lag-guard eski timer durdur ve kaldır
+  ansible.builtin.systemd:
+    name: pg-replica-lag-guard.timer
+    enabled: false
+    state: stopped
+  failed_when: false
+  when: _lag_guard_timer_unit.stat.exists
+
+- name: Eski timer birimi dosyasını sil
+  ansible.builtin.file:
+    path: /etc/systemd/system/pg-replica-lag-guard.timer
+    state: absent
+  notify: systemd daemon-reload (haproxy)
+
+- name: pg-replica-lag-guard daemon etkinleştir ve başlat
+  ansible.builtin.systemd:
+    name: pg-replica-lag-guard.service
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: haproxy_lag_guard_enabled | bool
+
+- name: pg-replica-lag-guard devre dışı (haproxy_lag_guard_enabled=false)
+  ansible.builtin.systemd:
+    name: pg-replica-lag-guard.service
+    enabled: false
+    state: stopped
+    daemon_reload: true
+  failed_when: false
+  when: not (haproxy_lag_guard_enabled | bool)

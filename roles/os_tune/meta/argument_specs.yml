@@ -1,0 +1,33 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# os_tune rolü giriş sözleşmesi (enterprise arg validation deseni —
+# auto_tune/meta/argument_specs.yml ile aynı yaklaşım)
+argument_specs:
+  main:
+    short_description: RHEL tuned profil yönetimi + KSM devre dışı bırakma
+    description:
+      - Inventory grubuna göre (patroni/haproxy) proje tuned profilini kurar
+        ve uygular; reapply_sysctl=1 invariantını garanti eder; KSM/ksmtuned
+        servislerini durdurup maskeler.
+    options:
+      os_tune_enabled:
+        type: bool
+        default: true
+        description: Rolün tamamını aç/kapat (kapalıyken mevcut profil korunur)
+      os_tune_profile_patroni:
+        type: str
+        default: patroni-postgresql
+        description: PostgreSQL düğümlerine uygulanacak tuned profil adı
+      os_tune_profile_haproxy:
+        type: str
+        default: patroni-haproxy
+        description: HAProxy/PgBouncer düğümlerine uygulanacak tuned profil adı
+      os_tune_run_verify:
+        type: bool
+        default: true
+        description: tuned-adm verify çalıştır (bilgilendirme — deploy düşürmez)
+      os_tune_disable_ksm:
+        type: bool
+        default: true
+        description: ksm/ksmtuned servislerini durdur+maskele, sayfaları geri ayır

@@ -1,0 +1,111 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  reboot_check.yml — Reboot GEREKLİ Mİ? (canlı durum doğrulaması)
+#
+#  AMAÇ (enterprise idempotency):
+#    Kurulmuş bir sistemde playbook tekrar koşulduğunda REBOOT ancak
+#    şu iki durumda yapılır (sec_reboot_policy: auto):
+#      1) İlk sertleştirme (marker yok/sürüm farklı) → boot-sonrası
+#         sağlamlık bir kez doğrulanır.
+#      2) İstenen durum ONLINE uygulanamadı (aşağıdaki canlı kontroller).
+#
+#  Bu dosya HİÇBİR değişiklik yapmaz — yalnızca okur ve fact üretir:
+#    _sec_first_hardening : bool
+#    _sec_reboot_reasons  : list (boş = online durum istenen durumla eşleşiyor)
+# =====================================================================
+
+- name: İlk-sertleştirme marker'ını oku
+  ansible.builtin.slurp:
+    src: "{{ sec_hardening_marker }}"
+  register: _sec_marker_raw
+  failed_when: false
+
+- name: İlk-sertleştirme durumunu belirle
+  ansible.builtin.set_fact:
+    _sec_first_hardening: >-
+      {{ _sec_marker_raw.content is not defined
+         or (_sec_marker_raw.content | b64decode | trim) != (sec_hardening_version | string) }}
+
+# ── Canlı durum kontrolleri ──────────────────────────────────────────
+# Her kontrol istenen-durum ile canlı-durumu karşılaştırır. Uygulanan
+# online mekanizmalar (tmp.mount start, remount, sysctl --system)
+# başarılıysa buradan hiçbir neden çıkmaz → reboot yok.
+
+- name: Canlı /tmp mount seçenekleri
+  ansible.builtin.command: findmnt -n -o OPTIONS /tmp
+  register: _live_tmp
+  changed_when: false
+  failed_when: false
+  check_mode: false   # canlı durum yoklaması: --check'te boş kalıp sahte 'reboot=EVET' üretiyordu
+
+- name: Canlı /dev/shm mount seçenekleri
+  ansible.builtin.command: findmnt -n -o OPTIONS /dev/shm
+  register: _live_shm
+  changed_when: false
+  failed_when: false
+  check_mode: false   # canlı durum yoklaması: --check'te boş kalıp sahte 'reboot=EVET' üretiyordu
+
+- name: Canlı /proc mount seçenekleri
+  ansible.builtin.command: findmnt -n -o OPTIONS /proc
+  register: _live_proc
+  changed_when: false
+  failed_when: false
+  check_mode: false   # canlı durum yoklaması: --check'te boş kalıp sahte 'reboot=EVET' üretiyordu
+
+- name: Canlı overcommit değeri
+  ansible.builtin.command: sysctl -n vm.overcommit_memory
+  register: _live_overcommit
+  changed_when: false
+  failed_when: false
+  check_mode: false   # canlı durum yoklaması: --check'te boş kalıp sahte 'reboot=EVET' üretiyordu
+
+- name: Canlı PSI durumu (/proc/pressure)
+  ansible.builtin.stat:
+    path: /proc/pressure/cpu
+  register: _live_psi
+
+- name: PSI reboot işareti var mı? (kernel_tune bıraktı)
+  ansible.builtin.stat:
+    path: "{{ kernel_tune_psi_marker | default('/run/patroni-kurulum-psi-reboot-gerekli') }}"
+  register: _live_psi_marker
+
+- name: Audit kural işareti var mı? (audit.yml bıraktı)
+  ansible.builtin.stat:
+    path: "{{ sec_audit_reboot_marker }}"
+  register: _live_audit_marker
+
+- name: Reboot nedenlerini hesapla (canlı ≠ istenen)
+  ansible.builtin.set_fact:
+    _sec_reboot_reasons: >-
+      {{ (['/tmp tmpfs sertleştirmesi canlı uygulanamadı: ' ~ _live_tmp.stdout]
+          if (['noexec','nosuid','nodev']
+              | difference(_live_tmp.stdout | default('') | split(',')) | length > 0)
+          else [])
+       + (['/dev/shm noexec canlı uygulanamadı: ' ~ _live_shm.stdout]
+          if ('noexec' not in (_live_shm.stdout | default('')))
+          else [])
+       + (['/proc hidepid canlı uygulanamadı: ' ~ _live_proc.stdout]
+          if ('hidepid' not in (_live_proc.stdout | default('')))
+          else [])
+       + (['vm.overcommit_memory=' ~ (_live_overcommit.stdout | default('?'))
+           ~ ' (istenen: ' ~ (sysctl_overcommit_memory | string) ~ ')']
+          if ((_live_overcommit.stdout | default('')) != (sysctl_overcommit_memory | string))
+          else [])
+       + (['PSI (psi=1) yazıldı ancak /proc/pressure YOK — etkinleşmesi için '
+           ~ 'yeniden başlatma gerekiyor (KB 5211481)']
+          if ((not _live_psi.stat.exists) and (_live_psi_marker.stat.exists | default(false)))
+          else [])
+       + (['audit kuralları değişti ancak kilitli (enabled 2) - yeniden başlatmada yüklenir']
+          if (_live_audit_marker.stat.exists | default(false))
+          else []) }}
+
+- name: Reboot değerlendirme özeti
+  ansible.builtin.debug:
+    msg: >-
+      İlk sertleştirme: {{ 'EVET (marker yok/sürüm farklı → tek seferlik reboot doğrulaması)'
+                            if _sec_first_hardening | bool else 'hayır (marker: v' ~ sec_hardening_version ~ ')' }} |
+      Canlı durum: {{ 'istenen durumla eşleşiyor — reboot nedeni yok'
+                      if _sec_reboot_reasons | length == 0
+                      else 'UYUŞMAZLIK → ' ~ (_sec_reboot_reasons | join(' ; ')) }}

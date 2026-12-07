@@ -1,0 +1,33 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  06-health-report.yml — Altyapı Sağlık Kontrolü ve Raporu
+#  Sürüm  : v1.0  (patroni-kurulum — enterprise)
+#
+#  Kullanım:
+#    ansible-playbook -i inventory/infra.yml 06-health-report.yml \
+#      --vault-password-file .vault_pass
+#
+#  Seçenekler:
+#    -e health_since_hours=48     → son 48 saatlik logları analiz et
+#    -e health_log_lines=200      → daha fazla log satırı
+#    -e health_report_dir=/tmp/r  → farklı rapor dizini
+#    -e health_pcp_enabled=false  → PCP metriklerini atla
+#
+#  Çıktı:
+#    reports/infra-health-YYYY-MM-DD-HHMM.html   (ayrıntılı)
+#    reports/infra-health-YYYY-MM-DD-HHMM.txt    (özet)
+#
+#  Desteklenen OS:
+#    RHEL 8 / 9 / 10 ve türevleri (AlmaLinux, Rocky Linux, OEL)
+# =====================================================================
+
+- name: Altyapı sağlık verilerini topla
+  hosts: all,!localhost
+  gather_facts: true
+  any_errors_fatal: false
+  ignore_unreachable: true
+
+  roles:
+    - infra_health

@@ -1,0 +1,169 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  Servis yüzeyi daraltma
+#
+#  Kullanıcı politikası: mimarinin gerektirdiği servisler (patroni, etcd,
+#  haproxy, pgbouncer, pgbackrest, keepalived, chrony, sssd, ssh) ve
+#  bunların zorunlu bağımlılıkları dışındaki servisler KAPALI olmalı.
+#
+#  YÖNTEM: kör "beyaz-liste dışını kapat" YAPILMAZ (dbus/NetworkManager/
+#  getty gibi sistem-kritik birimleri düşürme riski). Bunun yerine canlı
+#  envanter analiziyle (3 düğüm tipi × 53 benzersiz birim)
+#  sınıflandırılmış, GEREKSİZLİĞİ DOĞRULANMIŞ açık kapatma listesi uygulanır.
+#
+#  ── Analiz özeti (enabled birimlerin sınıflandırması) ────────────────
+#  Mimari servisler (KALIR): patroni, etcd, haproxy, keepalived,
+#    pgbouncer(+ -ro), pgbackrest-tls-server, pg-replica-lag-guard,
+#    chronyd, sshd, sssd + sssd-kcm.socket + oddjobd (SSSD/IPA mkhomedir)
+#  Zorunlu altyapı (KALIR): NetworkManager(+dispatcher,+wait-online),
+#    dbus-broker + dbus.socket, firewalld, auditd (güvenlik politikası),
+#    crond (etcd snapshot + pgBackRest zamanlamaları!), getty@,
+#    lvm2-monitor + lvm2-lvmpolld.socket + dm-event.socket (LVM depolama),
+#    rsyslog (HAProxy log ayrıştırma), tuned (os_tune profilleri),
+#    irqbalance, qemu-guest-agent (KVM yönetimi), rhsmcertd (Satellite),
+#    pmcd/pmlogger/pmie/pmproxy + sysstat (PCP izleme), thp-disable
+#    (pg_tune), systemd-* (boot-update/network-generator/pstore),
+#    selinux-autorelabel-mark, microcode, kdump (bilinçli tutuldu; smartd
+#    yok — smartmontools yalnız pcp-pmda-smart bağımlılığıydı)
+#  GEREKSİZ (bu görevle kapatılır): aşağıdaki sec_service_surface_disable
+# =====================================================================
+
+# masked: disable YETMEZ — sonraki paket kurulumları preset ile birimi
+# yeniden enable edebiliyor (sıfırdan kurulumda görüldü: 03-security'de
+# kapatılan lm_sensors'ı 04-pcp'nin PMDA bağımlılığı geri açtı). Mask,
+# paket preset'lerine karşı da kalıcıdır; geri almak için: systemctl unmask.
+- name: Gereksiz servisleri durdur, devre dışı bırak ve maskele
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+    masked: "{{ sec_service_surface_mask }}"
+  loop: "{{ sec_service_surface_disable }}"
+  register: _svc_surface
+  # Birim kurulu değilse (ör. avahi/cups hiç yüklenmemiş) hata sayılmaz;
+  # gerçek hatalar (izin, bağımlılık) yükseltilir.
+  failed_when: >-
+    _svc_surface is failed and
+    ('Could not find the requested service' not in (_svc_surface.msg | default(''))) and
+    ('does not exist' not in (_svc_surface.msg | default('')))
+  when: sec_service_surface_enabled | bool
+
+# Gereksiz paketleri KÖKTEN kaldır (maskelemeden farklı: birim/timer/path
+# tamamen gider). insights-* base imajda gelir; bu ortamda kullanılmaz.
+# autoremove ile yalnız-bağımlılık kalan paketler de temizlenir. Kaldırma,
+# maske symlink'i bırakmasın diye önce ilgili birimler unmask edilir.
+- name: Gereksiz paket birimlerinin olası maskesini kaldır (dangling symlink önlemi)
+  ansible.builtin.command: "systemctl unmask {{ item }}"
+  loop:
+    - insights-client.service
+    - insights-client-boot.service
+    - insights-client.timer
+    - insights-client-results.path
+  changed_when: false
+  failed_when: false
+  when:
+    - sec_service_surface_enabled | bool
+    - sec_packages_absent | default([]) | length > 0
+
+- name: Gereksiz paketleri kaldır (insights vb.)
+  ansible.builtin.dnf:
+    name: "{{ sec_packages_absent }}"
+    state: absent
+    autoremove: true
+  register: _pkg_absent
+  when:
+    - sec_service_surface_enabled | bool
+    - sec_packages_absent | default([]) | length > 0
+
+- name: Paket kaldırma sonrası systemd yeniden yükle (artık birimler)
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when:
+    - sec_service_surface_enabled | bool
+    - _pkg_absent is defined and (_pkg_absent is changed)
+
+# cloud-init: disable yeterlidir ama resmi kalıcı anahtar bu dosyadır —
+# paket güncellemesi/yeniden enable senaryolarında da kapalı kalır.
+# Paket kurulu değilse (PCI-DSS imajı) birim maskeli olarak
+# servis listesinde görünür ama /etc/cloud yoktur: dosya yazılmaz.
+- name: cloud-init yapılandırma dizini var mı
+  ansible.builtin.stat:
+    path: /etc/cloud
+  register: _sec_cloud_dizin
+  when:
+    - sec_service_surface_enabled | bool
+    - ansible_facts.services['cloud-init.service'] is defined
+
+- name: cloud-init kalıcı kapatma dosyası (/etc/cloud/cloud-init.disabled)
+  ansible.builtin.copy:
+    dest: /etc/cloud/cloud-init.disabled
+    content: |
+      # Ansible security rolü (service_surface) tarafından oluşturuldu.
+      # Bu dosya varken cloud-init hiçbir aşamada çalışmaz.
+    mode: "0644"
+  when:
+    - sec_service_surface_enabled | bool
+    - ansible_facts.services['cloud-init.service'] is defined
+    - _sec_cloud_dizin.stat.isdir | default(false)
+
+# ── Guest fstrim.timer kapat ─────────────────────────────────────────
+# Gerekçe: trim host tarafında merkezi
+# yönetilir; guest'lerin haftalık fstrim'i hem gereksiz hem de havuz
+# genelinde eşzamanlı discard riskini büyütür. Karar: guest fstrim.timer
+# kapalı. Taze şablonda enabled geldiğinden rolde kalıcılaştırıldı —
+# elle kapatma VM sıfırlamasında geri geliyordu.
+- name: Guest fstrim.timer devre dışı (trim host'ta merkezi yönetilir)
+  ansible.builtin.systemd:
+    name: fstrim.timer
+    enabled: false
+    state: stopped
+  when: sec_service_surface_enabled | bool
+  failed_when: false   # birim hiç yoksa (minimal imaj) sessizce geç
+
+# ── Mimari servislerin AKTİF olduğunun doğrulaması ───────────────────
+# Grup-duyarlı beklenti: her düğüm tipinde kendi zorunlu seti çalışıyor
+# olmalı (yüzey daraltma yanlışlıkla gerekli bir şey düşürdüyse burada
+# net mesajla yakalanır).
+# Yedek sunucusunda TLS sunucusu küme (stanza) başına örnektir
+# (pgbackrest-tls-server@<stanza>); eski düzende tek birim.
+- name: Yedek sunucusunda bu kümenin TLS sunucu örneği var mı
+  ansible.builtin.stat:
+    path: "/etc/pgbackrest/sunucu/{{ pgbackrest_stanza }}.conf"
+  register: _sec_pgb_ornek
+  when:
+    - sec_service_surface_enabled | bool
+    - "'backup' in group_names"
+
+- name: Zorunlu servis beklentisini oluştur (grup-duyarlı)
+  ansible.builtin.set_fact:
+    _sec_required_services: >-
+      {{ (['chronyd', 'sshd', 'sssd', 'firewalld', 'auditd', 'crond'])
+         + (['patroni', 'etcd'] if 'patroni' in group_names else [])
+         + (['pgbackrest-tls-server'] if ('patroni' in group_names
+              and (backup_enabled | default(false) | bool)) else [])
+         + ([('pgbackrest-tls-server@' ~ pgbackrest_stanza)
+               if (_sec_pgb_ornek.stat.exists | default(false)) else 'pgbackrest-tls-server']
+            if ('backup' in group_names and (backup_enabled | default(false) | bool)) else [])
+         + (['haproxy', 'keepalived', 'pgbouncer'] if 'haproxy' in group_names else []) }}
+  when: sec_service_surface_enabled | bool
+
+- name: Zorunlu servislerin aktif olduğunu doğrula
+  ansible.builtin.command: systemctl is-active {{ _sec_required_services | join(' ') }}
+  register: _sec_req_active
+  changed_when: false
+  failed_when: false
+  check_mode: false   # salt okunur yoklama — --check'te boş kalıp assert'i düşürüyordu
+  when: sec_service_surface_enabled | bool
+
+- name: Zorunlu servis doğrulama sonucu
+  ansible.builtin.assert:
+    that: (_sec_req_active.stdout_lines | select('equalto', 'active') | list | length) == (_sec_required_services | length)
+    fail_msg: >-
+      Zorunlu servislerden en az biri aktif değil —
+      beklenen: {{ _sec_required_services | join(', ') }} ·
+      durumlar: {{ _sec_req_active.stdout_lines | default([]) | join(', ') }}
+      — servis yüzeyi daraltması bir bağımlılığı düşürmüş olabilir; inceleyin.
+    success_msg: "Zorunlu servisler aktif: {{ _sec_required_services | join(', ') }}"
+  when: sec_service_surface_enabled | bool

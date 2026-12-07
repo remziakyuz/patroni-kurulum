@@ -1,0 +1,58 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  KSM (Kernel Samepage Merging) — DB sunucusunda kapatılır
+#
+#  KSM, aynı içerikli bellek sayfalarını birleştirerek RAM tasarrufu
+#  sağlar; yalnızca ÇOK sayıda benzer VM barındıran hipervizörlerde
+#  anlamlıdır. PostgreSQL düğümünde:
+#    - ksmd sürekli sayfa tarar → CPU israfı
+#    - birleşen sayfaya ilk yazma copy-on-write → gecikme sıçraması
+#    - huge page'ler zaten birleştirilmez → kazanç sıfır
+#  ksmtuned paketi kuruluysa servisleri durdurulur ve maskelenir;
+#  birleşmiş sayfalar varsa geri ayrılır (run=2 → unmerge).
+# =====================================================================
+
+- name: KSM servis birimlerini tespit et
+  ansible.builtin.command: systemctl list-unit-files --no-legend ksm.service ksmtuned.service
+  register: _ksm_units
+  changed_when: false
+  failed_when: false
+
+- name: KSM servislerini durdur, devre dışı bırak ve maskele
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: stopped
+    enabled: false
+    masked: true
+  loop: "{{ _ksm_units.stdout_lines | map('split') | map('first') | list }}"
+  when: _ksm_units.stdout_lines | length > 0
+
+- name: KSM çalışma durumu ve birleşmiş sayfa sayısını oku
+  ansible.builtin.shell: |
+    set -o pipefail
+    if [ -f /sys/kernel/mm/ksm/run ]; then
+      echo "run=$(cat /sys/kernel/mm/ksm/run) shared=$(cat /sys/kernel/mm/ksm/pages_shared)"
+    else
+      echo "yok"
+    fi
+  register: _ksm_state
+  changed_when: false
+
+# run=2: ksmd durur VE birleşmiş tüm sayfalar geri ayrılır (unmerge).
+- name: KSM'i kapat ve birleşmiş sayfaları geri ayır
+  ansible.builtin.shell: echo 2 > /sys/kernel/mm/ksm/run
+  when:
+    - "'yok' not in _ksm_state.stdout"
+    - "'run=1' in _ksm_state.stdout or 'shared=0' not in _ksm_state.stdout"
+  changed_when: true
+
+- name: KSM durumu
+  ansible.builtin.debug:
+    msg: >-
+      KSM: {{ 'kernel arayüzü yok (derlenmemiş) — işlem gerekmez'
+              if 'yok' in _ksm_state.stdout
+              else _ksm_state.stdout ~ ' | servisler: '
+                   ~ (_ksm_units.stdout_lines | map('split') | map('first') | join(', ')
+                      if _ksm_units.stdout_lines | length > 0 else 'kurulu değil') }}

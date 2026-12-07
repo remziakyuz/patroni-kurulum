@@ -1,0 +1,329 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# ── PCP (Performance Co-Pilot) kurulum kontrolü ───────────────────────
+- name: PCP kurulu mu kontrol et
+  ansible.builtin.shell: command -v pmrep >/dev/null 2>&1 && echo "installed" || echo "not-installed"
+  register: _pcp_available
+  changed_when: false
+  ignore_errors: true
+
+# ── Anlık PCP metrikleri ──────────────────────────────────────────────
+- name: PCP anlık sistem metrikleri
+  ansible.builtin.shell: |
+    _t={{ health_pcp_interval }}s
+    _s={{ health_pcp_samples }}
+    pmrep -t "$_t" -s "$_s" \
+      -o csv --no-header \
+      kernel.cpu.util.user \
+      kernel.cpu.util.sys \
+      kernel.cpu.util.wait \
+      mem.util.used \
+      mem.util.free \
+      mem.util.cached \
+      disk.all.read_bytes \
+      disk.all.write_bytes \
+      network.interface.in.bytes \
+      network.interface.out.bytes \
+      2>/dev/null | tail -1
+  register: _pcp_current
+  changed_when: false
+  ignore_errors: true
+  when: _pcp_available.stdout == "installed"
+
+- name: PCP geçmiş metrikler (son {{ health_since_hours }} saat, ham CSV dökümü — {{ health_pcp_history_step }} aralık)
+  ansible.builtin.shell: |
+    archive_dir="/var/log/pcp/pmlogger/$(hostname)"
+    if [ -d "$archive_dir" ]; then
+      # --no-header kaldırıldı: kolon başlıkları (metrik adları) otomatik eklenir
+      # -Z: arşiv okuması düğümün saat
+      # diliminde basılır — -Z olmadan pmrep arşiv dilimini (UTC) gösteriyordu
+      # (örnek: yerel 21:45 iken 18:45) → rapor zamanları loglarla 3 sa kayıktı.
+      # NOT: Bu blok rapordaki HAM tablo dökümüdür. Kritik sistemlerde kısa süreli
+      # anomalileri kaçırmamak için dakika-hassas ({{ health_pcp_history_step }})
+      # örneklenir. Top-N aggregasyonu ({{ health_pcp_analysis_step }}) ile aynı
+      # granülerlikte çalışır → tablodaki spike anlarıyla top-consumer analizi hizalıdır.
+      pmrep -a "$archive_dir" -Z "$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)" \
+        -S "-{{ health_since_hours }}hours" -T "now" \
+        -t {{ health_pcp_history_step }} -o csv \
+        kernel.cpu.util.user \
+        kernel.cpu.util.sys \
+        kernel.cpu.util.wait \
+        mem.util.used \
+        disk.all.read_bytes \
+        disk.all.write_bytes \
+        2>/dev/null
+    else
+      echo "pcp-archive-not-found:$archive_dir"
+    fi
+  register: _pcp_history
+  changed_when: false
+  ignore_errors: true
+  when: _pcp_available.stdout == "installed"
+
+- name: PCP arsiv analizi — en fazla kaynak kullanan uygulamalar
+  ansible.builtin.shell: |
+    archive_dir="/var/log/pcp/pmlogger/$(hostname)"
+    hours="{{ health_pcp_analysis_hours }}"
+    top_n="{{ health_pcp_top_n }}"
+
+    if [ ! -d "$archive_dir" ]; then
+      echo "arsiv-bulunamadi"
+      exit 0
+    fi
+
+    # Per-process metrik oneki arsivden otomatik algilanir:
+    # hotproc (pcp_setup pcp_proc_logging=hotproc/both) → proc (eski arsivler)
+    proc_ok=0
+    pp="proc"
+    if pminfo -a "$archive_dir" hotproc.psinfo.utime >/dev/null 2>&1; then
+      proc_ok=1; pp="hotproc"
+    elif pminfo -a "$archive_dir" proc.psinfo.utime >/dev/null 2>&1; then
+      proc_ok=1
+    fi
+
+    # Bir metrik icin top-N uygulamalari bul (proc bazli)
+    pcp_top() {
+      local metric="$1" unit="$2" div="${3:-1}"
+      pmrep -a "$archive_dir" -Z "$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)" -S "-${hours}hours" -T "now" \
+        -t {{ health_pcp_analysis_step }} -i '.*' -o csv "$metric" 2>/dev/null | \
+      awk -F',' -v top_n="$top_n" -v unit="$unit" -v div="$div" '
+        NR==1 {
+          for (i=2; i<=NF; i++) {
+            h=$i
+            gsub(/"/, "", h)                              # tirnaklari temizle
+            if (h ~ /\[/) { sub(/^[^[]*\[/,"",h); sub(/\].*$/,"",h) }  # "metric[PID cmd]"
+            else { sub(/^[^ ]*-/,"",h) }                 # "metric-PID cmd" → metrik onekini soy
+            sub(/^[0-9]+ /, "", h)    # bas PID kaldir
+            sub(/.*\//, "", h)        # tam yol varsa basename birak
+            sub(/ .*/, "", h)         # argumanlari kaldir
+            gsub(/[()]/, "", h)       # kernel-thread parantezlerini soy
+            col_name[i] = (h == "" || h ~ /^[0-9]+$/) ? "pid-" i : h
+          }
+          next
+        }
+        NR==2 { next }
+        /^[0-9]/ {
+          rc++
+          for (i=2; i<=NF; i++) {
+            if ($i != "N/A" && $i != "" && $i+0 >= 0) {
+              row_sum[col_name[i]] += $i+0
+            }
+          }
+        }
+        END {
+          if (rc == 0) { exit }
+          for (nm in row_sum) {
+            avg = (row_sum[nm] / rc) / div
+            if (avg > 0) print avg, nm
+          }
+        }
+      ' | sort -rn | head -"$top_n" | \
+        awk -v u="$unit" 'BEGIN{n=0} {n++; printf "  %-28s %10.2f %s\n",$2,$1,u} END{if(n==0)print "  (veri yok)"}'
+    }
+
+    # Sistem geneli metrikler
+    pcp_sys() {
+      pmrep -a "$archive_dir" -Z "$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)" -S "-${hours}hours" -T "now" \
+        -t {{ health_pcp_analysis_step }} -o csv "$@" 2>/dev/null | \
+      awk -F',' '
+        NR==1 { for(i=2;i<=NF;i++) hdr[i]=$i; next }
+        NR==2 { next }
+        /^[0-9]/ { n++; for(i=2;i<=NF;i++) if($i!="N/A"&&$i!="") s[i]+=$i+0 }
+        END {
+          if(n==0) { print "  (veri yok)"; exit }
+          for(i=2;i in s;i++) printf "  %-35s avg=%8.2f\n", hdr[i], s[i]/n
+        }
+      '
+    }
+
+    # Aygit bazli metrik
+    pcp_dev() {
+      local metric="$1" unit="$2" div="${3:-1}"
+      pmrep -a "$archive_dir" -Z "$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)" -S "-${hours}hours" -T "now" \
+        -t {{ health_pcp_analysis_step }} -i '.*' -o csv "$metric" 2>/dev/null | \
+      awk -F',' -v top_n="$top_n" -v unit="$unit" -v div="$div" -v m="$metric" '
+        NR==1 {
+          for(i=2;i<=NF;i++) {
+            h=$i; gsub(/"/,"",h)
+            if (h ~ /\[/) { sub(/.*\[/,"",h); sub(/\].*/,"",h) }  # köşeli-parantez format
+            else { sub("^" m "[-]","",h) }                        # tire format: metrik önekini soy
+            dev[i]=h
+          }
+          next
+        }
+        NR==2 { next }
+        /^[0-9]/ { n++; for(i=2;i<=NF;i++) if($i!="N/A"&&$i!="") s[dev[i]]+=$i+0 }
+        END {
+          if(n==0) { print "  (veri yok)"; exit }
+          for(d in s) { avg=s[d]/n/div; if(avg>0.01) print avg, d }
+        }
+      ' | sort -rn | head -"$top_n" | \
+        awk -v u="$unit" '{printf "  %-20s %10.2f %s\n", $2, $1, u}'
+    }
+
+    echo "Analiz : son ${hours} saat | top-${top_n} | arsiv: $archive_dir"
+    if [ "$proc_ok" -eq 1 ]; then
+      echo "Mod    : uygulama bazli (${pp}.* arsivde mevcut)"
+    else
+      echo "Mod    : sistem+aygit bazli (proc/hotproc arsivde kayitli degil)"
+    fi
+    echo ""
+
+    echo "=CPU="
+    if [ "$proc_ok" -eq 1 ]; then
+      cpu_out=$(pmrep -a "$archive_dir" -Z "$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)" -S "-${hours}hours" -T "now" \
+        -t {{ health_pcp_analysis_step }} -i '.*' -o csv \
+        ${pp}.psinfo.utime ${pp}.psinfo.stime 2>/dev/null | \
+      awk -F',' -v top_n="$top_n" '
+        NR==1 {
+          for(i=2;i<=NF;i++) {
+            h=$i
+            gsub(/"/, "", h)
+            if (h ~ /\[/) { sub(/^[^[]*\[/,"",h); sub(/\].*$/,"",h) }  # "metric[PID cmd]"
+            else { sub(/^[^ ]*-/,"",h) }                 # "metric-PID cmd" → metrik onekini soy
+            sub(/^[0-9]+ /,"",h); sub(/.*\//,"",h); sub(/ .*/,"",h)
+            gsub(/[()]/,"",h)        # kernel-thread parantezlerini soy
+            col_name[i] = (h==""||h~/^[0-9]+$/) ? "pid-"i : h
+          }
+          next
+        }
+        NR==2 { next }
+        /^[0-9]/ {
+          rc++
+          for(i=2;i<=NF;i++) if($i!="N/A"&&$i!="") row_sum[col_name[i]]+=$i+0
+        }
+        END {
+          if(rc==0) { exit }
+          for(nm in row_sum) {
+            avg=row_sum[nm]/rc
+            # row_sum>0 koşulu: sıfır olmayan herhangi bir örnek yeter
+            if(row_sum[nm]>0) print avg, nm
+          }
+        }
+      ' | sort -rn | head -"$top_n" | awk '{printf "  %-28s %10.2f ms/s\n",$2,$1}')
+      if [ -n "$cpu_out" ]; then
+        echo "$cpu_out"
+      else
+        # Tüm prosesler sıfır CPU kullandıysa sistem bazlı göster
+        echo "  (proses bazlı CPU sıfır — sistem bazlı gösteriliyor)"
+        pcp_sys kernel.cpu.util.user kernel.cpu.util.sys \
+                kernel.cpu.util.wait kernel.cpu.util.steal
+      fi
+    else
+      pcp_sys kernel.cpu.util.user kernel.cpu.util.sys \
+              kernel.cpu.util.wait kernel.cpu.util.steal
+    fi
+
+    echo ""
+    echo "=BELLEK="
+    if [ "$proc_ok" -eq 1 ]; then
+      mem_out=$(pcp_top ${pp}.memory.rss "MB" 1024)
+      if [ -n "$mem_out" ] && ! echo "$mem_out" | grep -q "veri yok"; then
+        echo "$mem_out"
+      else
+        echo "  (proses bazlı bellek sıfır — sistem bazlı gösteriliyor)"
+        pcp_sys mem.util.used mem.util.free mem.util.cached mem.util.bufmem
+      fi
+    else
+      pcp_sys mem.util.used mem.util.free mem.util.cached mem.util.bufmem
+    fi
+
+    echo ""
+    echo "=DISK_OKUMA="
+    if [ "$proc_ok" -eq 1 ]; then
+      disk_out=$(pcp_top ${pp}.io.read_bytes "KB/s" 1024)
+      if [ -n "$disk_out" ] && ! echo "$disk_out" | grep -q "veri yok"; then
+        echo "$disk_out"
+      else
+        # proc.io.* arşivde yok/boş → aygıt (disk.dev) bazlı göster
+        echo "  (proses bazlı disk I/O yok — aygıt bazlı gösteriliyor)"
+        pcp_dev disk.dev.read_bytes "KB/s" 1024
+      fi
+    else
+      pcp_dev disk.dev.read_bytes "KB/s" 1024
+    fi
+
+    echo ""
+    echo "=DISK_YAZMA="
+    if [ "$proc_ok" -eq 1 ]; then
+      disk_out=$(pcp_top ${pp}.io.write_bytes "KB/s" 1024)
+      if [ -n "$disk_out" ] && ! echo "$disk_out" | grep -q "veri yok"; then
+        echo "$disk_out"
+      else
+        echo "  (proses bazlı disk I/O yok — aygıt bazlı gösteriliyor)"
+        pcp_dev disk.dev.write_bytes "KB/s" 1024
+      fi
+    else
+      pcp_dev disk.dev.write_bytes "KB/s" 1024
+    fi
+
+    echo ""
+    echo "=AG= (arayuz bazli)"
+    pmrep -a "$archive_dir" -Z "$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)" -S "-${hours}hours" -T "now" \
+      -t {{ health_pcp_analysis_step }} -i '.*' -o csv \
+      network.interface.in.bytes network.interface.out.bytes 2>/dev/null | \
+    awk -F',' '
+      NR==1 {
+        for(i=2;i<=NF;i++) {
+          h=$i; gsub(/"/,"",h)
+          if (h ~ /\[/) { sub(/.*\[/,"",h); sub(/\].*/,"",h) }  # köşeli-parantez format
+          else { sub(/^.*\.bytes-/,"",h) }                      # tire format: ".bytes-" öncesini soy
+          iface[i]=h
+          dir[i]=($i~/in\.bytes/) ? "rx" : "tx"
+        }
+        next
+      }
+      NR==2 { next }
+      /^[0-9]/ { n++; for(i=2;i<=NF;i++) if($i!="N/A"&&$i!="") sum[iface[i],dir[i]]+=$i+0 }
+      END {
+        if(n==0) { print "  (veri yok)"; exit }
+        for(k in sum) {
+          split(k,a,SUBSEP)
+          avg_kb=sum[k]/n/1024
+          if(avg_kb>0.001) printf "  %-15s %-3s  avg=%8.2f KB/s\n",a[1],a[2],avg_kb
+        }
+      }
+    ' | grep -v "^  lo " | sort
+  register: _pcp_top_consumers
+  changed_when: false
+  ignore_errors: true
+  when: _pcp_available.stdout == "installed"
+
+- name: PCP servis durumu
+  ansible.builtin.shell: |
+    for svc in pmcd pmlogger pmproxy; do
+      state=$(systemctl is-active "$svc" 2>/dev/null); [ -z "$state" ] && state="not-installed"
+      echo "$svc=$state"
+    done
+  register: _pcp_services
+  changed_when: false
+  ignore_errors: true
+  when: _pcp_available.stdout == "installed"
+
+- name: pmstat özeti (anlık sistem genel görünümü)
+  ansible.builtin.shell: |
+    # İlk 2 satır başlık (@ load mem... / avg free buff...), son satır veri
+    # Kolon sırası: loadavg|swpd|free|buff|cache|si|so|bi|bo|in|cs|us%|sy%|id%
+    result=$(pmstat -s 2 2>/dev/null | tail -1)
+    if [ -n "$result" ]; then
+      echo "Kolon: loadavg | swpd(KB) | free(KB) | buff(KB) | cache(KB) | si | so | bi | bo | in/s | cs/s | us% | sy% | id%"
+      echo "$result"
+    else
+      echo "pmstat-not-available"
+    fi
+  register: _pcp_pmstat
+  changed_when: false
+  ignore_errors: true
+  when: _pcp_available.stdout == "installed"
+
+# PCP kurulu değilse boş fakeler koy (template NULL check için)
+- name: PCP kurulu değil — placeholder fakeler
+  ansible.builtin.set_fact:
+    _pcp_available:       { stdout: "not-installed" }
+    _pcp_current:         { stdout: "pcp-not-installed", failed: false }
+    _pcp_history:         { stdout: "pcp-not-installed", failed: false }
+    _pcp_services:        { stdout: "pcp-not-installed", failed: false }
+    _pcp_pmstat:          { stdout: "pcp-not-installed", failed: false }
+    _pcp_top_consumers:   { stdout: "pcp-not-installed", failed: false }
+  when: _pcp_available.stdout != "installed"

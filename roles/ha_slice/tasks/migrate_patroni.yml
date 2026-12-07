@@ -1,0 +1,229 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  migrate_patroni.yml — AŞAMA 2b: etcd + patroni'yi db.slice'a TAŞI
+#
+#  Çağıran play: hosts: patroni, serial: 1 (düğüm düğüm; asla paralel).
+#  İki geçişle çağrılır (ha_slice_migrate_phase):
+#    standby : yalnız standby düğümler taşınır (lider ATLANIR)
+#    leader  : yalnız lider — önce switchover, sonra (artık standby) taşınır
+#  Play sınırı garantiyi verir: leader geçişi, standby geçişi TÜM
+#  düğümlerde bitmeden başlamaz → lider en son taşınır.
+#
+#  Taşıma yöntemi (ölçümle doğrulandı):
+#    `patronictl pause` KULLANILMAZ. Bakım kipinde `systemctl stop patroni`
+#    PostgreSQL'i durdurmaz (KillMode=process), eski cgroup boşalmaz,
+#    systemd onu silemez ve birim system.slice'ta KALIR. Bakım kipi
+#    olmadan stop Patroni'nin düzgün kapanışını tetikler; PostgreSQL durur,
+#    cgroup silinir, start yeni cgroup'u db.slice altında açar.
+#    Standby için pause gereksizdir: lider sağlıklıyken devir zaten olmaz.
+#
+#  Quorum: synchronous_mode quorum (ANY 1) — TEK standby durabilir,
+#  ikisi birden DURAMAZ. Ön kontrol: bu düğüm dışında en az bir streaming
+#  standby olmalı.
+# =====================================================================
+
+- name: Gerçek cgroup durumu
+  ansible.builtin.include_tasks: cgstate.yml
+
+- name: "Taşıma gerekmez — birimler zaten {{ ha_slice_name }} altında (veya çalışmıyor)"
+  ansible.builtin.debug:
+    msg: "{{ _ha_cg }}"
+  when: _ha_misplaced | length == 0
+
+- name: "Taşıma kapalı (ha_slice_migrate=false) — BEKLEYEN: {{ _ha_misplaced | join(', ') }}"
+  ansible.builtin.debug:
+    msg: >-
+      Slice= yazıldı ama birimler taşınmadı: {{ _ha_misplaced | join(', ') }}.
+      Bakım penceresinde: standby'lar teker teker, lider switchover sonrası.
+      system.slice tavanı bu düğümde UYGULANMAYACAK (cap.yml assert'i).
+  when:
+    - _ha_misplaced | length > 0
+    - not (ha_slice_migrate | bool)
+
+- name: Küme-bilinçli taşıma
+  when:
+    - _ha_misplaced | length > 0
+    - ha_slice_migrate | bool
+  block:
+
+    # ── Küme durumu ───────────────────────────────────────────────
+    - name: Küme üyeleri (patronictl list)
+      ansible.builtin.command:
+        cmd: patronictl -c {{ patroni_config_path }} list -f json
+      register: _pl
+      changed_when: false
+      check_mode: false   # salt okunur yoklama (--check'te de koşar)
+
+    - name: Rol ve sağlık fact'leri
+      ansible.builtin.set_fact:
+        _pl_members: "{{ _pl.stdout | from_json }}"
+        _my_role: >-
+          {{ _pl.stdout | from_json | selectattr('Member', 'equalto', node_name)
+             | map(attribute='Role') | first | default('?') }}
+        _leader_count: >-
+          {{ _pl.stdout | from_json | selectattr('Role', 'equalto', 'Leader') | list | length }}
+        _other_streaming: >-
+          {{ _pl.stdout | from_json | rejectattr('Member', 'equalto', node_name)
+             | selectattr('State', 'equalto', 'streaming') | list | length }}
+
+    - name: "Küme sağlıklı olmalı (1 lider, diğer standby streaming)"
+      ansible.builtin.assert:
+        that:
+          - _leader_count | int == 1
+          - _my_role != '?'
+          - _pl_members | rejectattr('State', 'in', ['running', 'streaming']) | list | length == 0
+        fail_msg: >-
+          Küme taşıma için uygun değil: lider={{ _leader_count }}, bu düğüm={{ _my_role }},
+          üyeler={{ _pl_members | map(attribute='Member') | zip(_pl_members | map(attribute='State')) | list }}.
+          Önce kümeyi sağlığa kavuşturun (patronictl list).
+
+    - name: "Geçiş bu düğümü kapsamıyor ({{ ha_slice_migrate_phase }} geçişi, rol={{ _my_role }})"
+      ansible.builtin.debug:
+        msg: "atlandı"
+      when: >-
+        (ha_slice_migrate_phase == 'standby' and _my_role == 'Leader')
+        or (ha_slice_migrate_phase == 'leader' and _my_role != 'Leader')
+
+    - name: Bu düğümü taşı
+      when: >-
+        (ha_slice_migrate_phase == 'standby' and _my_role != 'Leader')
+        or (ha_slice_migrate_phase == 'leader' and _my_role == 'Leader')
+      block:
+
+        # ── Lider: önce devret ─────────────────────────────────────
+        - name: "Lider + ha_slice_leader_switchover=false → taşıma ERTELENDİ"
+          ansible.builtin.debug:
+            msg: >-
+              Bu düğüm LİDER ve switchover kapalı. Taşıma bakım penceresine
+              bırakıldı; system.slice tavanı bu düğümde uygulanmayacak.
+          when:
+            - _my_role == 'Leader'
+            - not (ha_slice_leader_switchover | bool)
+
+        - name: "Lider → kontrollü switchover (taşınmış bir standby'a)"
+          ansible.builtin.shell: |
+            set -o pipefail
+            patronictl -c {{ patroni_config_path }} switchover {{ patroni_scope }} \
+              --leader {{ node_name }} --force
+            for i in $(seq 1 30); do
+              role=$(patronictl -c {{ patroni_config_path }} list -f json 2>/dev/null | python3 -c '
+            import sys, json
+            ms = json.load(sys.stdin)
+            print(next((m.get("Role","?") for m in ms if m.get("Member") == "{{ node_name }}"), "?"))
+            ' 2>/dev/null || echo "?")
+              leaders=$(patronictl -c {{ patroni_config_path }} list -f json 2>/dev/null | python3 -c '
+            import sys, json
+            print(sum(1 for m in json.load(sys.stdin) if m.get("Role") == "Leader"))
+            ' 2>/dev/null || echo 0)
+              if [ "$role" != "Leader" ] && [ "$leaders" -ge 1 ]; then
+                echo "SWITCHOVER_OK"; exit 0
+              fi
+              sleep 2
+            done
+            echo "TIMEOUT: switchover 60s içinde tamamlanmadı"; exit 1
+          when:
+            - _my_role == 'Leader'
+            - ha_slice_leader_switchover | bool
+          changed_when: true
+
+        - name: Taşıma adımları
+          when: _my_role != 'Leader' or (ha_slice_leader_switchover | bool)
+          block:
+
+            # ── Quorum ön kontrolü ───────────────────────────────────
+            # (switchover sonrası eski lider artık standby; diğer standby
+            #  streaming olmalı ki bu düğüm dururken ANY 1 sağlansın)
+            - name: Güncel üye durumu
+              ansible.builtin.command:
+                cmd: patronictl -c {{ patroni_config_path }} list -f json
+              register: _pl2
+              changed_when: false
+              until: >-
+                (_pl2.stdout | from_json | rejectattr('Member', 'equalto', node_name)
+                 | selectattr('State', 'equalto', 'streaming') | list | length) >= 1
+              retries: "{{ ha_slice_wait_retries }}"
+              delay: "{{ ha_slice_wait_delay }}"
+
+            # ── patroni: stop → cgroup boşalmalı → (etcd) → start ───
+            - name: "patroni durdur (bakım kipi YOK — PostgreSQL de durur)"
+              ansible.builtin.systemd:
+                name: patroni
+                state: stopped
+              when: "'patroni' in _ha_misplaced"
+
+            - name: PostgreSQL süreçleri bitmeli ve eski cgroup silinmeli
+              ansible.builtin.shell: |
+                set -o pipefail
+                for i in $(seq 1 30); do
+                  n=$(pgrep -c -u postgres -f 'bin/postgres -D' || true)
+                  if [ "$n" -eq 0 ] && [ ! -d "/sys/fs/cgroup{{ _ha_cg['patroni'] }}" ]; then
+                    echo "CLEAN"; exit 0
+                  fi
+                  sleep 2
+                done
+                echo "DIRTY: postgres=$n cgroup=$(test -d /sys/fs/cgroup{{ _ha_cg['patroni'] }} && echo VAR || echo yok)"
+                exit 1
+              register: _pg_clean
+              changed_when: false
+              failed_when: "'CLEAN' not in _pg_clean.stdout"
+              when: "'patroni' in _ha_misplaced"
+
+            - name: "etcd yeniden başlat + yerel endpoint sağlığı"
+              ansible.builtin.shell: |
+                set -o pipefail
+                systemctl restart etcd
+                for i in $(seq 1 30); do
+                  if etcdctl --endpoints={{ etcd_scheme }}://{{ node_cluster_ip }}:2379 \
+                       {{ etcdctl_tls_flags }} endpoint health >/dev/null 2>&1; then
+                    echo "ETCD_HEALTHY"; exit 0
+                  fi
+                  sleep 2
+                done
+                echo "TIMEOUT: etcd 60s içinde sağlıklı olmadı"; exit 1
+              when: "'etcd' in _ha_misplaced"
+              changed_when: true
+
+            - name: patroni başlat
+              ansible.builtin.systemd:
+                name: patroni
+                state: started
+              when: "'patroni' in _ha_misplaced"
+
+            # ── Kümeye geri katılım: streaming + Lag 0 ──────────────
+            - name: "Düğüm kümeye geri katıldı mı (streaming, Lag 0)"
+              ansible.builtin.shell: |
+                set -o pipefail
+                patronictl -c {{ patroni_config_path }} list -f json | python3 -c '
+                import sys, json
+                me = next((m for m in json.load(sys.stdin) if m.get("Member") == "{{ node_name }}"), {})
+                # Lag anahtarlari Patroni cikti bicimine gore degisir:
+                # klasik "Lag in MB" / quorum "Receive Lag"+"Replay Lag".
+                # Var olmayan "Lag" anahtarina bakilirsa kosul hic
+                # saglanmaz ve sonsuza dek WAIT denir.
+                lags = [me.get(k) for k in ("Lag in MB", "Receive Lag", "Replay Lag") if k in me]
+                ok = me.get("State") == "streaming" and all(str(l) in ("0", "") for l in lags)
+                print(("OK" if ok else "WAIT"), me.get("State"), "lag=%s" % (lags or "-"))
+                '
+              register: _rejoin
+              changed_when: false
+              until: _rejoin.stdout.startswith('OK')
+              retries: "{{ ha_slice_wait_retries }}"
+              delay: "{{ ha_slice_wait_delay }}"
+              when: "'patroni' in _ha_misplaced"
+
+            # ── Gerçek durum ölçülür ─────────────────────────────────
+            - name: Taşıma sonrası gerçek cgroup
+              ansible.builtin.include_tasks: cgstate.yml
+
+            - name: "Birimler artık {{ ha_slice_name }} altında olmalı"
+              ansible.builtin.assert:
+                that: _ha_misplaced | length == 0
+                fail_msg: >-
+                  Taşıma gerçekleşmedi: {{ _ha_cg }}. Slice= yazılmış ama yeniden
+                  başlatma cgroup'u taşımamış (eski cgroup boşalmadı).
+
+            - name: Taşıma özeti
+              ansible.builtin.debug:
+                msg: "{{ inventory_hostname }} ({{ _my_role }}) → {{ _ha_cg }}"

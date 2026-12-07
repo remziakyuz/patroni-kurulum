@@ -1,0 +1,31 @@
+# =====================================================================
+#  MERKEZİ pgBackRest SUNUCUSU — {{ pgbackrest_stanza }} kümesi için
+#  yapılandırma PARÇASI (üreten: patroni-kurulum, {{ '%Y-%m-%d' | strftime }})
+#
+#  Bu dosya OLDUĞU GİBİ kullanılmaz — mevcut /etc/pgbackrest/pgbackrest.conf
+#  dosyanıza aşağıdaki İKİ bölümü ekleyin. Ayrıntı: README-merkezi-yedekleme.md
+# =====================================================================
+
+# ── 1) [global] bölümünüze EKLENECEK satırlar ────────────────────────
+# Küme düğümlerinin arşiv itme yetkisi (mTLS istemci CN → stanza eşlemesi).
+# NOT: tls-server-* ayarlarınız (ca/cert/key/port) README'deki A/B
+# seçeneğine göre yapılandırılmalıdır — bu satırlar yalnız YETKİ ekler.
+{% for h in groups['patroni'] %}
+tls-server-auth={{ hostvars[h].node_name | default(h) }}={{ pgbackrest_stanza }}
+{% endfor %}
+
+# ── 2) Dosya sonuna EKLENECEK stanza bölümü ──────────────────────────
+# Sertifika yolları örnektir — paketteki dosyaları koyduğunuz dizine göre
+# güncelleyin (önerilen: /etc/pgbackrest/tls-{{ pgbackrest_stanza }}/).
+[{{ pgbackrest_stanza }}]
+{% for h in groups['patroni'] %}
+pg{{ loop.index }}-host={{ hostvars[h].node_public_ip }}
+pg{{ loop.index }}-host-type=tls
+pg{{ loop.index }}-host-port={{ pgbackrest_tls_port }}
+pg{{ loop.index }}-host-ca-file=/etc/pgbackrest/tls-{{ pgbackrest_stanza }}/ca.crt
+pg{{ loop.index }}-host-cert-file=/etc/pgbackrest/tls-{{ pgbackrest_stanza }}/{{ pgbackrest_repo2_host_cn }}.crt
+pg{{ loop.index }}-host-key-file=/etc/pgbackrest/tls-{{ pgbackrest_stanza }}/{{ pgbackrest_repo2_host_cn }}.key
+pg{{ loop.index }}-path=/var/lib/pgsql/{{ postgres_version }}/data
+{% endfor %}
+# Yedek REPLİKADAN alınsın (primary'ye yük binmez) — bu stanza'ya özel:
+backup-standby=y

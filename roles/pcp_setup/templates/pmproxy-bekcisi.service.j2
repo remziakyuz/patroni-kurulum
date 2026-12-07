@@ -1,0 +1,39 @@
+# ansible tarafından yönetilir (pcp_setup rolü) - elle düzenlemeyin
+# pmproxy bekçisi: bağlam sızıntısında pmproxy'ye SIGTERM gönderir,
+# yeniden başlatmayı pmproxy.service (Restart=always) yapar. Yetkisiz (pcp).
+[Unit]
+Description=pmproxy bekcisi (baglam sizintisinda pmproxy'yi yeniden baslatir)
+After=pmproxy.service
+# Betik hiç başlayamıyorsa sonsuz yeniden deneme olmasın: 10 dakikada 5 denemeden
+# sonra birim "failed" kalır ve görünür olur.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=pcp
+Group=pcp
+ExecStart=/usr/local/sbin/pmproxy-bekcisi.sh
+Restart=always
+RestartSec=30
+Nice=10
+CPUQuota=5%
+MemoryMax=32M
+TasksMax=16
+OOMScoreAdjust=800
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

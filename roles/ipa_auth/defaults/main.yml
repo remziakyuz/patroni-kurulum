@@ -1,0 +1,179 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  ipa_auth — FreeIPA/IdM tabanlı kimlik doğrulama (PAM/SSSD)  — v1.0
+#
+#  AMAÇ: Çalışan bir Patroni + PgBouncer kümesinde uygulama SERVİS
+#  hesaplarını ve İNSAN kullanıcıları merkezi olarak FreeIPA'dan
+#  doğrulamak — parolalar YALNIZCA IPA'da tutulur, düğümlerde saklanmaz.
+#
+#  TASARIM İLKELERİ (tavizsiz):
+#    1. superuser (postgres) ve replikasyon (replicator) DAİMA yerel
+#       scram kalır — küme kendini kurtarması (failover, replika reinit)
+#       IPA'ya BAĞIMLI olamaz. Bu rol o satırlara DOKUNMAZ.
+#    2. Ana kuruluma dahil DEĞİLDİR; ayrı playbook (09-ipa-auth.yml) ile,
+#       sistem kurulup test edildikten SONRA elle devreye alınır.
+#    3. Bağımsızdır: başka aktif Patroni kümelerinde de yalnızca bu rol
+#       ile kullanılabilir (yollar/değişkenler override edilebilir).
+#    4. İki-hop akış (hibrit LDAP+PAM): İstemci→PgBouncer HBA 'ldap'
+#       (FreeIPA LDAP'ına StartTLS simple bind — PgBouncer HBA 'pam'
+#       DESTEKLEMEZ) ve PgBouncer→PostgreSQL
+#       pg_hba 'pam' (SSSD önbellekli). Parola her iki hop'ta aynı IdM
+#       parolası; transaction pooling sayesinde backend auth'u seyrektir.
+# =====================================================================
+
+# ── ANA ANAHTAR ──────────────────────────────────────────────────────
+# Varsayılan KAPALI. Playbook 'true' olmadan hiçbir değişiklik yapmaz
+# (assert ile fail-fast). Devreye almak için -e ipa_auth_enabled=true
+# veya master vars'ta true yapın.
+ipa_auth_enabled: false
+
+# ── IPA / ortam bilgisi (doğrulama için) ─────────────────────────────
+# Düğümler zaten IPA'ya kayıtlı olmalı (ipa-client-install). Rol bunu
+# doğrular; kayıt YAPMAZ (kapsam dışı — mevcut kayıt kullanılır).
+# Realm alan adından türetilir: LDAP sunucusu domain_suffix'e bağlıyken
+# realm sabit bir değerde kalırsa başka alan adında (ör. example.com)
+# IPA adımı ön koşulda düşer.
+ipa_auth_realm: "{{ (domain_suffix | default('local.lab')) | upper }}"
+
+# ── PostgreSQL tarafı (patroni grubu) ────────────────────────────────
+ipa_auth_postgres_version: "{{ postgres_version | default(18) }}"
+ipa_auth_pg_data_dir: "/var/lib/pgsql/{{ ipa_auth_postgres_version }}/data"
+ipa_auth_pg_hba_file: "{{ ipa_auth_pg_data_dir }}/pg_hba.conf"
+# Yerel socket (peer auth ile postgres olarak psql) — reload/provizyon için.
+ipa_auth_pg_socket_dir: "/var/run/postgresql"
+
+# IPA bağlantılarının GELDİĞİ kaynak ağ(lar). Uygulama trafiği PgBouncer
+# (LB düğümleri, public ağ) üzerinden gelir; DBA'lar da public ağdan.
+ipa_auth_pg_source_cidrs: >-
+  {{ [networks.public.subnet ~ '/' ~ networks.public.prefix]
+     if (networks is defined and networks.public is defined) else [] }}
+
+# pg_hba satır tipi: TLS açıkken hostssl (parola şifreli kanaldan gider).
+ipa_auth_pg_hba_type: "{{ 'hostssl' if (infra_tls_enabled | default(false) | bool) else 'host' }}"
+
+# IPA rollerini yakalayan pg_hba kuralı bu UMBRELLA grup rolüne göre eşleşir
+# (+ipa_login). Böylece postgres/replicator gibi YEREL roller ASLA pam'e
+# düşmez; yalnızca IPA-yönetimli LOGIN rolleri düşer.
+ipa_auth_umbrella_role: "ipa_login"
+
+# IPA kuralları bu regex ile eşleşen İLK geniş 'all all' satırından ÖNCE
+# eklenir (pg_hba ilk-eşleşen mantığı → IPA kuralı scram'dan önce gelmeli).
+ipa_auth_pg_hba_anchor: '^(host|hostssl)\s+all\s+all\s'
+
+# pg_hba pam kuralları BU kümede patroni.yml.j2 şablonunda üretilir
+# (Patroni pg_hba.conf'u postgresql.pg_hba listesinden yeniden
+# yazar — dosyaya blockinfile KALICI DEĞİLDİR).
+# false: patroni-dışı/dinamik-config kümelerde eski blockinfile davranışı.
+ipa_auth_pg_hba_via_patroni: true
+
+# PostgreSQL için özel PAM servisi (determinism — dağıtım varsayılanına
+# bağlı kalma). pg_hba 'pamservice=' bunu referans alır.
+ipa_auth_pam_service_pg: "postgresql-ipa"
+
+# ── Rol / yetki provizyonu (yalnız lider düğümde) ────────────────────
+# NOT: İsimler ORTAMA ÖZGÜdür — devreye alırken GERÇEK IPA hesap/grup
+# adlarıyla değiştirin. Rol yalnız ipa_auth_enabled=true iken çalışır.
+#
+# Yetkiler PG18 önceden tanımlı rolleriyle verilir (DB-bağımsız, temiz):
+#   pg_read_all_data  → tüm tablolarda SELECT
+#   pg_write_all_data → tüm tablolarda INSERT/UPDATE/DELETE
+#   pg_monitor        → izleme görünümleri
+
+# 3 uygulama servis hesabı (LOGIN; umbrella üyesi; doğrudan yetki):
+ipa_auth_service_accounts:
+  - { name: "svc_app_ro",     grants: ["pg_read_all_data"] }                        # 1) sadece sorgulama
+  - { name: "svc_app_report", grants: ["pg_read_all_data"] }                        # 2) raporlama
+  - { name: "svc_app_rw",     grants: ["pg_read_all_data", "pg_write_all_data"] }   # 3) kayıt oluştur/güncelle
+
+# İnsan yetki grupları (NOLOGIN; üyelerine yetki MİRAS edilir):
+ipa_auth_group_roles:
+  # DİKKAT: "pg_" öneki PostgreSQL'de REZERVEDİR (CREATE ROLE reddeder);
+  # grup adları pg_ ile BAŞLAYAMAZ.
+  # pg_maintain (PG17+): sahibi olunmayan tablolarda VACUUM/ANALYZE/REINDEX —
+  # örnek: perf testi postgres'e ait write_test'i ANALYZE
+  # edemez ("permission denied to analyze"). DBA bakım işleri için gerekli.
+  - { name: "ipa_dba",     grants: ["pg_read_all_data", "pg_write_all_data", "pg_monitor", "pg_maintain"] }  # 2 DBA
+  - { name: "ipa_appteam", grants: ["pg_read_all_data"] }                                      # 5 uygulama ekibi
+
+# İnsan LOGIN rolleri (umbrella + yetki grubu üyesi). Rol ATTRİBÜTLERİ
+# (CREATEDB/CREATEROLE) MİRAS edilmez → gerekiyorsa kişi bazında 'options'.
+# Devreye alırken gerçek IPA kullanıcı adlarıyla doldurun (varsayılan boş):
+ipa_auth_human_users: []
+#   - { name: "dba1", group: "ipa_dba", options: "CREATEDB CREATEROLE" }
+#   - { name: "dba2", group: "ipa_dba", options: "CREATEDB CREATEROLE" }
+#   - { name: "app1", group: "ipa_appteam" }
+
+# Bu rol ASLA IPA'ya taşınmayacak yerel roller (güvenlik ağı — provizyon
+# ve pg_hba mantığı bu adları hiçbir koşulda hedeflemez).
+ipa_auth_protected_local_roles:
+  - "postgres"
+  - "{{ repl_user | default('replicator') }}"
+
+# ── PgBouncer tarafı (haproxy grubu) ─────────────────────────────────
+# Yama uygulanacak ini dosyaları (write + read havuzu). auth_type=hba
+# olur; auth_hba_file IPA=pam, yerel admin=scram ayrımını yapar.
+ipa_auth_pgbouncer_inis:
+  - "/etc/pgbouncer/pgbouncer.ini"
+  - "/etc/pgbouncer/pgbouncer-ro.ini"
+# ipa_auth_pgbouncer_hba_file → inventory/group_vars/all/vars.yml (tek kaynak:
+# pgbouncer rolü de okur — iki-yazar koruması)
+
+# ── PgBouncer → IPA: LDAP simple bind ────────────────────────────────
+# PgBouncer HBA'da 'pam' metodu YOKTUR (1.25.2'de doğrulandı:
+# "hba line: unsupported method: buf=pam") → IPA entegrasyonu HBA 'ldap'
+# metoduyla yapılır: PgBouncer istemci parolasını FreeIPA LDAP'ına
+# StartTLS üzerinden simple bind ile doğrular (aynı IdM parolası).
+# Sunucu tarafı hop değişmez: PgBouncer→PG, pg_hba 'pam' (SSSD).
+# DİKKAT: HOSTNAME olmalı, IP DEĞİL — (1) StartTLS sertifika doğrulaması
+# sunucu adını sertifikadaki adla karşılaştırır (IP verilirse "hostname
+# does not match" ile düşer); (2) bayat/yanlış IP riski: elle yazılan
+# IP var olmayan bir hosta işaret edebilir ("No route to host"); hostname
+# kullanınca DNS her zaman gerçek/erişilebilir IP'yi verir.
+# Sunucu adı domain_suffix'ten türetilir (sabit ad başka alan adında
+# çözümlenemez).
+ipa_auth_pgb_ldap_server: "idm01.{{ domain_suffix | default('local.lab') }}"
+# Base DN realm'den türetilir: EXAMPLE.COM → cn=users,cn=accounts,dc=example,dc=com
+ipa_auth_pgb_ldap_basedn: >-
+  cn=users,cn=accounts,{{ ipa_auth_realm | lower
+     | regex_replace('([^.]+)', 'dc=\1') | regex_replace('\.', ',') }}
+ipa_auth_pgb_ldap_prefix: "uid="
+ipa_auth_pgb_ldap_suffix: ",{{ ipa_auth_pgb_ldap_basedn }}"
+ipa_auth_pgb_ldap_tls: true   # StartTLS — IPA-kayıtlı istemcide CA güveni hazır
+# PgBouncer konsol/admin+stats kullanıcıları IPA DIŞI (scram) kalır —
+# userlist.txt'teki mevcut parolalarıyla. IPA'ya taşınMAZ.
+ipa_auth_pgbouncer_local_users:
+  - "postgres"
+
+# ── IPA-tarafı nesne provizyonu (yeni kurulum otomasyonu) ────────────
+# true → servis hesapları, insan kullanıcılar ve IPA grupları YOKSA
+# IPA'da otomatik oluşturulur (tek düğümde, run_once). Parolalar
+# controller'da üretilir (lookup('password') — dosya mevcutsa AYNI
+# parola yeniden kullanılır → idempotent + yeniden koşuda parola
+# değişmez) ve ~/.patroni-erisim/ altına yazılır (depo dışı) (reports/
+# periyodik temizlenir).
+#
+# Kimlik doğrulama sırası:
+#   1) ipa_auth_ipa_admin_password tanımlıysa (vault) onunla kinit
+#   2) değilse hedefte GEÇERLİ admin Kerberos bileti aranır (kinit admin)
+#   3) ikisi de yoksa anlaşılır hatayla fail-fast
+ipa_auth_provision_ipa: true
+ipa_auth_ipa_admin_user: "admin"
+# ipa_auth_ipa_admin_password: "{{ vault_ipa_admin_password }}"  # vault'a ekleyin
+
+# IPA'da oluşturulacak insan yetki grupları (PG group_roles ile hizalı)
+ipa_auth_ipa_groups: "{{ ipa_auth_group_roles | map(attribute='name') | list }}"
+
+# Parola/kimlik dosyaları (controller). DEPO DIŞINDA tutulur: depo içinde
+# .gitignore tek savunma olurdu ve bir kez aşıldığında dizin git geçmişine
+# girmişti. Kullanıcı kapsamında, 0700.
+# AWX/EE'de HOME geçicidir; kalıcı saklama için override edin.
+ipa_auth_credentials_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/.patroni-erisim"
+ipa_auth_password_length: 20
+
+# ── Dağıtım (hangi bölüm hangi grupta çalışır) ───────────────────────
+# main.yml grup üyeliğine göre dispatch eder → tek playbook iki grubu
+# sürer. Başka kümede grup adları farklıysa override edin.
+ipa_auth_pg_group: "patroni"      # PostgreSQL düğümleri grubu
+ipa_auth_pgb_group: "haproxy"     # PgBouncer/LB düğümleri grubu

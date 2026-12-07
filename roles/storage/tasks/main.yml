@@ -1,0 +1,298 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  storage  —  LVM + XFS disk düzeni: ayrık PGDATA ve WAL  — v1.1
+#
+#  setup_storage (auto|true|false) — ORTAMDAN BAĞIMSIZ:
+#    auto/true : /var/lib/pgsql zaten mount ise ATLA; değilse pgdata_disk'ten kur.
+#                Böylece hem dosya sistemi hazır bağlı gelen imaj hem boş disk çalışır.
+#
+#  Disk aygıtları pgdata_disk / pgwal_disk değişkenleriyle gelir (varsayılan
+#  defaults/main.yml: /dev/vdb, /dev/vdc) — ortama göre vars.yml'den ayarlanır.
+#    false     : storage'a hiç dokunma (harici/manuel yönetim).
+#
+#  GÜVENLİK: mount-guard (_pgsql_mounted.rc != 0) mount'lu diski ASLA
+#  yeniden biçimlendirmez — 'true' bile veri kaybına yol açmaz.
+# =====================================================================
+
+# --- Kurulum gerekli mi? --------------------------------------------
+- name: /var/lib/pgsql mount durumunu kontrol et
+  ansible.builtin.command: mountpoint -q /var/lib/pgsql
+  register: _pgsql_mounted
+  changed_when: false
+  failed_when: false
+
+- name: PGDATA diski varlığını kontrol et ({{ pgdata_disk }})
+  ansible.builtin.stat:
+    path: "{{ pgdata_disk }}"
+  register: _pgdata_disk_stat
+
+# setup_storage 'false' dışında herhangi bir değer (auto/true/yes) → etkin.
+- name: Storage kurulum modunu belirle
+  ansible.builtin.set_fact:
+    _storage_enabled: "{{ (setup_storage | default('auto') | string | lower) not in ['false', 'no', '0'] }}"
+
+- name: Storage kurulum kararı
+  ansible.builtin.debug:
+    msg: >-
+      setup_storage={{ setup_storage | default('auto') }} →
+      {{ 'DEVRE DIŞI (dokunulmuyor)' if not _storage_enabled
+         else ('zaten mount — ATLANIYOR' if _pgsql_mounted.rc == 0
+               else (pgdata_disk ~ ' bulundu — LVM+XFS KURULACAK' if _pgdata_disk_stat.stat.exists
+                     else 'mount YOK ve ' ~ pgdata_disk ~ ' YOK — HATA')) }}
+
+# Erken fail-fast: kurulum istenmiş ama ne mount ne disk var → sonraki
+# rollerin (patroni bootstrap) belirsiz hatası yerine burada net dur.
+- name: Storage kurulamıyor — mount yok VE PGDATA diski yok
+  ansible.builtin.assert:
+    that:
+      - not (_storage_enabled and _pgsql_mounted.rc != 0 and not _pgdata_disk_stat.stat.exists)
+    fail_msg: >-
+      /var/lib/pgsql mount DEĞİL ve {{ pgdata_disk }} diski YOK — storage kurulamaz.
+      Bu ortamda ya PGDATA diskini ({{ pgdata_disk }}) ekleyin ya da /var/lib/pgsql'i
+      önceden mount edin. Diskin aygıt yolu farklıysa vars.yml'de pgdata_disk
+      değişkenini düzeltin. Storage'ı harici yönetiyorsanız: -e setup_storage=false
+    success_msg: "Storage durumu tutarlı."
+
+# Bu blok yalnızca kurulum GERÇEKTEN gerektiğinde çalışır (mount yok + disk var).
+- name: LVM + XFS disk kurulumu
+  when:
+    - _storage_enabled
+    - _pgsql_mounted.rc != 0             # zaten mount değilse
+    - _pgdata_disk_stat.stat.exists      # PGDATA diski varsa
+  block:
+
+    # Dolu diske dokunulmaz: veri diski bos degilse calistirma burada durur.
+    - name: Veri diski boş mu denetimi
+      ansible.builtin.import_tasks: pgdata_kapi.yml
+
+    # --- PGDATA diski: pgdata_disk → vg_pgdata/lv_pgdata → /var/lib/pgsql ---
+    - name: VG oluştur (pgdata)
+      community.general.lvg:
+        vg: vg_pgdata
+        pvs: "{{ pgdata_disk }}"
+        state: present
+
+    - name: LV oluştur (pgdata)
+      community.general.lvol:
+        vg: vg_pgdata
+        lv: lv_pgdata
+        size: 100%FREE
+        shrink: false   # mevcut LV'de (yarıda kalmış koşu) 100%FREE = 0 olur; küçültme denenmez
+        state: present
+
+    - name: XFS biçimlendir (pgdata)
+      community.general.filesystem:
+        fstype: xfs
+        dev: /dev/vg_pgdata/lv_pgdata
+
+    - name: /var/lib/pgsql bağla
+      ansible.posix.mount:
+        path: /var/lib/pgsql
+        src: /dev/vg_pgdata/lv_pgdata
+        fstype: xfs
+        opts: noatime,nodiratime
+        state: mounted
+
+# --- WAL diski: pgwal_disk → vg_pgwal/lv_pgwal → /var/lib/pgwal ----------
+# WAL diski PGDATA'dan BAĞIMSIZ kurulur. Eskiden bu adımlar PGDATA bloğunun
+# içindeydi: /var/lib/pgsql hazır bağlı gelen imajda blok
+# atlanıyor, separate_wal=true olsa da WAL diski hiç kurulmuyordu (lab vakası:
+# imajda /var/lib/pgsql bağlıydı, sonradan eklenen 10G WAL diski kullanılamadı).
+#
+# GÜVENLİK KAPILARI (hiçbiri atlanmaz):
+#   1. /var/lib/pgwal zaten bağlıysa hiçbir şeye dokunulmaz.
+#   2. pgwal_disk yoksa koşu DURUR (eskiden sessizce atlanıyor, WAL kök dosya
+#      sistemindeki dizine yazılıyordu).
+#   3. Disk BOŞ değilse koşu DURUR. Aygıt adları ortama göre değişir; örnek
+#      envanterdeki varsayılan yol başka bir ortamda başka bir diske denk gelebilir
+#      (lab vakası: varsayılan yol takas (swap) diskini gösteriyordu). Dolu diske
+#      LVM kurulmaz, hiçbir imza silinmez. Yarıda kalmış önceki koşunun kendi
+#      diski (LVM, vg_pgwal) boş sayılır ve kaldığı yerden sürer.
+# Yük: yalnız okur (lsblk, blkid, pvs: tek aygıt); kurulumda tek küçük mkfs.
+- name: WAL diski kurulumu (separate_wal)
+  when:
+    - _storage_enabled
+    - separate_wal | bool
+  block:
+    - name: /var/lib/pgwal mount durumunu kontrol et
+      ansible.builtin.command: mountpoint -q /var/lib/pgwal
+      register: _pgwal_mounted
+      changed_when: false
+      failed_when: false
+
+    - name: WAL diski varlığını kontrol et ({{ pgwal_disk }})
+      ansible.builtin.stat:
+        path: "{{ pgwal_disk }}"
+      register: _pgwal_disk_stat
+
+    - name: "KAPI: /var/lib/pgwal bağlı değilse WAL diski bulunmalı"
+      ansible.builtin.assert:
+        that: _pgwal_mounted.rc == 0 or _pgwal_disk_stat.stat.exists
+        fail_msg: >-
+          separate_wal=true, ancak /var/lib/pgwal bağlı DEĞİL ve WAL diski ({{ pgwal_disk }}) YOK.
+          Koşu sürerse WAL kök dosya sistemindeki dizine yazılır. Diski ekleyin, aygıt yolu farklıysa
+          envanterde pgwal_disk değerini düzeltin (kararlı yol: /dev/disk/by-path/...), ya da ayrı WAL diski
+          kullanılmayacaksa separate_wal: false yapın.
+        quiet: true
+
+    - name: WAL diski boş mu (salt okunur)
+      ansible.builtin.shell: |
+        set -o pipefail
+        d=$(readlink -f "$DISK")
+        satir=$(lsblk -nr -o NAME "$d" | wc -l)
+        tur=$(blkid -p -o value -s TYPE "$d" 2>/dev/null || true)
+        bolum=$(blkid -p -o value -s PTTYPE "$d" 2>/dev/null || true)
+        if [ "$satir" -eq 1 ] && [ -z "$tur" ] && [ -z "$bolum" ]; then echo "BOS $d"; exit 0; fi
+        if [ "$tur" = "LVM2_member" ]; then
+          vg=$(pvs --noheadings -o vg_name "$d" 2>/dev/null | tr -d " " || true)
+          if [ "$vg" = "vg_pgwal" ] || [ -z "$vg" ]; then echo "BIZIM $d vg=${vg:-yok}"; exit 0; fi
+        fi
+        echo "DOLU $d imza=${tur:-yok} bolum_tablosu=${bolum:-yok} alt_aygit=$((satir - 1))"
+      environment:
+        DISK: "{{ pgwal_disk }}"
+      register: _pgwal_disk_bos
+      changed_when: false
+      check_mode: false
+      when:
+        - _pgwal_mounted.rc != 0
+        - _pgwal_disk_stat.stat.exists
+
+    - name: "KAPI: WAL diski boş olmalı (dolu diske dokunulmaz)"
+      ansible.builtin.assert:
+        that: not (_pgwal_disk_bos.stdout | default('')).startswith('DOLU')
+        fail_msg: >-
+          DURDURULDU (diske dokunulmadı): pgwal_disk ({{ pgwal_disk }}) boş değil:
+          {{ _pgwal_disk_bos.stdout | default('') }}. Bu yol bu sunucuda başka bir diske (veri, takas,
+          işletim sistemi) denk geliyor olabilir. 'lsblk' ile doğru diski bulun ve envanterde pgwal_disk
+          değerini düzeltin. Disk gerçekten WAL için ayrıldıysa önce elle temizleyin; otomasyon imza silmez.
+        quiet: true
+      when:
+        - _pgwal_mounted.rc != 0
+        - _pgwal_disk_stat.stat.exists
+
+    - name: WAL diski LVM + XFS kurulumu
+      when:
+        - _pgwal_mounted.rc != 0
+        - _pgwal_disk_stat.stat.exists
+      block:
+        - name: VG oluştur (pgwal)
+          community.general.lvg:
+            vg: vg_pgwal
+            pvs: "{{ pgwal_disk }}"
+            state: present
+
+        - name: LV oluştur (pgwal)
+          community.general.lvol:
+            vg: vg_pgwal
+            lv: lv_pgwal
+            size: 100%FREE
+            shrink: false   # mevcut LV'de (yarıda kalmış koşu) 100%FREE = 0 olur; küçültme denenmez
+            state: present
+
+        - name: XFS biçimlendir (pgwal)
+          community.general.filesystem:
+            fstype: xfs
+            dev: /dev/vg_pgwal/lv_pgwal
+
+        - name: /var/lib/pgwal bağla
+          ansible.posix.mount:
+            path: /var/lib/pgwal
+            src: /dev/vg_pgwal/lv_pgwal
+            fstype: xfs
+            opts: noatime,nodiratime
+            state: mounted
+
+        - name: SELinux fcontext — /var/lib/pgwal
+          community.general.sefcontext:
+            target: "/var/lib/pgwal(/.*)?"
+            setype: postgresql_db_t
+            state: present
+
+        - name: restorecon — /var/lib/pgwal
+          ansible.builtin.command: restorecon -RvF /var/lib/pgwal
+          changed_when: false
+
+# --- Sahiplik ve SELinux (her durumda kontrol et) -------------------
+- name: /var/lib/pgsql — sahiplik
+  ansible.builtin.file:
+    path: /var/lib/pgsql
+    owner: postgres
+    group: postgres
+    mode: "0700"
+    state: directory
+
+- name: restorecon — /var/lib/pgsql
+  ansible.builtin.command: restorecon -RvF /var/lib/pgsql
+  changed_when: false
+
+- name: /var/lib/pgwal — sahiplik (varsa)
+  ansible.builtin.stat:
+    path: /var/lib/pgwal
+  register: _pgwal_dir
+
+- name: /var/lib/pgwal sahiplik ata
+  ansible.builtin.file:
+    path: /var/lib/pgwal
+    owner: postgres
+    group: postgres
+    mode: "0700"
+    state: directory
+  when: _pgwal_dir.stat.exists
+
+- name: restorecon — /var/lib/pgwal (varsa)
+  ansible.builtin.command: restorecon -RvF /var/lib/pgwal
+  changed_when: false
+  when: _pgwal_dir.stat.exists
+
+# --- Log dizini — PGDATA'DAN AYRI (pgaudit + PG logları) -----
+# pgaudit varsayılan açık; log_directory PGDATA'dan ayrı bir dizine (canlıda
+# ayrı LV) yönlendirilir → log seli PGDATA/WAL'ı düşürmez. Dizin
+# /var/lib/pgsql altında olduğundan PGDATA LV'si mount'lu olmalıdır.
+- name: Log dizini mount durumunu kontrol et ({{ pg_log_dir }})
+  ansible.builtin.command: mountpoint -q {{ pg_log_dir }}
+  register: _pglog_mounted
+  changed_when: false
+  failed_when: false
+
+# PROD fail-fast: ayrı LV zorunluysa ama mount edilmemişse DUR — operatör
+# kurulum öncesi log LV'sini mount etmeli (canlı akış). Lab'da
+# pg_log_require_separate_mount=false → yalnız uyarı, dizin PGDATA'da kalır.
+- name: "PROD: log dizini ayrı LV mount değil — kurulum durdu"
+  ansible.builtin.assert:
+    that:
+      - not (pg_log_require_separate_mount | default(false) | bool) or _pglog_mounted.rc == 0
+    fail_msg: >-
+      {{ pg_log_dir }} AYRI LV olarak mount DEĞİL (pg_log_require_separate_mount:
+      true). Canlıda log seli PGDATA'yı düşürmesin diye bu yol kurulum ÖNCESİ
+      ayrı bir LV'ye mount edilmelidir. Log LV'sini mount edip tekrar çalıştırın
+      VEYA (lab/harici yönetim) pg_log_require_separate_mount=false verin.
+    success_msg: "{{ pg_log_dir }} mount durumu tutarlı."
+
+- name: "Log dizini ayrı mount değil — bilgilendirme (lab modu)"
+  ansible.builtin.debug:
+    msg: >-
+      UYARI: {{ pg_log_dir }} ayrı LV değil — loglar PGDATA LV'sinde tutulacak.
+      Canlı/prod için ayrı LV mount edip pg_log_require_separate_mount: true yapın.
+  when:
+    - _pglog_mounted.rc != 0
+    - not (pg_log_require_separate_mount | default(false) | bool)
+
+- name: Log dizini oluştur ({{ pg_log_dir }}) — postgres sahipli
+  ansible.builtin.file:
+    path: "{{ pg_log_dir }}"
+    owner: postgres
+    group: postgres
+    mode: "0700"
+    state: directory
+
+- name: SELinux fcontext — {{ pg_log_dir }} (postgresql_log_t)
+  community.general.sefcontext:
+    target: "{{ pg_log_dir }}(/.*)?"
+    setype: postgresql_log_t
+    state: present
+
+- name: restorecon — {{ pg_log_dir }}
+  ansible.builtin.command: restorecon -RvF {{ pg_log_dir }}
+  changed_when: false

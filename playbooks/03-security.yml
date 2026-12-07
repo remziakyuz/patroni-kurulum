@@ -1,0 +1,759 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  Güvenlik Sertleştirme Playbook'u — v1.0 (patroni-kurulum)
+#
+#  Aşamalar:
+#    1. Reboot öncesi durum toplama (servis, PAM, sysctl, drop-in)
+#    2. Güvenlik sertleştirme (security rolü)
+#    3. Seri reboot — her sunucu sırasıyla (localhost hariç)
+#       sec_reboot_pre_pause saniye bekleme → reboot → sunucu ayağa kalkana kadar bekle
+#    4. Reboot sonrası servis ve limit doğrulama
+#       (sec_reboot_stabilize saniye stabilizasyon bekleme dahil)
+#    5. HTML rapor üretimi (reports/ dizinine)
+#
+#  Uygulanan korumalar:
+#    [sysctl]     ASLR, kptr_restrict — bellek saldırısı koruması
+#    [sysctl]     SYN flood, IP spoofing, ICMP amplification — ağ saldırısı
+#    [sysctl]     ptrace, SysRq, hardlink/symlink koruması
+#    [sysctl]     vm.overcommit_memory=2 — OOM Killer'sız bellek kontrolü
+#    [PAM]        Fork bomb — nproc limiti (kullanıcı başına max proses)
+#    [PAM]        Dosya tanımlayıcısı tükenmesi — nofile limiti
+#    [PAM]        Core dump engeli — disk + veri sızıntısı koruması
+#    [systemd]    Servis izolasyonu — NoNewPrivileges, PrivateTmp,
+#                 ProtectSystem, CapabilityBoundingSet, LimitNPROC/NOFILE
+#    [filesystem] /tmp: noexec,nosuid,nodev,size=512M
+#    [filesystem] /proc hidepid=2 — proses izolasyonu
+#    [filesystem] Core dump: kernel.core_pattern + systemd coredump=none
+#    [SSH]        Güçlü algoritma, rate limit, oturum zaman aşımı
+#    [firewalld]  SSH hız sınırı: dakikada 20 yeni bağlantı (yönetim kaynakları muaf)
+#    [audit]      Kimlik/yetki/config değişiklikleri, fork aktivitesi
+#
+#  Bekleme süresi değişkenleri (roles/security/defaults/main.yml):
+#    sec_reboot_pre_pause    : reboot öncesi uyarı süresi (varsayılan: 10s)
+#    sec_reboot_pre_delay    : reboot komutu öncesi bekleme (varsayılan: 5s)
+#    sec_reboot_timeout      : maksimum reboot bekleme süresi (varsayılan: 300s)
+#    sec_reboot_post_delay   : SSH deneme öncesi bekleme (varsayılan: 30s)
+#    sec_reboot_stabilize    : AŞAMA 4 başında servis stabilizasyon süresi (varsayılan: 30s)
+#
+#  Ortama göre override:
+#    ansible-playbook ... -e sec_reboot_timeout=600 -e sec_reboot_stabilize=60
+#
+#  Kullanım:
+#    Tüm altyapı:
+#      ansible-playbook -i inventory/infra.yml 03-security.yml
+#    Yalnızca patroni:
+#      ansible-playbook -i inventory/patroni-install-prebuilt-vms.yml 03-security.yml
+#    Yalnızca haproxy:
+#      ansible-playbook -i inventory/haproxy.yml 03-security.yml
+#
+#  Seçici (tag ile):
+#    ansible-playbook -i inventory/infra.yml 03-security.yml --tags pam
+#    ansible-playbook -i inventory/infra.yml 03-security.yml --tags sysctl
+#    ansible-playbook -i inventory/infra.yml 03-security.yml --tags services
+#    ansible-playbook -i inventory/infra.yml 03-security.yml --tags filesystem
+#    ansible-playbook -i inventory/infra.yml 03-security.yml --tags ssh
+#    ansible-playbook -i inventory/infra.yml 03-security.yml --tags network
+#    ansible-playbook -i inventory/infra.yml 03-security.yml --tags audit
+#
+#  Dry-run (değişiklik yapmadan göster):
+#    ansible-playbook -i inventory/infra.yml 03-security.yml --check --diff
+#
+#  Çıktı:
+#    reports/security-report-YYYY-MM-DD-HHmm.html
+#
+#  Vault parolası: .vault_pass dosyası okunur (ansible.cfg vault_password_file)
+# =====================================================================
+
+# ══════════════════════════════════════════════════════════════════════
+#  AŞAMA 1 — Reboot öncesi sistem durumu
+# ══════════════════════════════════════════════════════════════════════
+# AIDE onaylı değişiklik aralığının başı (yalnız denetleyicide değişken)
+- name: AIDE onaylı değişiklik aralığı başlangıcı
+  ansible.builtin.import_playbook: ortak/aide-onay-baslangic.yml
+
+- name: "AŞAMA 1 — Reboot öncesi durum toplama"
+  # localhost HARİÇ: controller yalnızca orkestrasyon + rapor üretir;
+  # üzerinde HİÇBİR sistem değişikliği/veri toplama yapılmaz.
+  hosts: all:!localhost
+  become: true
+  gather_facts: true
+  tasks:
+
+    - name: Servis bilgilerini topla
+      ansible.builtin.service_facts:
+
+    - name: Mevcut PAM limitleri oku
+      ansible.builtin.shell: |
+        echo "nproc_soft=$(ulimit -Su 2>/dev/null)"
+        echo "nproc_hard=$(ulimit -Hu 2>/dev/null)"
+        echo "nofile_soft=$(ulimit -Sn 2>/dev/null)"
+        echo "nofile_hard=$(ulimit -Hn 2>/dev/null)"
+        echo "fsize_soft=$(ulimit -Sf 2>/dev/null)"
+        echo "fsize_hard=$(ulimit -Hf 2>/dev/null)"
+      register: _pre_pam_raw
+      changed_when: false
+
+    - name: Mevcut sysctl değerlerini oku
+      ansible.builtin.shell: |
+        sysctl -n kernel.randomize_va_space 2>/dev/null || echo "?"
+        sysctl -n net.ipv4.tcp_syncookies 2>/dev/null || echo "?"
+        sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo "?"
+        sysctl -n kernel.kptr_restrict 2>/dev/null || echo "?"
+        sysctl -n kernel.dmesg_restrict 2>/dev/null || echo "?"
+        sysctl -n kernel.yama.ptrace_scope 2>/dev/null || echo "?"
+        sysctl -n fs.suid_dumpable 2>/dev/null || echo "?"
+        sysctl -n vm.overcommit_memory 2>/dev/null || echo "?"
+        sysctl -n vm.overcommit_ratio 2>/dev/null || echo "?"
+      register: _pre_sysctl_raw
+      changed_when: false
+
+    - name: Mevcut drop-in dosyaları listele
+      ansible.builtin.shell: |
+        set -o pipefail
+        find /etc/systemd/system -name "security.conf" -o -name "oom-protect.conf" 2>/dev/null | sort
+      register: _pre_dropins
+      changed_when: false
+
+    - name: Servis durumlarını normalize et (reboot öncesi)
+      ansible.builtin.shell: |
+        set -o pipefail
+        for svc in etcd patroni haproxy keepalived pgbouncer pgbouncer-ro auditd firewalld; do
+          if systemctl is-active --quiet $svc 2>/dev/null; then
+            state="running"
+          elif systemctl is-failed --quiet $svc 2>/dev/null; then
+            state="failed"
+          elif systemctl list-unit-files ${svc}.service 2>/dev/null | grep -q "^${svc}\.service"; then
+            state="stopped"
+          else
+            state="kurulu-degil"
+          fi
+          echo "${svc}=${state}"
+        done
+      register: _pre_svc_detail
+      changed_when: false
+
+    - name: Ön durum hostvars'a kaydet
+      ansible.builtin.set_fact:
+        _pre:
+          timestamp: "{{ ansible_date_time.iso8601 }}"
+          os: "{{ ansible_distribution }} {{ ansible_distribution_version }}"
+          kernel: "{{ ansible_kernel }}"
+          memory_mb: "{{ ansible_memtotal_mb }}"
+          cpu_count: "{{ ansible_processor_vcpus | default(ansible_processor_count) }}"
+          hostname_fqdn: "{{ ansible_fqdn }}"
+          pam: "{{ _pre_pam_raw.stdout }}"
+          sysctl: "{{ _pre_sysctl_raw.stdout_lines }}"
+          dropins: "{{ _pre_dropins.stdout_lines }}"
+          services:
+            etcd:         "{{ (_pre_svc_detail.stdout_lines | select('match','^etcd=')         | first | default('etcd=kurulu-degil'))         | regex_replace('^etcd=','')         }}"
+            patroni:      "{{ (_pre_svc_detail.stdout_lines | select('match','^patroni=')      | first | default('patroni=kurulu-degil'))      | regex_replace('^patroni=','')      }}"
+            haproxy:      "{{ (_pre_svc_detail.stdout_lines | select('match','^haproxy=')      | first | default('haproxy=kurulu-degil'))      | regex_replace('^haproxy=','')      }}"
+            keepalived:   "{{ (_pre_svc_detail.stdout_lines | select('match','^keepalived=')   | first | default('keepalived=kurulu-degil'))   | regex_replace('^keepalived=','')   }}"
+            pgbouncer:    "{{ (_pre_svc_detail.stdout_lines | select('match','^pgbouncer=')    | first | default('pgbouncer=kurulu-degil'))    | regex_replace('^pgbouncer=','')    }}"
+            pgbouncer_ro: "{{ (_pre_svc_detail.stdout_lines | select('match','^pgbouncer-ro=') | first | default('pgbouncer-ro=kurulu-degil')) | regex_replace('^pgbouncer-ro=','') }}"
+            auditd:       "{{ (_pre_svc_detail.stdout_lines | select('match','^auditd=')       | first | default('auditd=kurulu-degil'))       | regex_replace('^auditd=','')       }}"
+            firewalld:    "{{ (_pre_svc_detail.stdout_lines | select('match','^firewalld=')    | first | default('firewalld=kurulu-degil'))    | regex_replace('^firewalld=','')    }}"
+
+# ══════════════════════════════════════════════════════════════════════
+#  AŞAMA 2 — Güvenlik sertleştirme
+# ══════════════════════════════════════════════════════════════════════
+- name: "AŞAMA 2 — Güvenlik sertleştirme"
+  # localhost HARİÇ (KRİTİK): security rolü controller'a
+  # UYGULANMAZ. Eski 'hosts: all' controller'ı da sertleştiriyordu (sysctl
+  # overcommit=2, PAM limitleri, sshd/audit config, tmp.mount, fstab hidepid).
+  # Rol içinde ayrıca end_host koruması vardır (derinlemesine savunma).
+  hosts: all:!localhost
+  become: true
+  gather_facts: true
+  roles:
+    - security
+
+# ══════════════════════════════════════════════════════════════════════
+#  AŞAMA 3 — KOŞULLU uygulama: reboot / rolling restart / hiçbir şey
+#
+#  ENTERPRISE KURALI: Kurulmuş bir sistemde playbook'un
+#  tekrar koşulması sistemleri YENİDEN BAŞLATMAZ. Karar mantığı:
+#
+#    sec_reboot_policy=auto (varsayılan):
+#      • İlk sertleştirme (marker yok)  → seri reboot (tek seferlik
+#        boot-sonrası sağlamlık doğrulaması)
+#      • Canlı durum ≠ istenen durum    → seri reboot (online uygulanamadı)
+#      • Drop-in değişti (reboot gereksiz) → yalnızca İLGİLİ servislere
+#        kontrollü rolling restart (etcd sağlık beklemeli, patroni
+#        leader'da önce switchover) — serial: 1
+#      • Değişiklik yok                 → HİÇBİR ŞEY (reboot da restart da yok)
+#    sec_reboot_policy=always → eski davranış (her koşuda seri reboot)
+#    sec_reboot_policy=never  → asla reboot; gerekliyse raporda uyarı
+# ══════════════════════════════════════════════════════════════════════
+#  SIRA: eskiden envanter sırasıyla ve KAPISIZ reboot
+#  ediliyordu — canlı kümede lider plansız düşüyor, geri gelen düğüm
+#  eşitlenmeden (systemd "running" bunu garanti etmez) sıradaki (yeni
+#  lider olabilir) reboot ediliyordu → ikinci failover / etcd 1/3.
+#  Artık 19-kontrollu-yama ile AYNI sıra ve AYNI kapılar (playbooks/tasks/
+#  kume-*.yml): diğerleri/yedek → LB (VIP sahibi en son) → DB (lider en
+#  son); DB'de önce küme ön kapısı + lider ise planlı switchover, sonra
+#  son kapı (üye streaming + gecikme + etcd tam); LB'de VIP sahibinin
+#  sırasında eş BACKUP olmalı, sonra LB servisleri + VIP yazma ucu.
+#  Kapılar yalnız ilgili servis ÇALIŞIYORSA uygulanır (küme henüz kurulmamış
+#  sunucuda sertleştirme reboot'u engellenmez).
+- name: "AŞAMA 3 — sıra: yedek/diğer → LB (VIP sahibi en son) → DB (lider en son)"
+  hosts: all:!localhost
+  become: true
+  gather_facts: false
+  tasks:
+    - name: VIP bu düğümde mi (LB)
+      ansible.builtin.shell: |
+        set -o pipefail
+        ip -o addr show | grep -c ' {{ haproxy_vip }}/' || true
+      register: _s3_vip
+      changed_when: false
+      check_mode: false   # salt okunur yoklama — sıra --check'te de hesaplanır
+      when: inventory_hostname in groups.get('haproxy', [])
+
+    # patroni çalışmıyorsa (küme yok) rol "?" → sırada liderden önce gelir.
+    - name: Patroni rolü (DB)
+      ansible.builtin.shell: |
+        set -o pipefail
+        systemctl is-active --quiet patroni || { echo "?"; exit 0; }
+        patronictl -c /etc/patroni/patroni.yml list -f json 2>/dev/null | python3 -c '
+        import json, sys
+        d = json.load(sys.stdin)
+        print(next((m.get("Role", "?") for m in d if m.get("Member") == "{{ node_name }}"), "?"))' || echo "?"
+      register: _s3_rol
+      changed_when: false
+      check_mode: false   # salt okunur yoklama — sıra --check'te de hesaplanır
+      when: inventory_hostname in groups.get('patroni', [])
+
+    - name: Sıralı dinamik grup (sec_sirali)
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: sec_sirali
+      loop: "{{ _diger + _lb_vipsiz + _lb_vipli + _db_lidersiz + _db_lider }}"
+      vars:
+        _h: "{{ ansible_play_hosts }}"
+        _lb: "{{ _h | select('in', groups.get('haproxy', [])) | list }}"
+        _db: "{{ _h | select('in', groups.get('patroni', [])) | list }}"
+        _diger: "{{ _h | reject('in', _lb) | reject('in', _db) | list }}"
+        _lb_vipli: >-
+          {{ _lb | map('extract', hostvars) | rejectattr('_s3_vip.stdout', 'equalto', '0')
+             | map(attribute='inventory_hostname') | list }}
+        _lb_vipsiz: "{{ _lb | reject('in', _lb_vipli) | list }}"
+        _db_lider: >-
+          {{ _db | map('extract', hostvars) | selectattr('_s3_rol.stdout', 'equalto', 'Leader')
+             | map(attribute='inventory_hostname') | list }}
+        _db_lidersiz: "{{ _db | reject('in', _db_lider) | list }}"
+      run_once: true
+      changed_when: false
+
+- name: "AŞAMA 3 — Koşullu yeniden başlatma / servis uygulaması"
+  hosts: sec_sirali
+  serial: 1
+  become: true
+  gather_facts: false
+  vars:
+    kume_lag_esik_mb: 16
+  tasks:
+
+    - name: Reboot/restart kararını hesapla
+      ansible.builtin.set_fact:
+        _svc_list: "{{ _sec_restart_services | default([]) }}"
+        _reboot_needed: >-
+          {{ (sec_reboot_policy | default('auto')) == 'always'
+             or ((sec_reboot_policy | default('auto')) == 'auto'
+                 and ((_sec_first_hardening | default(false) | bool)
+                      or (_sec_reboot_reasons | default([]) | length > 0))) }}
+
+    # Ortak yedek sunucusu kapısı: başka kümelere de hizmet veren
+    # yedek sunucusu bu kümenin playbook'uyla yeniden başlatılmaz.
+    - name: Ortak yedek sunucusu kapısı
+      ansible.builtin.include_tasks: tasks/yedek-sunucu-kapi.yml
+      when:
+        - inventory_hostname in groups.get('backup', [])
+        - _reboot_needed | bool
+
+    - name: "UYARI: ortak yedek sunucusu - yeniden başlatma yapılmadı"
+      ansible.builtin.set_fact:
+        _reboot_needed: false
+        _sec_reboot_atlandi: "{{ _yedek_kapi_neden }}"
+      when:
+        - inventory_hostname in groups.get('backup', [])
+        - _yedek_kapi_reboot_yok | default(false) | bool
+
+    - name: Karar özeti
+      ansible.builtin.debug:
+        msg: >-
+          {{ ('YENIDEN BASLATMA ATLANDI: ' ~ _sec_reboot_atlandi ~ ' | ') if _sec_reboot_atlandi is defined else '' }}
+          politika={{ sec_reboot_policy | default('auto') }} |
+          reboot={{ 'EVET (' ~ ('ilk sertleştirme' if _sec_first_hardening | default(false) | bool
+                    else (_sec_reboot_reasons | default([]) | join('; ') if _sec_reboot_reasons | default([]) | length > 0
+                    else 'politika=always')) ~ ')' if _reboot_needed | bool else 'HAYIR' }} |
+          drop-in değişen servisler={{ _svc_list | join(',') if _svc_list | length > 0 else 'yok' }}
+
+    - name: "UYARI: politika 'never' fakat reboot nedeni mevcut"
+      ansible.builtin.debug:
+        msg: >-
+          sec_reboot_policy=never → reboot atlanıyor; ancak şu nedenler
+          reboot gerektiriyor: {{ (_sec_reboot_reasons | default([])) | join('; ') }}
+          {{ '(ilk sertleştirme doğrulaması da yapılmadı)' if _sec_first_hardening | default(false) | bool else '' }}
+      when:
+        - (sec_reboot_policy | default('auto')) == 'never'
+        - (_sec_first_hardening | default(false) | bool) or (_sec_reboot_reasons | default([]) | length > 0)
+
+    # ── A) REBOOT yolu ──────────────────────────────────────────────
+    - name: Seri reboot (yalnızca gerekli olduğunda)
+      when: _reboot_needed | bool
+      block:
+
+        # Kapılar yalnız küme/LB servisi ÇALIŞIYORSA.
+        - name: Küme/LB servisleri çalışıyor mu (kapı kararı)
+          ansible.builtin.shell: |
+            p=0; k=0
+            systemctl is-active --quiet patroni && p=1
+            systemctl is-active --quiet keepalived && k=1
+            echo "$p $k"
+          register: _s3_svc
+          changed_when: false
+          check_mode: false
+
+        - name: DB ön kapısı + lider devri
+          when:
+            - inventory_hostname in groups.get('patroni', [])
+            - _s3_svc.stdout.split()[0] == '1'
+          block:
+            - name: Küme ön kapısı
+              ansible.builtin.include_tasks: tasks/kume-db-on-kapi.yml
+            - name: Lider devri (planlı switchover)
+              ansible.builtin.include_tasks: tasks/kume-db-lider-devret.yml
+
+        - name: DB durdurma öncesi CHECKPOINT
+          ansible.builtin.include_tasks: tasks/kume-db-checkpoint.yml
+          when:
+            - inventory_hostname in groups.get('patroni', [])
+            - _s3_svc.stdout.split()[0] == '1'
+
+        - name: LB eş hazır kapısı
+          ansible.builtin.include_tasks: tasks/kume-lb-es-hazir.yml
+          when:
+            - inventory_hostname in groups.get('haproxy', [])
+            - _s3_svc.stdout.split()[1] == '1'
+
+        # Görev adında inventory_hostname YOK: Ansible adı serinin ilk hostuyla
+        # şablonlar — log her düğümde "patroni01" derdi.
+        - name: "Yeniden başlatma öncesi bekleme ({{ sec_reboot_pre_pause }}s)"
+          ansible.builtin.pause:
+            seconds: "{{ sec_reboot_pre_pause }}"
+            prompt: |
+              ──────────────────────────────────────────────────────────
+               {{ inventory_hostname }} yeniden başlatılıyor
+               ({{ sec_reboot_pre_pause }}s beklendi — iptal: Ctrl+C)
+              ──────────────────────────────────────────────────────────
+
+        - name: "Düğümü yeniden başlat"
+          ansible.builtin.reboot:
+            # Yeniden başlatma birkaç saniye sonraya, systemd zamanlayıcısına devredilir:
+            # komut hemen döner. Doğrudan 'shutdown -r 0', sudo use_pty (PCI-DSS imajı)
+            # altında oturumu komut dönmeden kesebiliyor -> modül "Reboot command failed:
+            # Shared connection closed" ile düşüyordu, düğüm ise yeniden başlamıştı.
+            # Modül açılış zamanının değişmesini bekler.
+            # --no-wall ZORUNLU: yayın iletisi ("The system will reboot now!")
+            # sudo use_pty terminaline düşüp boot_id okumasının önüne eklenir; modül
+            # değişen çıktıyı "açılış kimliği değişti" sayıp yeniden başlatma OLMADAN
+            # başarı döner, sonraki görev kapanan düğüme çarpar.
+            # Özel komutla modül pre_reboot_delay ve msg'yi kullanmaz: gecikme
+            # --on-active'e katılır (sec_reboot_pre_delay, en az 5 sn).
+            reboot_command: "systemd-run --on-active={{ [reboot_gecikme_sn | default(5) | int, sec_reboot_pre_delay | default(5) | int] | max }} /usr/bin/systemctl --no-wall reboot"
+            msg: "Güvenlik sertleştirme — otomatik yeniden başlatma"
+            reboot_timeout: "{{ sec_reboot_timeout }}"
+            connect_timeout: "{{ sec_reboot_connect_timeout }}"
+            post_reboot_delay: "{{ sec_reboot_post_delay }}"
+            test_command: "systemctl is-system-running | grep -E 'running|degraded'"
+          register: _reboot_result
+
+        - name: DB son kapısı (üye streaming + gecikme + etcd tam)
+          ansible.builtin.include_tasks: tasks/kume-db-son-kapi.yml
+          when:
+            - inventory_hostname in groups.get('patroni', [])
+            - _s3_svc.stdout.split()[0] == '1'
+
+        - name: LB son kapısı (servisler + VIP yazma ucu)
+          ansible.builtin.include_tasks: tasks/kume-lb-son-kapi.yml
+          when:
+            - inventory_hostname in groups.get('haproxy', [])
+            - _s3_svc.stdout.split()[1] == '1'
+
+        - name: Reboot bilgisi kaydet
+          ansible.builtin.set_fact:
+            _reboot:
+              success: "{{ not (_reboot_result.failed | default(false)) }}"
+              elapsed_sec: "{{ _reboot_result.elapsed | default(0) }}"
+              rebooted: true
+
+    # ── B) ROLLING RESTART yolu (reboot yok, drop-in değişti) ───────
+    - name: Değişen servislere kontrollü rolling restart
+      when:
+        - not (_reboot_needed | bool)
+        - sec_svc_restart_enabled | default(true) | bool
+        - _svc_list | length > 0
+      block:
+
+        # Kapılar: reboot yolundakilerle aynı — rolling
+        # restart da lideri/VIP'i etkiler. service_apply lider devrini kendisi
+        # yapar; burada küme/eş sağlığı ÖNCE, üye/LB sağlığı SONRA doğrulanır.
+        - name: Küme/LB servisleri çalışıyor mu (kapı kararı)
+          ansible.builtin.shell: |
+            p=0; k=0
+            systemctl is-active --quiet patroni && p=1
+            systemctl is-active --quiet keepalived && k=1
+            echo "$p $k"
+          register: _s3b_svc
+          changed_when: false
+          check_mode: false
+
+        - name: DB ön kapısı (rolling restart)
+          ansible.builtin.include_tasks: tasks/kume-db-on-kapi.yml
+          when:
+            - inventory_hostname in groups.get('patroni', [])
+            - _s3b_svc.stdout.split()[0] == '1'
+            - _svc_list | intersect(['etcd', 'patroni']) | length > 0
+
+        - name: LB eş hazır kapısı (rolling restart)
+          ansible.builtin.include_tasks: tasks/kume-lb-es-hazir.yml
+          when:
+            - inventory_hostname in groups.get('haproxy', [])
+            - _s3b_svc.stdout.split()[1] == '1'
+            - _svc_list | intersect(['haproxy', 'keepalived', 'pgbouncer', 'pgbouncer-ro']) | length > 0
+
+        - name: "Rolling restart: {{ _svc_list | join(', ') }}"
+          ansible.builtin.include_role:
+            name: security
+            tasks_from: service_apply.yml
+
+        - name: DB son kapısı (rolling restart)
+          ansible.builtin.include_tasks: tasks/kume-db-son-kapi.yml
+          when:
+            - inventory_hostname in groups.get('patroni', [])
+            - _s3b_svc.stdout.split()[0] == '1'
+            - _svc_list | intersect(['etcd', 'patroni']) | length > 0
+
+        - name: LB son kapısı (rolling restart)
+          ansible.builtin.include_tasks: tasks/kume-lb-son-kapi.yml
+          when:
+            - inventory_hostname in groups.get('haproxy', [])
+            - _s3b_svc.stdout.split()[1] == '1'
+            - _svc_list | intersect(['haproxy', 'keepalived', 'pgbouncer', 'pgbouncer-ro']) | length > 0
+
+        - name: Restart bilgisi kaydet
+          ansible.builtin.set_fact:
+            _reboot:
+              success: true
+              elapsed_sec: 0
+              rebooted: false
+              skipped: true
+              applied_services: "{{ _svc_list }}"
+
+    # ── C) DEĞİŞİKLİK YOK — hiçbir şey yapma ────────────────────────
+    - name: "Değişiklik yok → reboot/restart atlandı"
+      ansible.builtin.set_fact:
+        _reboot:
+          success: true
+          elapsed_sec: 0
+          rebooted: false
+          skipped: true
+      when: _reboot is not defined
+
+# ══════════════════════════════════════════════════════════════════════
+#  AŞAMA 4 — Reboot sonrası doğrulama
+# ══════════════════════════════════════════════════════════════════════
+- name: "AŞAMA 4 — Reboot sonrası servis ve limit doğrulama"
+  # localhost HARİÇ: doğrulama ve marker yazımı yalnızca hedef sunucularda.
+  hosts: all:!localhost
+  become: true
+  gather_facts: true
+  vars_files:
+    # sec_hardening_marker / sec_hardening_version için (marker yazımı)
+    - "{{ proje_kok }}/roles/security/defaults/main.yml"
+  tasks:
+
+    # Stabilizasyon beklemesi YALNIZCA bir şey gerçekten yeniden
+    # başlatıldıysa gerekir — değişiklik olmayan (no-op) koşuda 30s
+    # beklemek gereksizdir (idempotency).
+    - name: Bu koşuda reboot/restart yapıldı mı?
+      ansible.builtin.set_fact:
+        _any_disruption: >-
+          {{ groups['all']
+             | map('extract', hostvars)
+             | selectattr('_reboot', 'defined')
+             | map(attribute='_reboot')
+             | selectattr('skipped', 'undefined')
+             | list | length > 0
+             or
+             groups['all']
+             | map('extract', hostvars)
+             | selectattr('_reboot', 'defined')
+             | map(attribute='_reboot')
+             | selectattr('applied_services', 'defined')
+             | list | length > 0 }}
+      run_once: true
+
+    - name: "Servis stabilizasyon bekleme ({{ sec_reboot_stabilize }}s)"
+      ansible.builtin.pause:
+        seconds: "{{ sec_reboot_stabilize }}"
+        prompt: |
+          ──────────────────────────────────────────────────────────
+           Servisler stabilize oluyor ({{ sec_reboot_stabilize }}s)
+           Patroni lider seçimi / keepalived VRRP / haproxy health check
+          ──────────────────────────────────────────────────────────
+      when:
+        - sec_reboot_stabilize | int > 0
+        - _any_disruption | bool
+      run_once: true
+
+    - name: Servis bilgilerini topla
+      ansible.builtin.service_facts:
+
+    - name: PAM limitleri kontrol (root oturumu)
+      ansible.builtin.shell: |
+        echo "nproc_soft=$(ulimit -Su 2>/dev/null)"
+        echo "nproc_hard=$(ulimit -Hu 2>/dev/null)"
+        echo "nofile_soft=$(ulimit -Sn 2>/dev/null)"
+        echo "nofile_hard=$(ulimit -Hn 2>/dev/null)"
+        echo "fsize_soft=$(ulimit -Sf 2>/dev/null)"
+        echo "fsize_hard=$(ulimit -Hf 2>/dev/null)"
+      register: _post_pam_raw
+      changed_when: false
+
+    - name: Sysctl değerlerini doğrula
+      ansible.builtin.shell: |
+        echo "aslr=$(sysctl -n kernel.randomize_va_space 2>/dev/null || echo '?')"
+        echo "syncookies=$(sysctl -n net.ipv4.tcp_syncookies 2>/dev/null || echo '?')"
+        echo "rp_filter=$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo '?')"
+        echo "kptr_restrict=$(sysctl -n kernel.kptr_restrict 2>/dev/null || echo '?')"
+        echo "dmesg_restrict=$(sysctl -n kernel.dmesg_restrict 2>/dev/null || echo '?')"
+        echo "ptrace_scope=$(sysctl -n kernel.yama.ptrace_scope 2>/dev/null || echo '?')"
+        echo "suid_dumpable=$(sysctl -n fs.suid_dumpable 2>/dev/null || echo '?')"
+        echo "accept_redirects=$(sysctl -n net.ipv4.conf.all.accept_redirects 2>/dev/null || echo '?')"
+        echo "icmp_broadcasts=$(sysctl -n net.ipv4.icmp_echo_ignore_broadcasts 2>/dev/null || echo '?')"
+        echo "tcp_rfc1337=$(sysctl -n net.ipv4.tcp_rfc1337 2>/dev/null || echo '?')"
+        echo "overcommit_memory=$(sysctl -n vm.overcommit_memory 2>/dev/null || echo '?')"
+        echo "overcommit_ratio=$(sysctl -n vm.overcommit_ratio 2>/dev/null || echo '?')"
+      register: _post_sysctl_raw
+      changed_when: false
+
+    - name: /tmp bağlantısını kontrol et
+      ansible.builtin.shell: findmnt -n -o OPTIONS /tmp 2>/dev/null || echo "tmpfs-degil"
+      register: _tmp_check
+      changed_when: false
+
+    - name: user.slice TasksMax kontrol
+      ansible.builtin.shell: |
+        echo "user_slice=$(systemctl show user.slice --property=TasksMax --value 2>/dev/null || echo '?')"
+        echo "root_slice=$(systemctl show user-0.slice --property=TasksMax --value 2>/dev/null || echo '?')"
+      register: _slice_check
+      changed_when: false
+
+    - name: Audit kural sayısını kontrol et
+      ansible.builtin.shell: |
+        set -o pipefail
+        # grep -c eşleşme yokken zaten "0" basar; "|| echo 0" ikinci satır eklerdi (T11).
+        auditctl -l 2>/dev/null | grep -c "^-" || true
+      register: _audit_rules_count
+      changed_when: false
+
+    - name: Drop-in dosyaları listele (reboot sonrası)
+      ansible.builtin.shell: |
+        set -o pipefail
+        find /etc/systemd/system -name "security.conf" -o -name "oom-protect.conf" 2>/dev/null | sort
+      register: _post_dropins
+      changed_when: false
+
+    - name: Servis sağlık durumu (ayrıntılı)
+      ansible.builtin.shell: |
+        set -o pipefail
+        for svc in etcd patroni haproxy keepalived pgbouncer pgbouncer-ro auditd firewalld; do
+          if systemctl is-active --quiet $svc 2>/dev/null; then
+            state="running"
+          elif systemctl is-failed --quiet $svc 2>/dev/null; then
+            state="failed"
+          elif systemctl list-unit-files ${svc}.service 2>/dev/null | grep -q "^${svc}\.service"; then
+            state="stopped"
+          else
+            state="kurulu-degil"
+          fi
+          echo "${svc}=${state}"
+        done
+      register: _post_svc_detail
+      changed_when: false
+
+    - name: SELinux AVC deniallarını topla (son boot'tan beri)
+      ansible.builtin.shell: |
+        set -o pipefail
+        ausearch -m avc -ts boot 2>/dev/null | grep -v "^----" | tail -100
+      register: _post_avc_raw
+      changed_when: false
+      failed_when: false
+
+    - name: Başlamayan servisler için journalctl topla
+      ansible.builtin.shell: |
+        set -o pipefail
+        for svc in haproxy keepalived; do
+          if systemctl list-unit-files ${svc}.service 2>/dev/null | grep -q "^${svc}\.service"; then
+            echo "=== $svc ==="
+            journalctl -u $svc -n 20 --no-pager 2>/dev/null || true
+          fi
+        done
+      register: _post_journal_raw
+      changed_when: false
+      failed_when: false
+
+    - name: Yüklü SELinux yerel modülleri
+      ansible.builtin.command: semodule -l
+      register: _post_semodule
+      changed_when: false
+      failed_when: false
+
+    # Kurulum raporunda bildirim: AIDE ve kurulum
+    # anı OS güncellemesi durumu.
+    - name: AIDE ve kurulum anı güncelleme durumu (salt okunur)
+      ansible.builtin.shell: |
+        set -o pipefail
+        A=$(rpm -q aide >/dev/null 2>&1 && echo kurulu || echo yok)
+        D=$([ -f /var/lib/aide/aide.db.gz ] && echo var || echo yok)
+        T=$(systemctl is-enabled aidecheck.timer 2>/dev/null || echo yok)
+        N=$(systemctl show aidecheck.timer -p NextElapseUSecRealtime --value 2>/dev/null)
+        H=$(grep -c '^!/' /etc/aide.conf 2>/dev/null); H=${H:-0}
+        G=$(cat /etc/patroni-kurulum/os-guncelleme.json 2>/dev/null | tr -d '\n' || true)
+        echo "aide=$A|db=$D|timer=$T|sonraki=${N:-?}|haric=$H"
+        echo "os=${G:-kayit-yok}"
+      register: _post_aide_raw
+      changed_when: false
+      check_mode: false
+      failed_when: false
+
+    - name: Reboot sonrası durum kaydet
+      ansible.builtin.set_fact:
+        _post:
+          aide: "{{ _post_aide_raw.stdout_lines | select('match', '^aide=') | first | default('aide=?') }}"
+          os_guncelleme: "{{ (_post_aide_raw.stdout_lines | select('match', '^os=') | first | default('os=kayit-yok')) | regex_replace('^os=', '') }}"
+          timestamp: "{{ ansible_date_time.iso8601 }}"
+          pam: "{{ _post_pam_raw.stdout }}"
+          sysctl: "{{ _post_sysctl_raw.stdout }}"
+          tmp_opts: "{{ _tmp_check.stdout }}"
+          slice: "{{ _slice_check.stdout }}"
+          audit_rules: "{{ _audit_rules_count.stdout }}"
+          dropins: "{{ _post_dropins.stdout_lines }}"
+          svc_detail: "{{ _post_svc_detail.stdout }}"
+          avc_log: "{{ _post_avc_raw.stdout | default('') }}"
+          journal_log: "{{ _post_journal_raw.stdout | default('') }}"
+          semodule_list: "{{ _post_semodule.stdout_lines | default([]) }}"
+          services:
+            etcd:         "{{ (_post_svc_detail.stdout_lines | select('match','^etcd=')         | first | default('etcd=kurulu-degil'))         | regex_replace('^etcd=','')         }}"
+            patroni:      "{{ (_post_svc_detail.stdout_lines | select('match','^patroni=')      | first | default('patroni=kurulu-degil'))      | regex_replace('^patroni=','')      }}"
+            haproxy:      "{{ (_post_svc_detail.stdout_lines | select('match','^haproxy=')      | first | default('haproxy=kurulu-degil'))      | regex_replace('^haproxy=','')      }}"
+            keepalived:   "{{ (_post_svc_detail.stdout_lines | select('match','^keepalived=')   | first | default('keepalived=kurulu-degil'))   | regex_replace('^keepalived=','')   }}"
+            pgbouncer:    "{{ (_post_svc_detail.stdout_lines | select('match','^pgbouncer=')    | first | default('pgbouncer=kurulu-degil'))    | regex_replace('^pgbouncer=','')    }}"
+            pgbouncer_ro: "{{ (_post_svc_detail.stdout_lines | select('match','^pgbouncer-ro=') | first | default('pgbouncer-ro=kurulu-degil')) | regex_replace('^pgbouncer-ro=','') }}"
+            auditd:       "{{ (_post_svc_detail.stdout_lines | select('match','^auditd=')       | first | default('auditd=kurulu-degil'))       | regex_replace('^auditd=','')       }}"
+            firewalld:    "{{ (_post_svc_detail.stdout_lines | select('match','^firewalld=')    | first | default('firewalld=kurulu-degil'))    | regex_replace('^firewalld=','')    }}"
+
+    - name: "Reboot sonrası — daha önce çalışan servisler tekrar ayakta mı?"
+      ansible.builtin.assert:
+        that:
+          - "_pre.services[item] != 'running' or _post.services[item] == 'running'"
+        fail_msg: >-
+          '{{ item }}' servisi reboot ÖNCESİ çalışıyordu fakat reboot SONRASI
+          '{{ _post.services[item] }}' durumunda. journalctl -u {{ item }} ile inceleyin.
+        success_msg: "{{ item }}: reboot sonrası durum OK ({{ _post.services[item] }})"
+      loop:
+        - etcd
+        - patroni
+        - haproxy
+        - keepalived
+        - pgbouncer
+        - pgbouncer_ro
+        - auditd
+        - firewalld
+      loop_control:
+        label: "{{ item }}"
+
+    # Doğrulama BAŞARILI → marker yaz. Bir sonraki koşuda
+    # _sec_first_hardening=false olur ve değişiklik yoksa reboot yapılmaz.
+    # (sec_hardening_version artırılırsa tek seferlik reboot doğrulaması
+    #  yeniden tetiklenir — kernel/policy büyük değişikliklerinde kullanın.)
+    - name: Sertleştirme marker'ını yaz (doğrulama tamamlandı)
+      ansible.builtin.copy:
+        dest: "{{ sec_hardening_marker }}"
+        content: "{{ sec_hardening_version }}\n"
+        owner: root
+        group: root
+        mode: "0644"
+      # Ortak yedek sunucusu kapısı yeniden başlatmayı atladıysa marker YAZILMAZ:
+      # yeniden başlatma nedeni (ör. ilk sertleştirme) sonraki koşuda da görünür
+      # ve ortak bakımda yapılana dek her koşuda raporlanır.
+      when: _sec_reboot_atlandi is not defined
+
+    - name: "UYARI - yeniden başlatma bekliyor (ortak yedek sunucusu), marker yazılmadı"
+      ansible.builtin.debug:
+        msg: "Yeniden başlatma yapılmadı: {{ _sec_reboot_atlandi }}. Ortak bakımda yeniden başlatın ve 03'ü yeniden koşun."
+      when: _sec_reboot_atlandi is defined
+
+# ══════════════════════════════════════════════════════════════════════
+#  AŞAMA 5 — HTML Rapor üretimi (localhost'ta)
+# ══════════════════════════════════════════════════════════════════════
+- name: "AŞAMA 5 — HTML güvenlik raporu oluştur"
+  hosts: localhost
+  gather_facts: true
+  vars_files:
+    - "{{ proje_kok }}/roles/security/defaults/main.yml"
+  tasks:
+    # RAPORLAMA KOŞUMU DÜŞÜRMEZ: güvenlik raporu üretilemezse
+    # koşum sürer; sertleştirmenin kendisi PLAY RECAP ile değerlendirilir.
+    - name: Güvenlik raporu (hata koşumu düşürmez)
+      block:
+
+        - name: Rapor dizini oluştur
+          ansible.builtin.file:
+            path: "{{ proje_rapor_dizin }}"
+            state: directory
+            mode: "0755"
+
+        - name: HTML raporu oluştur
+          ansible.builtin.template:
+            src: "{{ proje_kok }}/roles/security/templates/security-report.html.j2"
+            dest: "{{ proje_rapor_dizin }}/security-report-{{ ansible_date_time.date }}-{{ ansible_date_time.hour }}{{ ansible_date_time.minute }}.html"
+            mode: "0644"
+          register: _report_file
+
+        - name: Raporu ilk patroni düğümüne yayınla
+          ansible.builtin.include_role:
+            name: rapor_yayin
+          vars:
+            rapor_yayin_dosyalar:
+              - "{{ _report_file.dest | default('') }}"
+          when: (_report_file.dest | default('')) | length > 0
+
+        # check modunda template 'dest' döndürmez (dosya yazılmaz) — koşum
+        # rescue'ya düşüp sahte "rapor üretilemedi" SORUN'u basıyordu.
+        - name: Rapor konumu
+          ansible.builtin.debug:
+            msg: >-
+              {{ ('Güvenlik raporu oluşturuldu: ' ~ _report_file.dest)
+                 if (_report_file.dest is defined)
+                 else 'check modu — rapor yazılmadı' }}
+      rescue:
+        - name: "SORUN — güvenlik raporu üretilemedi (koşum etkilenmedi)"
+          ansible.builtin.debug:
+            msg: >-
+              SORUN: HTML güvenlik raporu üretilemedi. Sertleştirme adımları
+              bundan ETKİLENMEZ; sonuç PLAY RECAP ve 06-health-report ile
+              değerlendirilmelidir. Ayrıntı:
+              {{ ansible_failed_result.msg | default('neden bilinmiyor') | truncate(200) }}
+
+# Bu playbook /etc ya da /usr altını değiştirir; gece AIDE taraması
+# tabanı bu işarete göre ek okuma yapmadan günceller (playbooks/ortak/aide-onay-isareti.yml).
+- name: AIDE onaylı değişiklik işareti
+  ansible.builtin.import_playbook: ortak/aide-onay-isareti.yml
+  vars:
+    aide_onay_hedef: all
+    aide_onay_kaynak: 03-security

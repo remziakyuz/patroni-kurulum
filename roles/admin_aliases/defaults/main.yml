@@ -1,0 +1,5 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+aliases_profile_dir: /etc/profile.d
+aliases_file: 99-patroni-aliases.sh

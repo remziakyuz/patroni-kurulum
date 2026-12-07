@@ -1,0 +1,295 @@
+#!/bin/bash
+# =====================================================================
+#  pg-arsiv-bekcisi - takılı WAL arşivleyicisini fark et, bilinen güvenli
+#  sınıfı kendiliğinden onar
+#  (Ansible tarafından yönetilir: roles/pgbackrest - elle düzenlemeyin)
+#
+#  SORUN (lab): toplu kapanma ve açılıştan sonra lider olan
+#  düğümün pg_wal dizininde ESKİ zaman çizgisinden kalan bir parça vardı.
+#  İlk checkpoint ona yeniden .ready yazdı; depoda aynı adla farklı içerik
+#  olduğu için pgBackRest [045] ile reddetti. Arşivleyici sıradaki ilk
+#  parçada takıldı: 12 gün arşiv yok, yedek yok, pg_wal birikti.
+#
+#  ONARILAN TEK SINIF (hepsi birlikte sağlanmalı):
+#    1. düğüm birincil (pg_is_in_recovery = false),
+#    2. arşivleyici takılı: son başarısız parça aynı kalıyor, son başarı
+#       ondan eski, {{ pgbackrest_arsiv_bekcisi_esik_tur }} ardışık turda da böyle,
+#    3. parça adı tam bir WAL parçası (24 onaltılık hane; .partial,
+#       .history, .backup DEĞİL),
+#    4. parçanın zaman çizgisi ŞİMDİKİ zaman çizgisinden KÜÇÜK,
+#    5. depo aynı adlı parçayı zaten veriyor (pgbackrest archive-get rc=0;
+#       repo2 açıksa HER İKİ depo da vermeli).
+#  Onarım: archive_status/<parça>.ready -> .done (dosya silinmez; PostgreSQL
+#  sonraki checkpoint'te kendisi geri kazanır). Depodaki kopya esas alınır.
+#  Bu sınıfın dışındaki her takılma YALNIZ uyarılır (elle inceleme).
+#
+#  YÜK (ölçek kuralı: 400-2000 VM): tur başına yerel soketten TEK satırlık
+#  SQL (pg_stat_archiver + pg_control_checkpoint) ve archive_status dizininin
+#  ad listesi (parça başına bir küçük dosya; takılma uzarsa binlerce kayıt
+#  olabilir - etkisi ölçülmedi). Ağ yok. Tur aralığı {{ pgbackrest_arsiv_bekcisi_aralik_sn }} sn; düğümler
+#  arası ortak yük üretmez (yerel).
+#  Takılan PARÇA BAŞINA bir kez: depo başına 16 MB'lik tek archive-get
+#  + iki sha1sum (16 MB okuma). KESİN sonuç (depoda var / depoda yok) parça
+#  değişene dek saklanır. Depoya ulaşılamadıysa sonuç kesin değildir:
+#  takılma sürdükçe 10 turda bir yeniden sınanır. Onarım
+#  kapalıyken ya da saatlik sınır ({{ pgbackrest_arsiv_bekcisi_saatlik_azami }}) dolmuşken yeniden indirilmez.
+#  Lab ölçümü (3 düğüm): süreç belleği 0,8-1,4 MB, ilk turlar
+#  toplam 21-23 ms CPU; onarım turu (archive-get + iki sha1sum) 155 ms.
+#  400-2000 VM ölçeğinde ölçülmedi (yük yerel olduğundan düğüm sayısıyla
+#  büyümesi beklenmez; depo sunucusuna istek yalnız olayda gider).
+#
+#  ÇALIŞMA MODELİ (günlük hijyeni): sürekli çalışan tek süreç, iç döngü.
+#  Zamanlayıcı + tek seferlik birim KULLANILMAZ (her tetik yeni cgroup ve
+#  üç günlük satırı üretir). Normal durumda HİÇ günlük yazmaz; yalnız durum
+#  değişiminde yazar (takıldı / onarıldı / düzeldi). PostgreSQL'e erişim
+#  yokken günlük YAZMAZ (bakım ve yeniden başlatmada gürültü olmasın); durum
+#  dosyasına kod 4 yazar.
+#
+#  Kullanım:
+#    pg-arsiv-bekcisi.sh               sürekli (systemd birimi)
+#    pg-arsiv-bekcisi.sh --bir-kez     tek tur; ardışık tur şartı ve saatlik
+#                                      sınır aranmaz, kilit alınmaz - yalnız
+#                                      ELLE, bir kez (döngüde çağırmayın)
+#    pg-arsiv-bekcisi.sh --bir-kez --kuru   tek tur, yazmadan raporlar
+# =====================================================================
+set -u
+
+STANZA="{{ pgbackrest_stanza }}"
+PGDATA="/var/lib/pgsql/{{ postgres_version }}/data"
+ARALIK={{ pgbackrest_arsiv_bekcisi_aralik_sn }}
+ESIK_TUR={{ pgbackrest_arsiv_bekcisi_esik_tur }}
+SAATLIK_AZAMI={{ pgbackrest_arsiv_bekcisi_saatlik_azami }}
+ONAR={{ '1' if pgbackrest_arsiv_bekcisi_onar | bool else '0' }}
+GECICI_KOK="{{ pgbackrest_spool_path }}"
+DURUM_DOSYASI=/run/pg-arsiv-bekcisi/durum
+TAG=pg-arsiv-bekcisi
+
+BIR_KEZ=0; KURU=0
+for a in "$@"; do
+  case "$a" in
+    --bir-kez) BIR_KEZ=1 ;;
+    --kuru)    KURU=1 ;;
+    *) echo "bilinmeyen seçenek: $a" >&2; exit 2 ;;
+  esac
+done
+
+if [ "$BIR_KEZ" -eq 0 ]; then
+  exec 9>/run/pg-arsiv-bekcisi/kilit || exit 0
+  flock -n 9 || exit 0            # ikinci kopyayı engelle
+fi
+
+# Durum değişkenleri: yalnız DEĞİŞİMDE günlük yazmak için
+SON_DURUM=""          # normal | takili-onarilamaz | erisim-yok
+TAKILI_PARCA=""; TAKILI_TUR=0
+ONARIM_ZAMANLARI=""   # son bir saatteki onarım damgaları (epoch)
+ONARIM_TOPLAM=0
+BILDIRILDI=0          # takılma/onarım satırı yazıldıysa 1 ("DUZELDI" yetim kalmasın)
+ONARILAN_PARCA=""     # az önce .done yapılan parça (istatistikte bir süre "son hata" görünür)
+SINIF_PARCA=""; SINIF_NEDEN=""; SINIF_YEREL=""; SINIF_DEPO=""   # parça başına saklanan sınıflandırma
+SINIF_GECICI=0; SINIF_TUR=0   # sonuç kesin değil (depoya ulaşılamadı); hangi turda sınandı
+GECICI_TUR=10                 # geçici sonuç kaç turda bir yeniden sınanır
+BILDIRILEN_GECICI=""          # son yazılan SORUN satırı geçici sonuçla mı yazıldı (0/1)
+GECICI=""
+
+temizle() { [ -n "$GECICI" ] && rm -rf "$GECICI"; GECICI=""; }
+trap 'temizle; exit 0' TERM INT
+trap temizle EXIT
+
+yaz() {  # yaz <öncelik> <ileti>
+  if [ "$BIR_KEZ" -eq 1 ]; then echo "$2"; fi
+  logger -p "daemon.$1" -t "$TAG" -- "$2"
+}
+
+# Durum kodları (izleme: mmv.ha.arsiv.durum_kodu):
+#   0 normal, 1 replika, 2 takılı (eşik bekleniyor), 3 takılı-onarılamadı,
+#   4 PostgreSQL'e erişim yok, 5 az önce onarıldı
+D_BASARISIZ=0; D_SON_BASARI=0; D_SON_HATA=0
+durum_yaz() {  # izleme için tek dosyalık durum (tmpfs, küçük); ha-metrik-yayinci okur
+  [ -d "${DURUM_DOSYASI%/*}" ] || return 0   # birim dışı elle koşu: durum dosyası yazılmaz
+  local kod=0 bekleyen=0
+  case "$1" in normal) kod=0 ;; replika) kod=1 ;; takili) kod=2 ;; takili-onarilamaz) kod=3 ;; erisim-yok) kod=4 ;; onarildi) kod=5 ;; esac
+  # archive_status küçük bir dizindir (parça başına bir dosya): yalnız ad listesi okunur
+  bekleyen=$(ls "$PGDATA/pg_wal/archive_status" 2>/dev/null | grep -c '\.ready$')
+  printf 'durum=%s\nparca=%s\ndurum_kodu=%s\nbasarisiz_sayisi=%s\nson_basari_zamani=%s\nson_hata_zamani=%s\nbekleyen_parca=%s\nonarim_toplam=%s\nguncelleme_zamani=%s\n' \
+    "$1" "${2:--}" "$kod" "$D_BASARISIZ" "$D_SON_BASARI" "$D_SON_HATA" "${bekleyen:-0}" "$ONARIM_TOPLAM" "$(date +%s)" \
+    > "$DURUM_DOSYASI.tmp" && mv -f "$DURUM_DOSYASI.tmp" "$DURUM_DOSYASI"
+}
+
+tur() {
+  local satir kurtarma hata_sayisi son_hata t_hata t_basari tli simdi
+  satir=$(timeout 10 psql -XAtq -F'|' -h /var/run/postgresql -d postgres -c "
+    select pg_is_in_recovery(), failed_count, coalesce(last_failed_wal,''),
+           coalesce(extract(epoch from last_failed_time)::bigint,0),
+           coalesce(extract(epoch from last_archived_time)::bigint,0),
+           (select timeline_id from pg_control_checkpoint()),
+           extract(epoch from now())::bigint
+    from pg_stat_archiver" 2>/dev/null)
+  if [ -z "$satir" ]; then
+    # PostgreSQL kapalı ya da henüz açılmadı: bir şey yapma
+    if [ "$SON_DURUM" != "erisim-yok" ] && [ "$BIR_KEZ" -eq 1 ]; then
+      yaz info "BILGI: PostgreSQL'e yerel soketten ulaşılamadı - tur atlandı"
+    fi
+    SON_DURUM="erisim-yok"; TAKILI_PARCA=""; TAKILI_TUR=0
+    durum_yaz erisim-yok
+    return 0
+  fi
+  IFS='|' read -r kurtarma hata_sayisi son_hata t_hata t_basari tli simdi <<<"$satir"
+  # Alanlar beklenen biçimde değilse HİÇBİR karar verilmez (erişim yok gibi).
+  # Boş/bozuk zaman çizgisi sayısal karşılaştırmayı sessizce geçersiz kılardı.
+  if ! [[ "$kurtarma" =~ ^[tf]$ && "$hata_sayisi" =~ ^[0-9]+$ && "$t_hata" =~ ^[0-9]+$ \
+          && "$t_basari" =~ ^[0-9]+$ && "$tli" =~ ^[0-9]+$ && "$simdi" =~ ^[0-9]+$ ]]; then
+    SON_DURUM="erisim-yok"; TAKILI_PARCA=""; TAKILI_TUR=0
+    durum_yaz erisim-yok
+    return 0
+  fi
+  D_BASARISIZ="$hata_sayisi"; D_SON_BASARI="$t_basari"; D_SON_HATA="$t_hata"
+
+  # Replika arşivlemez (archive_mode=on): bekle
+  if [ "$kurtarma" = "t" ]; then
+    SON_DURUM="normal"; TAKILI_PARCA=""; TAKILI_TUR=0
+    durum_yaz replika
+    return 0
+  fi
+
+  # Takılı değil: hiç hata yok ya da son başarı son hatadan yeni
+  if [ -z "$son_hata" ] || [ "$t_basari" -ge "$t_hata" ]; then
+    if [ "$BILDIRILDI" -eq 1 ]; then
+      yaz notice "DUZELDI: WAL arşiv akışı normale döndü"
+    fi
+    BILDIRILDI=0; ONARILAN_PARCA=""
+    SON_DURUM="normal"; TAKILI_PARCA=""; TAKILI_TUR=0
+    durum_yaz normal
+    return 0
+  fi
+
+  # Son hata eskiyse (arşivleyici en geç 60 sn'de bir yeniden dener) bu
+  # geçmişten kalan bir kayıttır, etkin takılma değildir.
+  if [ $(( simdi - t_hata )) -gt 300 ]; then
+    SON_DURUM="normal"; TAKILI_PARCA=""; TAKILI_TUR=0
+    durum_yaz normal
+    return 0
+  fi
+
+  # Az önce onarılan parça: arşivlenecek başka parça yoksa istatistikte "son
+  # hata" olarak kalır ama .ready dosyası artık yoktur - takılma DEĞİLDİR.
+  if [ "$son_hata" = "$ONARILAN_PARCA" ] && [ ! -f "$PGDATA/pg_wal/archive_status/$son_hata.ready" ]; then
+    SON_DURUM="normal"; TAKILI_PARCA=""; TAKILI_TUR=0
+    durum_yaz normal
+    return 0
+  fi
+
+  # Aynı parçada ardışık tur sayısı
+  if [ "$son_hata" = "$TAKILI_PARCA" ]; then
+    TAKILI_TUR=$(( TAKILI_TUR + 1 ))
+  else
+    TAKILI_PARCA="$son_hata"; TAKILI_TUR=1; SON_DURUM=""
+  fi
+  durum_yaz takili "$son_hata"
+  if [ "$BIR_KEZ" -eq 0 ] && [ "$TAKILI_TUR" -lt "$ESIK_TUR" ]; then
+    return 0
+  fi
+
+  # --- Sınıflandırma (parça başına BİR kez; sonuç saklanır) ---
+  # Depoya ULAŞILAMADIYSA (archive-get rc 0 ya da 1 değil: zaman aşımı,
+  # bağlantı reddi, depo sunucusu henüz açılmamış) sonuç kesin değildir. Önceden bu da
+  # "depo vermedi" diye kalıcı saklanıyordu: toplu açılışta depo düğümlerden geç gelince
+  # bekçi bir daha denemiyor, onarım tam bu olayda devre dışı kalıyordu.
+  # Geçici sonuç GECICI_TUR turda bir yeniden sınanır (yük: olay süresince düğüm başına
+  # {{ pgbackrest_arsiv_bekcisi_aralik_sn }} sn x GECICI_TUR aralıkla tek 16 MB'lik istek).
+  if [ "$SINIF_PARCA" = "$son_hata" ] && [ "$SINIF_GECICI" -eq 1 ] \
+     && [ $(( TAKILI_TUR - SINIF_TUR )) -ge "$GECICI_TUR" ]; then
+    SINIF_PARCA=""
+  fi
+  local neden="" yerel_ozet="" depo_ozet="" gecici=0 rc=0
+  if [ "$SINIF_PARCA" = "$son_hata" ]; then
+    neden="$SINIF_NEDEN"; yerel_ozet="$SINIF_YEREL"; depo_ozet="$SINIF_DEPO"
+  else
+    if ! [[ "$son_hata" =~ ^[0-9A-F]{24}$ ]]; then
+      neden="parça adı tam WAL parçası değil"
+    elif (( 16#${son_hata:0:8} >= tli )); then
+      neden="parça şimdiki zaman çizgisinden (TL$tli); depo ya da ağ sorunu olabilir"
+    elif [ ! -f "$PGDATA/pg_wal/archive_status/$son_hata.ready" ]; then
+      neden="$son_hata.ready dosyası yok"
+    fi
+    if [ -z "$neden" ]; then
+      GECICI=$(mktemp -d "$GECICI_KOK/bekci.XXXXXX" 2>/dev/null) || { GECICI=""; neden="geçici dizin açılamadı ($GECICI_KOK)"; }
+    fi
+    if [ -z "$neden" ]; then
+      # Depo(lar) bu adı veriyor mu? Depo başına tek 16 MB'lik istek (rc=1: yok).
+      # --no-archive-async: eşzamansız kip açık olsa da ön indirme kuyruğu kullanılmaz.
+      local depo
+      for depo in {{ '1 2' if (pgbackrest_repo2_enabled | default(false) | bool) else '1' }}; do
+        rc=0
+        timeout 120 pgbackrest --stanza="$STANZA" --repo="$depo" --no-archive-async --log-level-console=off \
+             archive-get "$son_hata" "$GECICI/$son_hata.$depo" >/dev/null 2>&1 || rc=$?
+        if [ "$rc" -eq 1 ]; then
+          neden="repo$depo bu parçayı vermedi (depoda yok)"; break
+        elif [ "$rc" -ne 0 ]; then
+          neden="repo$depo yanıt vermedi (archive-get rc=$rc; depoya ulaşılamıyor olabilir, $GECICI_TUR turda bir yeniden denenir)"
+          gecici=1; break
+        fi
+      done
+    fi
+    if [ -z "$neden" ]; then
+      yerel_ozet=$(sha1sum "$PGDATA/pg_wal/$son_hata" 2>/dev/null | cut -c1-40)
+      depo_ozet=$(sha1sum "$GECICI/$son_hata.1" 2>/dev/null | cut -c1-40)
+    fi
+    temizle
+    SINIF_PARCA="$son_hata"; SINIF_NEDEN="$neden"; SINIF_YEREL="$yerel_ozet"; SINIF_DEPO="$depo_ozet"
+    SINIF_GECICI="$gecici"; SINIF_TUR="$TAKILI_TUR"
+  fi
+
+  if [ -n "$neden" ]; then
+    # Günlük hijyeni: durum değişmedikçe yazılmaz. Geçici sonuç kesinleşirse bir kez daha yazılır.
+    if [ "$SON_DURUM" != "takili-onarilamaz" ] || [ "$BILDIRILEN_GECICI" != "$SINIF_GECICI" ]; then
+      yaz err "SORUN: WAL arşivleyicisi $son_hata parçasında TAKILI (başarısız deneme $hata_sayisi); kendiliğinden onarılmadı: $neden. Elle inceleme gerekir (duruma dek yeniden yazılmaz)"
+      SON_DURUM="takili-onarilamaz"; BILDIRILDI=1; BILDIRILEN_GECICI="$SINIF_GECICI"
+    fi
+    durum_yaz takili-onarilamaz "$son_hata"
+    return 0
+  fi
+
+  # Saatlik üst sınır (kaçak döngüye karşı)
+  local yeni="" z sayi=0
+  for z in $ONARIM_ZAMANLARI; do
+    if [ $(( simdi - z )) -lt 3600 ]; then yeni="$yeni $z"; sayi=$(( sayi + 1 )); fi
+  done
+  ONARIM_ZAMANLARI="$yeni"
+
+  if [ "$ONAR" -ne 1 ] || [ "$KURU" -eq 1 ] || [ "$sayi" -ge "$SAATLIK_AZAMI" ]; then
+    local gerekce="kendiliğinden onarım kapalı"
+    [ "$KURU" -eq 1 ] && gerekce="kuru tur"
+    [ "$sayi" -ge "$SAATLIK_AZAMI" ] && gerekce="saatlik onarım sınırı ($SAATLIK_AZAMI) doldu"
+    if [ "$SON_DURUM" != "takili-onarilamaz" ] || [ "$BIR_KEZ" -eq 1 ]; then
+      yaz err "SORUN: WAL arşivleyicisi eski zaman çizgisi parçası $son_hata üzerinde TAKILI; onarılabilir sınıf (depoda var; yerel sha1 ${yerel_ozet:-yok}, depo sha1 ${depo_ozet:-yok}) ama YAZILMADI: $gerekce"
+      SON_DURUM="takili-onarilamaz"; BILDIRILDI=1
+    fi
+    durum_yaz takili-onarilamaz "$son_hata"
+    return 0
+  fi
+
+  if mv -f "$PGDATA/pg_wal/archive_status/$son_hata.ready" "$PGDATA/pg_wal/archive_status/$son_hata.done"; then
+    ONARIM_ZAMANLARI="$ONARIM_ZAMANLARI $simdi"; ONARIM_TOPLAM=$(( ONARIM_TOPLAM + 1 ))
+    yaz warning "ONARILDI: eski zaman çizgisi parçası $son_hata (şimdiki TL$tli) depoda zaten var; .ready -> .done yapıldı (yerel sha1 ${yerel_ozet:-yok}, depo sha1 ${depo_ozet:-yok}; başarısız deneme $hata_sayisi). Arşiv akışı izleniyor"
+    ONARILAN_PARCA="$son_hata"; BILDIRILDI=1; SINIF_PARCA=""
+    TAKILI_PARCA=""; TAKILI_TUR=0; SON_DURUM="normal"
+    durum_yaz onarildi "$son_hata"
+  else
+    if [ "$SON_DURUM" != "takili-onarilamaz" ]; then
+      yaz err "SORUN: $son_hata.ready -> .done yapılamadı (dosya izni ya da disk); arşivleyici takılı kalıyor"
+    fi
+    SON_DURUM="takili-onarilamaz"; BILDIRILDI=1
+    durum_yaz takili-onarilamaz "$son_hata"
+  fi
+}
+
+if [ "$BIR_KEZ" -eq 1 ]; then
+  tur
+  exit 0
+fi
+
+while true; do
+  tur
+  sleep "$ARALIK" &
+  wait $!
+done

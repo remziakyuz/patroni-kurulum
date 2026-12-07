@@ -1,0 +1,53 @@
+#
+# patroni-postgresql — proje tuned profili (ansible tarafından yönetilir)
+#
+# Temel: RHEL 'tuned-profiles-postgresql' paket profili (2.27.0-1.el9
+# RPM'inden içerik doğrulandı). O profil şunları getirir:
+#   include=throughput-performance (CPU governor=performance, EPB, boost)
+#   [cpu] force_latency=1  → derin C-state kapalı (OLTP commit gecikmesi)
+#   [vm]  dirty_bytes=512MB / dirty_background_bytes=64MB (mutlak bayt)
+#   [sysctl] vm.swappiness=3, kernel.sched_autogroup_enabled=0
+#   [scheduler] sched_min_granularity / migration_cost (throughput)
+#
+# Aşağıdaki bölümler paket profilinin PROJE İLE ÇELİŞEN noktalarını
+# bilinçli override eder. sysctl çakışması yok: tuned-main.conf
+# reapply_sysctl=1 → /etc/sysctl.d/90-postgresql.conf her zaman kazanır;
+# bu profil AYNI değerleri yazar (iki kaynak - tek gerçek).
+#
+{% set _ram_mb = ansible_memtotal_mb | int %}
+{% set _policy = pg_os_dirty_policy | default('auto') %}
+{% set _bytes_mode = _policy == 'bytes'
+     or (_policy == 'auto' and _ram_mb >= (pg_os_dirty_ram_threshold_mb | default(32768) | int)) %}
+[main]
+summary=Patroni PostgreSQL dugumu — paket 'postgresql' profili + proje uyumu
+include=postgresql
+
+[vm]
+# THP=never: PG'nin huge_pages=try/on ayarı explicit HugeTLB
+# kullanır (vm.nr_hugepages + MAP_HUGETLB) — THP'den bağımsızdır, never onu
+# bozmaz. Gerekçe ve kanıt: roles/pg_tune/tasks/thp.yml başlığı.
+transparent_hugepages={{ pg_os_thp_mode | default('never') }}
+{% if _bytes_mode %}
+# Mutlak bayt modu (RAM {{ (_ram_mb / 1024) | round(0) | int }}GB ≥ eşik {{ ((pg_os_dirty_ram_threshold_mb | default(32768) | int) / 1024) | int }}GB):
+# oran-bazlı dirty limitler büyük RAM'de onlarca GB kirli sayfa biriktirir
+# → checkpoint I/O fırtınası. 90-postgresql.conf ile AYNI değerler.
+dirty_background_bytes = {{ (pg_os_dirty_background_bytes_mb | default(64) | int) * 1048576 }}
+dirty_bytes = {{ (pg_os_dirty_bytes_mb | default(512) | int) * 1048576 }}
+{% else %}
+# Oran modu (küçük RAM): % değerleri — 90-postgresql.conf ile aynı eşikler.
+dirty_background_bytes = {{ pg_os_dirty_background_ratio | default(5) }}%
+dirty_bytes = {{ pg_os_dirty_ratio | default(15) }}%
+{% endif %}
+
+[disk]
+# KRİTİK: throughput-performance zinciri 'readahead=>4096' uygular ve
+# udev kuralının (60-postgresql-io.rules) yazdığı per-device değerleri
+# boot'ta ezer. Proje değeriyle hizala.
+# devices=!nvme* — NVMe istisnası (none/0) udev'e bırakılır;
+# eski hali TÜM disklere tek global değer yazıp per-device politikayı eziyordu.
+devices=!nvme*
+readahead={{ pg_os_readahead_kb | default(128) }}
+
+[sysctl]
+# Proje değeri (90-postgresql.conf ile aynı; paket profili 3 kullanır).
+vm.swappiness = {{ pg_os_swappiness | default(1) }}

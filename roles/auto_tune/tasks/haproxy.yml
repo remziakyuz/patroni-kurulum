@@ -1,0 +1,224 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  auto_tune — HAProxy / PgBouncer node hesaplamalar
+#
+#  HAProxy sunucuları yalnızca bağlantı yönlendirme için kullanılır.
+#  Thread sayısı, maxconn ve PgBouncer pool boyutları donanıma göre hesaplanır.
+# =====================================================================
+
+# ── 1. Donanım bilgisi ───────────────────────────────────────────────
+
+- name: Donanım bilgisi topla (HAProxy)
+  ansible.builtin.set_fact:
+    _at_ram_mb: "{{ ansible_memtotal_mb | int }}"
+    _at_vcpus:  "{{ ansible_processor_vcpus | int }}"
+
+# ── 2. HAProxy parametreleri ─────────────────────────────────────────
+
+# haproxy_nbthread: max(2, min(8, vCPU / 4))
+# HAProxy I/O-bound'dır; CPU sayısının yarısına thread gerekmez.
+# 25G fiber: yüksek bağlantı sayısında 4-8 thread verimli.
+- name: haproxy_nbthread hesapla (max(2, min(8, vCPU / {{ auto_tune_haproxy_thread_divisor }})))
+  ansible.builtin.set_fact:
+    _at_nbthread: "{{ [2, [8, (_at_vcpus | int // auto_tune_haproxy_thread_divisor | int)] | min] | max }}"
+
+# haproxy_maxconn: thread × 2000
+# Her thread yaklaşık 2000 eşzamanlı bağlantı yönetebilir (epoll ile).
+- name: haproxy_maxconn hesapla (thread × {{ auto_tune_haproxy_conn_per_thread }})
+  ansible.builtin.set_fact:
+    _at_maxconn: "{{ _at_nbthread | int * auto_tune_haproxy_conn_per_thread | int }}"
+
+# ── 3. PgBouncer parametreleri ───────────────────────────────────────
+
+# pgbouncer_max_client_conn: max(1000, min(10000, thread × 1500))
+# Uygulama bağlantı sayısı; PgBouncer'ın gerçek PG bağlantısı değil.
+- name: pgbouncer_max_client_conn hesapla
+  ansible.builtin.set_fact:
+    _at_pgb_max_cc: >-
+      {{
+        [auto_tune_pgbouncer_min_cc | int,
+         [auto_tune_pgbouncer_max_cc | int,
+          (_at_nbthread | int * auto_tune_pgbouncer_cc_per_thread | int)
+         ] | min
+        ] | max
+      }}
+
+# ── PgBouncer BAĞLANTI BÜTÇESİ ───────────────────────────────────────
+# ESKİ FORMÜL HATASI: pool = pg_max/2 (=100) reserve'i (=20) HESABA
+# KATMIYORDU → 2 instance × (100+20) = 240 potansiyel sunucu bağlantısı,
+# ama PG'de superuser-dışı slot = 200 − 5 (reserved) = 195. Tam yükte
+# "FATAL: remaining connection slots are reserved" → yazma kesintisi.
+#
+# YENİ MODEL: her instance'ın TOPLAM tavanı (default+reserve) bütçeyi aşamaz.
+#   usable  = pg_max_connections − superuser_reserved − headroom
+#             (headroom: patroni/monitoring/admin psql + pgbouncer'ı
+#              baypas eden doğrudan 5432 bağlantıları için pay)
+#   budget  = usable / haproxy host sayısı (host başına write+ro İKİ süreç
+#             koşar ama ro havuzu replikalara bağlanır — primary bütçesini
+#             yalnız write süreci tüketir)
+#   Bütçenin GERÇEK zorlayıcısı pgbouncer.ini'deki max_db_connections /
+#   max_user_connections'tır (wildcard db'lerde pool_size çift-başınadır).
+#   reserve = max(5, budget / 6)
+#   pool    = clamp(pool_min, budget − reserve, pool_max)
+# 200/5/10/2 örneği: usable=185 → budget=92 → reserve=15 → pool=77
+# → toplam tavan 2×92=184 ≤ 195 ✓
+# ── Canlı max_connections ───────────────────────────────
+# DB tarafı auto_tune max_connections'ı BELLEĞE göre tavanlayabilir
+# (düşük RAM). LB kotaları sabit pg_max_connections'tan türetilirse
+# HAProxy/PgBouncer PG'nin kaldıramayacağı kadar bağlantı geçirir. 02
+# daima 01'den sonra koştuğundan PG çalışıyordur: kotalar CANLI değerden,
+# ikisinden küçüğüyle türetilir. PG'ye ulaşılamazsa (ör. yalnız LB
+# yeniden kuruluyor) değişken değeri kullanılır ve bu açıkça yazılır.
+- name: PostgreSQL canlı max_connections (ilk DB düğümünden — salt okunur)
+  ansible.builtin.command: sudo -u postgres psql -XtAc "SHOW max_connections"
+  delegate_to: "{{ groups['patroni'] | first }}"
+  run_once: true
+  register: _at_pg_mc_canli
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: groups['patroni'] | default([]) | length > 0
+
+- name: LB kotaları için max_connections (canlı ile değişkenin küçüğü)
+  ansible.builtin.set_fact:
+    pg_max_connections: >-
+      {{ [pg_max_connections | int, _at_pg_mc_canli.stdout | trim | int] | min
+         if (_at_pg_mc_canli.stdout | default('') | trim) is match('^[0-9]+$')
+         else pg_max_connections }}
+    _at_pg_mc_kaynak: >-
+      {{ ('canlı PG=' ~ (_at_pg_mc_canli.stdout | trim))
+         if (_at_pg_mc_canli.stdout | default('') | trim) is match('^[0-9]+$')
+         else 'değişken (PG okunamadı)' }}
+
+- name: PgBouncer bağlantı bütçesini hesapla
+  ansible.builtin.set_fact:
+    _at_pgb_instances: "{{ [groups['haproxy'] | default([]) | length, 1] | max }}"
+    _at_pgb_usable: >-
+      {{ pg_max_connections | int
+         - pg_superuser_reserved_connections | default(5) | int
+         - auto_tune_pgbouncer_headroom | int }}
+
+- name: PgBouncer instance-başına bütçe
+  ansible.builtin.set_fact:
+    # LB başına toplam (HAProxy sunucu tavanı) ve PgBouncer payı: toplamdan
+    # doğrudan 5432/5433 kotası düşülür (iki sınıf ayrı yuva sayar).
+    _at_lb_total: "{{ _at_pgb_usable | int // _at_pgb_instances | int }}"
+    _at_pgb_budget: >-
+      {{ [(_at_pgb_usable | int // _at_pgb_instances | int)
+          - (haproxy_direct_maxconn | default(10) | int), 1] | max }}
+
+- name: pgbouncer_reserve_pool_size hesapla (max(5, bütçe / 6))
+  ansible.builtin.set_fact:
+    _at_pgb_reserve: "{{ [5, _at_pgb_budget | int // 6] | max }}"
+
+- name: pgbouncer_default_pool_size hesapla (clamp({{ auto_tune_pgbouncer_pool_min }}, bütçe − reserve, {{ auto_tune_pgbouncer_pool_max }}))
+  ansible.builtin.set_fact:
+    _at_pgb_pool: >-
+      {{
+        [auto_tune_pgbouncer_pool_min | int, [
+          auto_tune_pgbouncer_pool_max | int,
+          _at_pgb_budget | int - _at_pgb_reserve | int
+        ] | min] | max
+      }}
+
+# ── 4. Parametreleri override et ─────────────────────────────────────
+
+- name: Hesaplanan değerleri HAProxy/PgBouncer parametrelerine aktar
+  ansible.builtin.set_fact:
+    haproxy_nbthread:            "{{ _at_nbthread }}"
+    haproxy_maxconn:             "{{ _at_maxconn }}"
+    pgbouncer_max_client_conn:   "{{ _at_pgb_max_cc }}"
+    pgbouncer_default_pool_size: "{{ _at_pgb_pool }}"
+    pgbouncer_reserve_pool_size: "{{ _at_pgb_reserve }}"
+    # HAProxy sunucu başına tavan = instance bütçesi: LB üzerinden
+    # PG'ye giden bağlantıların SERT sınırı (haproxy.cfg.j2 başlığı).
+    haproxy_server_maxconn:      "{{ _at_lb_total }}"
+
+# ── 5. Rapor özeti ────────────────────────────────────────────────────
+
+- name: HAProxy auto-tune rapor özetini hazırla
+  ansible.builtin.set_fact:
+    _auto_tune_report: |
+
+      ── AUTO-TUNE: {{ inventory_hostname }} ──────────────────────────────────────
+      Donanım     : {{ _at_vcpus }} vCPU | {{ (_at_ram_mb | int / 1024) | round(1) }} GB RAM ({{ _at_ram_mb }} MB)
+      Hesaplama   : Ansible fact (ansible_memtotal_mb, ansible_processor_vcpus)
+
+      HAPROXY PARAMETRELERİ:
+        haproxy_nbthread             = {{ _at_nbthread }}
+          Formül: max(2, min(8, {{ _at_vcpus }} / {{ auto_tune_haproxy_thread_divisor }})) = {{ _at_nbthread }}
+          Neden : HAProxy I/O-bound'dır; epoll modeli ile thread başına ~2000 bağlantı
+                  yönetilir. vCPU/4 thread dengeli CPU kullanımı sağlar.
+                  25G fiber: yüksek paket hızı için 4+ thread verimli.
+
+        haproxy_server_maxconn       = {{ _at_lb_total }}  (PgBouncer {{ _at_pgb_budget }} + doğrudan {{ haproxy_direct_maxconn | default(10) }})
+          Formül: usable / LB sayısı — LB başına toplam; ön uçlar ayrı kota
+          Neden : LB → PG bağlantılarının SERT tavanı; PgBouncer havuz sayısı
+                  veya PgBouncer'ı atlayan istemciler PG'yi dolduramaz,
+                  fazlası 'timeout queue' kadar kuyrukta bekler.
+
+        haproxy_maxconn              = {{ _at_maxconn }}
+          Formül: {{ _at_nbthread }} thread × {{ auto_tune_haproxy_conn_per_thread }} bağlantı/thread = {{ _at_maxconn }}
+          Neden : HAProxy'nin aynı anda yönetebileceği toplam bağlantı sayısı.
+                  Aşılırsa yeni bağlantılar reddedilir (503).
+
+      PGBOUNCER PARAMETRELERİ:
+        pgbouncer_max_client_conn    = {{ _at_pgb_max_cc }}
+          Formül: max({{ auto_tune_pgbouncer_min_cc }}, min({{ auto_tune_pgbouncer_max_cc }}, {{ _at_nbthread }} × {{ auto_tune_pgbouncer_cc_per_thread }})) = {{ _at_pgb_max_cc }}
+          Neden : Uygulama → PgBouncer toplam bağlantısı. PgBouncer bu sayıda
+                  istemciyi az sayıda gerçek PG bağlantısıyla yönetir.
+                  Her bağlantı ~5KB bellek kullanır; RAM sınırı içinde.
+
+        pgbouncer_default_pool_size  = {{ _at_pgb_pool }}
+          Formül: bütçe modeli — usable = {{ pg_max_connections }} [{{ _at_pg_mc_kaynak | default('değişken') }}] − {{ pg_superuser_reserved_connections | default(5) }} (superuser) − {{ auto_tune_pgbouncer_headroom }} (headroom) = {{ _at_pgb_usable }}
+                  bütçe/instance = {{ _at_pgb_usable }} / {{ _at_pgb_instances }} = {{ _at_pgb_budget }}
+                  pool = clamp({{ auto_tune_pgbouncer_pool_min }}, {{ _at_pgb_budget }} − {{ _at_pgb_reserve }} (reserve), {{ auto_tune_pgbouncer_pool_max }}) = {{ _at_pgb_pool }}
+          Neden : {{ _at_pgb_instances }} instance'ın TOPLAM tavanı (pool+reserve = {{ _at_pgb_instances | int * (_at_pgb_pool | int + _at_pgb_reserve | int) }})
+                  PG'nin superuser-dışı slotlarını ({{ pg_max_connections | int - (pg_superuser_reserved_connections | default(5) | int) }}) AŞAMAZ.
+                  Eski formül reserve'i saymıyordu → tam yükte "connection
+                  slots are reserved" hatası üretebiliyordu (düzeltildi).
+
+        pgbouncer_reserve_pool_size  = {{ _at_pgb_reserve }}
+          Formül: max(5, {{ _at_pgb_budget }} / 6) = {{ _at_pgb_reserve }}
+          Neden : Anlık bağlantı spikeleri için yedek havuz; bütçenin İÇİNDEN
+                  ayrılır (toplam tavana dahildir), sadece default_pool
+                  dolarsa devreye girer.
+
+- name: HAProxy auto-tune hesaplamalarını özetle
+  ansible.builtin.debug:
+    msg:
+      - "=== AUTO-TUNE: {{ inventory_hostname }} ==="
+      - "Donanım                : {{ _at_vcpus }} vCPU | {{ (_at_ram_mb | int / 1024) | round(1) }} GB RAM"
+      - "haproxy_nbthread       → {{ _at_nbthread }}"
+      - "haproxy_maxconn        → {{ _at_maxconn }}"
+      - "haproxy_server_maxconn → {{ _at_lb_total }} (pgb {{ _at_pgb_budget }} + doğrudan {{ haproxy_direct_maxconn | default(10) }})"
+      - "pgbouncer_max_client_conn   → {{ _at_pgb_max_cc }}"
+      - "pgbouncer_default_pool_size → {{ _at_pgb_pool }}"
+      - "pgbouncer_reserve_pool_size → {{ _at_pgb_reserve }}"
+
+# ── Ayar anı kaydı ──────────────────────────────────────
+# Bellek kurulumdan sonra playbook koşmadan değişebilir (VM snapshot 16 GB,
+# virtio-balloon). Hesabın hangi bellekle yapıldığı düğüme yazılır; böylece
+# ayar anındaki bellek sonradan şimdiki bellekle karşılaştırılabilir.
+# Zaman damgası YOKTUR (idempotency: değerler aynıysa dosya değişmez).
+- name: auto_tune ayar anı kaydı dizini
+  ansible.builtin.file:
+    path: /etc/patroni-kurulum
+    state: directory
+    mode: "0755"
+
+- name: auto_tune ayar anı kaydı (/etc/patroni-kurulum/auto-tune.json)
+  ansible.builtin.copy:
+    dest: /etc/patroni-kurulum/auto-tune.json
+    mode: "0644"
+    content: "{{ _at_kayit | to_nice_json }}\n"
+  vars:
+    _at_kayit:
+      rol: lb
+      ram_mb: "{{ _at_ram_mb | int }}"
+      vcpu: "{{ ansible_processor_vcpus | int }}"
+      pg_max_connections_kaynak: "{{ _at_pg_mc_kaynak | default('değişken') | trim }}"
+      haproxy_server_maxconn: "{{ _at_lb_total | int }}"
+      pgbouncer_default_pool_size: "{{ _at_pgb_pool | int }}"

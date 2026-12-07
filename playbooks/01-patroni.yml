@@ -1,0 +1,914 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  PATRONI HA — Hazır VM'lere kurulum
+#  Sürüm  : v1.0  (patroni-kurulum — enterprise)
+#  Platform: RHEL 9 x86_64 veya aarch64 (OEL9)
+#
+#  KVM provisioning ve vBMC kurulumu YAPILMAZ.
+#  VM'ler çalışıyor, diskler ve OS kurulu olmalı.
+#  vBMC zaten yapılandırılmış ve çalışıyor olmalı.
+#
+#  Değişkenler inventory/group_vars/all/ altından otomatik yüklenir.
+#
+#  Varsayılan envanter (ansible.cfg): inventory/infra.yml
+#
+#  Kullanım:
+#    ansible-playbook playbooks/01-patroni.yml
+#
+#  Seçici:
+#    ansible-playbook playbooks/01-patroni.yml --tags configure
+#    ansible-playbook playbooks/01-patroni.yml --tags etcd
+#    ansible-playbook playbooks/01-patroni.yml --tags patroni
+#    ansible-playbook playbooks/01-patroni.yml --tags patroni --limit patroni01.example.com
+#    ansible-playbook playbooks/01-patroni.yml --tags limits
+#    ansible-playbook playbooks/01-patroni.yml --tags verify
+#
+#  Vault parolası: .vault_pass dosyası okunur (ansible.cfg vault_password_file)
+#  Üretimde      : .vault_pass içindeki parolayı değiştirin ve 0400 yapın
+#
+#  Düzenlenmesi gereken dosyalar (çalıştırmadan önce):
+#    1. inventory/infra.yml                 — IP ve root parolalar (patroni grubu)
+#    2. inventory/group_vars/all/vars.yml   — küme topolojisi ve ayarlar
+# =====================================================================
+
+# --- 0) Ön doğrulama -------------------------------------------------
+# AIDE onaylı değişiklik aralığının başı (yalnız denetleyicide değişken)
+- name: AIDE onaylı değişiklik aralığı başlangıcı
+  ansible.builtin.import_playbook: ortak/aide-onay-baslangic.yml
+
+- name: Hazır VM ön kontrolleri
+  hosts: patroni
+  gather_facts: false
+  tags: [always]
+  tasks:
+    - name: SSH erişimini doğrula
+      ansible.builtin.ping:
+
+    # KAPI: küme yeni kurulacaksa (hiçbir düğümde veri dizini yok) ve yedek
+    # sunucusunda aynı adlı ESKİ stanza duruyorsa küme KURULMADAN durulur. 08-backup içindeki
+    # stanza kimlik kapısı sıfır kurulumda geç kalır: küme arşiv açık başlar; eski stanza
+    # varken 08'de stanza oluşturulamaz ve arşiv başarısızlığı kalıcı olur. Yalnız okur; her 01
+    # koşusunda (--tags, --check dahil) çalışır. Ayrıntı ve sınırlar görev dosyasının başlığında.
+    - name: "KAPI: erken stanza denetimi"
+      ansible.builtin.include_role:
+        name: pgbackrest
+        tasks_from: stanza_erken_denetim
+      when:
+        - backup_enabled | bool
+        - (groups['backup'] | default([])) | length > 0
+        - pgbackrest_stanza_kimlik_denetimi | default(true) | bool
+
+    - name: node_name tanımlı olmalı
+      ansible.builtin.assert:
+        that: node_name is defined
+        fail_msg: >-
+          '{{ inventory_hostname }}' için node_name tanımlanmamış.
+          inventory/patroni-install-prebuilt-vms.yml içinde her host'a node_name ekleyin.
+
+    - name: node_public_ip tanımlı olmalı
+      ansible.builtin.assert:
+        that: node_public_ip is defined
+        fail_msg: >-
+          '{{ inventory_hostname }}' için node_public_ip tanımlanmamış.
+          inventory/patroni-install-prebuilt-vms.yml içinde her host'a node_public_ip ekleyin.
+
+    - name: node_cluster_ip tanımlı olmalı
+      ansible.builtin.assert:
+        that: node_cluster_ip is defined
+        fail_msg: >-
+          '{{ inventory_hostname }}' için node_cluster_ip tanımlanmamış.
+          inventory/patroni-install-prebuilt-vms.yml içinde her host'a node_cluster_ip ekleyin.
+
+    - name: nodes listesi doğru sayıda üye içermeli
+      ansible.builtin.assert:
+        that: nodes | length == groups['patroni'] | length
+        fail_msg: >-
+          inventory/prebuilt-vars.yml içindeki nodes listesi ({{ nodes | length }})
+          ile inventory/patroni-install-prebuilt-vms.yml'deki host sayısı ({{ groups['patroni'] | length }})
+          eşleşmiyor.
+      run_once: true
+
+# --- 1) Temel sistem hazırlığı + disk/mount doğrulama ---------------
+- name: Temel sistem hazırlığı ve depolama
+  hosts: patroni
+  become: false      # root olarak bağlanılıyor
+  gather_facts: false
+  tags: configure
+  roles:
+    - timezone       # saat dilimi hizası — tüm düğüm tiplerinde ortak rol
+    - common
+    - storage
+
+# --- 2) Donanım tespiti ve otomatik parametre hesaplama --------------
+#  tags: [always] → her çalıştırmada tetiklenir (--tags pg_tune, --tags patroni dahil)
+#  gather_facts: true → ansible_memtotal_mb ve ansible_processor_vcpus gerekli
+#  set_fact ile hesaplanan değerler kalan tüm play'lerde geçerli olur.
+#  SIRA: bu play storage'DAN SONRA koşmalıdır —
+#  taze VM'de WAL fs henüz mount değilken max_slot_wal_keep_size hesabı
+#  8GB varsayılana düşüyor ve bootstrap DCS'i yanlış tohumlanıyordu
+#  (10-dcs dry-run'ın "değişiklik yok" tutarlılık kanıtı bozuluyordu).
+- name: Donanım bazlı otomatik tuning — PostgreSQL parametreleri
+  hosts: patroni
+  become: false
+  gather_facts: true
+  tags: [always, auto_tune]
+  roles:
+    - auto_tune
+
+# --- 2b) OS Seviyesi PostgreSQL Performans Optimizasyonu -----------
+- name: OS PostgreSQL tuning — sysctl, THP, I/O scheduler, huge pages
+  hosts: patroni
+  become: false
+  gather_facts: false
+  tags: pg_tune
+  roles:
+    - pg_tune
+
+# --- 2c) OS profili (tuned + KSM) ve log yönetimi -------------------
+#  os_tune : RHEL tuned proje profili (patroni-postgresql) + KSM kapatma.
+#            pg_tune SONRASI koşar: profil, pg_tune'un yazdığı sysctl/udev
+#            değerleriyle hizalıdır (reapply_sysctl=1 invariantı).
+#  logging : journald kalıcılık + tavan, logrotate doğrulaması.
+- name: OS tuned profili ve KSM yönetimi
+  hosts: patroni
+  become: false
+  gather_facts: false
+  tags: os_tune
+  roles:
+    # Kurum kararları: MGLRU kapalı (KB 7079541) + PSI açık (KB 5211481)
+    - kernel_tune
+    - os_tune
+
+- name: Log yönetimi — journald + logrotate
+  hosts: patroni
+  become: false
+  gather_facts: false
+  tags: logging
+  roles:
+    - logging
+  tasks:
+    # Dizin eskiden yalnız ilk patroni düğümünde, ilk rapor yayınında
+    # oluşuyordu. 14'ün 'elle' senaryosu raporu SONDA düğümüne yazınca dizin orada
+    # tabandan SONRA oluştu; AIDE /var/log dizininin bağlantı sayısını izler
+    # (LOG kuralı, 'n') ve /var/log onaylı yollarda değildir -> gece aidecheck rc=1.
+    # Dizin artık her patroni düğümünde ilk tabandan
+    # (03) önce vardır. Yol, rapor_yayin rolünün rapor_yayin_dizin varsayılanıyla aynıdır.
+    # Yük: tek mkdir. Kurulu kümede ilk koşuda dizin yeni oluşursa o gece aynı fark
+    # bir kez çıkar: ardından 13 ya da 23 ile taban güncellenir (zincirde 13 zaten koşar).
+    - name: Kalıcı rapor dizini (her patroni düğümü, ilk AIDE tabanından önce)
+      ansible.builtin.file:
+        path: "{{ rapor_yayin_dizin | default('/var/log/patroni-kurulum') }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      become: true
+
+# --- 2d) Node self-fencing — donanım watchdog + panic sysctl --------
+#  Patroni watchdog'u (softdog) yalnızca LEADER'ı korur ve demote'ta
+#  disarm edilir (OOM'a giren bir replika reboot olmadan
+#  saatlerce yarı ölü kalabilir). self_fencing iki bağımsız ağ
+#  kurar: PID1 donanım watchdog'u (iTCO → /dev/watchdog-hw) + global
+#  OOM / hung-task / softlockup → panic → otomatik reboot.
+- name: Node self-fencing — donanım watchdog + panic sysctl
+  hosts: patroni
+  become: false
+  gather_facts: false
+  tags: self_fencing
+  roles:
+    - self_fencing
+
+# --- 2a) TLS / PKI — sertifika üretimi ve dağıtımı ------------------
+#  infra_ssl_tls: disable iken neredeyse hiçbir şey yapmaz (yalnızca bilgi iletisi).
+#  etcd/patroni sertifikaları bu play'de yerine konur → servisler TLS ile
+#  ayağa kalkar. tag'ler etcd/patroni'yi de kapsar: --tags etcd ile
+#  çalıştırıldığında da sertifikalar hazır olur.
+- name: TLS sertifikaları (etcd + PostgreSQL + Patroni REST)
+  hosts: patroni
+  become: false
+  gather_facts: false
+  tags: [tls, etcd, patroni]
+  roles:
+    - tls
+
+# --- 1b) cgroup slice tanımları (db.slice) — servislerden ÖNCE ----------
+#  etcd/patroni birimleri için db.slice + Slice= drop-in'leri YAZILIR ve
+#  daemon-reload yapılır; servise dokunulmaz. Servis play'lerinden önce
+#  koşar → sıfırdan kurulumda birimler doğrudan db.slice altında doğar,
+#  taşıma gerekmez. Mevcut kümede taşıma 4b/4c, tavan 4d play'indedir.
+- name: cgroup bellek yalıtımı — db.slice tanımı (etcd + patroni)
+  hosts: patroni
+  become: false
+  gather_facts: false
+  tags: [slices, limits, etcd, patroni]
+  vars:
+    ha_slice_name: db.slice
+    ha_slice_description: "Veritabanı yığını (Patroni + PostgreSQL + etcd)"
+    ha_slice_units: "{{ db_slice_units }}"
+    ha_slice_memory_min_pct: "{{ db_slice_memory_min_pct }}"
+    ha_slice_memory_low_pct: "{{ db_slice_memory_low_pct }}"
+    system_slice_memory_high_pct: "{{ db_node_system_slice_memory_high_pct }}"
+    system_slice_memory_max_pct: "{{ db_node_system_slice_memory_max_pct }}"
+  roles:
+    - ha_slice
+
+# --- 2) etcd DCS kümesi (3 düğüm) -----------------------------------
+- name: etcd dağıtık yapılandırma deposu
+  hosts: patroni
+  become: false
+  gather_facts: false
+  tags: etcd
+  roles:
+    - etcd
+
+# --- 3) PostgreSQL + Patroni -----------------------------------------
+- name: PostgreSQL ve Patroni
+  hosts: patroni
+  become: false
+  gather_facts: false
+  tags: patroni
+  roles:
+    - patroni
+
+# --- 4) OOM koruması ve kullanıcı kaynak kısıtlaması -----------------
+- name: Kaynak limitleri — OOM koruması ve kullanıcı kısıtı
+  hosts: patroni
+  become: false
+  gather_facts: false
+  tags: limits
+  vars:
+    protected_services:
+      - etcd
+      - patroni
+  roles:
+    - resource_limits
+
+# --- 4b/4c/4d) cgroup bellek yalıtımı — taşıma + system.slice tavanı -----
+#  SIRA KURALI: tavan, kritik birimler db.slice'a taşınmadan UYGULANMAZ
+#  (aksi hâlde çekirdek system.slice'taki en büyük süreci — PostgreSQL'i —
+#  öldürür). Üç ayrı play: Ansible play sınırı "tüm düğümlerde bitti"
+#  garantisini verir; handler sırası vermez.
+#    4b: standby'lar teker teker (serial: 1; quorum ANY 1 — tek standby düşer)
+#    4c: lider — önce switchover (taşınmış bir standby'a), sonra taşıma
+#    4d: system.slice MemoryHigh/MemoryMax (ControlGroup assert'li)
+#  Sıfırdan kurulumda 4b/4c no-op'tur (birimler zaten db.slice'ta).
+- name: cgroup bellek yalıtımı — standby düğümleri db.slice'a taşı
+  hosts: patroni
+  become: false
+  gather_facts: false
+  serial: 1
+  tags: [slices, limits]
+  vars:
+    ha_slice_name: db.slice
+    ha_slice_units: "{{ db_slice_units }}"
+    ha_slice_migrate_phase: standby
+  tasks:
+    - name: Taşıma (standby geçişi)
+      ansible.builtin.include_role:
+        name: ha_slice
+        tasks_from: migrate_patroni.yml
+      when: ha_slice_enabled | default(true) | bool
+
+- name: cgroup bellek yalıtımı — lideri switchover sonrası db.slice'a taşı
+  hosts: patroni
+  become: false
+  gather_facts: false
+  serial: 1
+  tags: [slices, limits]
+  vars:
+    ha_slice_name: db.slice
+    ha_slice_units: "{{ db_slice_units }}"
+    ha_slice_migrate_phase: leader
+  tasks:
+    - name: Taşıma (lider geçişi)
+      ansible.builtin.include_role:
+        name: ha_slice
+        tasks_from: migrate_patroni.yml
+      when: ha_slice_enabled | default(true) | bool
+
+- name: cgroup bellek yalıtımı — system.slice tavanı (asıl koruma)
+  hosts: patroni
+  become: false
+  gather_facts: false
+  tags: [slices, limits]
+  vars:
+    ha_slice_name: db.slice
+    ha_slice_units: "{{ db_slice_units }}"
+    ha_slice_memory_min_pct: "{{ db_slice_memory_min_pct }}"
+    ha_slice_memory_low_pct: "{{ db_slice_memory_low_pct }}"
+    system_slice_memory_high_pct: "{{ db_node_system_slice_memory_high_pct }}"
+    system_slice_memory_max_pct: "{{ db_node_system_slice_memory_max_pct }}"
+  tasks:
+    - name: system.slice tavanı
+      ansible.builtin.include_role:
+        name: ha_slice
+        tasks_from: cap.yml
+
+# --- 5) Doğrulama — Patroni düğümlerinden veri toplama ---------------
+- name: Doğrulama — Patroni düğümlerinden veri toplama
+  hosts: patroni
+  become: false
+  gather_facts: false
+  tags: verify
+  tasks:
+    # Kurulum raporu KALICI durumu göstermeli: kapı olmadan rapor, replikalar
+    # henüz toparlanma penceresindeyken ("start failed") veri toplardı.
+    # Bu kapı tüm üyeler running/streaming olana ve tek Leader görünene kadar
+    # bekler (en çok 60×10 sn = 10 dk). failed_when: false — yakınsamazsa
+    # rapor yine üretilir; aşağıdaki _cluster_converged bayrağı raporda
+    # UYARI olarak görünür. Rol adı sürüme bağlı değiştiğinden (Replica /
+    # Sync Standby / Quorum Standby) koşullar Role yerine State'e dayanır.
+    - name: Küme yakınsamasını bekle (tüm üyeler running/streaming + tek leader)
+      ansible.builtin.command: patronictl -c /etc/patroni/patroni.yml list -f json
+      register: _cluster_wait
+      check_mode: false   # salt okunur yoklama (--check'te boş çıktı from_json'u düşürüyordu)
+      changed_when: false
+      run_once: true
+      retries: 60
+      delay: 10
+      until: >-
+        _cluster_wait.rc == 0 and
+        (_cluster_wait.stdout | from_json
+          | selectattr('Role', 'equalto', 'Leader') | list | length == 1) and
+        (_cluster_wait.stdout | from_json
+          | rejectattr('State', 'in', ['running', 'streaming']) | list | length == 0)
+      failed_when: false
+
+    # failed_when: false kapının başarısızlığını maskeler; yakınsama durumu
+    # son deneme çıktısı üzerinden yeniden değerlendirilir (rapora girer).
+    - name: Yakınsama sonucunu değerlendir
+      ansible.builtin.set_fact:
+        _cluster_members_json: >-
+          {{ (_cluster_wait.stdout | from_json)
+             if _cluster_wait.rc | default(1) == 0 else [] }}
+        _cluster_converged: >-
+          {{ _cluster_wait.rc | default(1) == 0 and
+             (_cluster_wait.stdout | from_json
+               | selectattr('Role', 'equalto', 'Leader') | list | length == 1) and
+             (_cluster_wait.stdout | from_json
+               | rejectattr('State', 'in', ['running', 'streaming']) | list | length == 0) }}
+        _cluster_wait_attempts: "{{ _cluster_wait.attempts | default(1) }}"
+      run_once: true
+
+    - name: Patroni kümesi durumu (patronictl list)
+      ansible.builtin.shell: |
+        patronictl -c /etc/patroni/patroni.yml list 2>/dev/null || echo "(patronictl erişilemedi)"
+      register: _patronictl_list
+      changed_when: false
+      run_once: true
+
+    - name: etcd küme sağlık kontrolü
+      ansible.builtin.shell: |
+        etcdctl \
+          --endpoints={{ etcd_client_endpoints }} \
+          {{ etcdctl_tls_flags }} \
+          endpoint health 2>&1 || echo "(etcd erişilemedi)"
+      register: _etcd_health
+      changed_when: false
+      run_once: true
+
+    - name: etcd üye listesi
+      ansible.builtin.shell: |
+        etcdctl \
+          --endpoints={{ etcd_client_endpoints }} \
+          {{ etcdctl_tls_flags }} \
+          member list --write-out=table 2>&1 || echo "(etcd member list alınamadı)"
+      register: _etcd_members
+      changed_when: false
+      run_once: true
+
+    - name: Replikasyon istatistikleri (pg_stat_replication — tüm düğümlerde çalışır, primary dolu döner)
+      ansible.builtin.shell: |
+        set -o pipefail
+        su -s /bin/bash -c "psql -tAc \
+          \"SELECT application_name||'|'||state||'|'|| \
+                 COALESCE(write_lag::text,'yok')||'|'|| \
+                 COALESCE(replay_lag::text,'yok')||'|'||sync_state \
+           FROM pg_stat_replication ORDER BY application_name\"" \
+          postgres 2>/dev/null || echo "(replikasyon verisi alınamadı)"
+      register: _repl_stats
+      changed_when: false
+
+    - name: PostgreSQL sürümü
+      ansible.builtin.shell: |
+        su -s /bin/bash -c "psql -tAc 'SELECT version()'" postgres 2>/dev/null \
+          || echo "(sürüm bilgisi alınamadı)"
+      register: _pg_version_install
+      changed_when: false
+      run_once: true
+
+    - name: Düğüm kapsamlı durum özeti
+      ansible.builtin.shell: |
+        set -o pipefail
+        # ── Servisler ──────────────────────────────────────────────────
+        printf "  Servisler:\n"
+        for svc in etcd patroni; do
+          state=$(systemctl is-active "$svc" 2>/dev/null || echo "inactive")
+          printf "    %-10s: %s\n" "$svc" "${state^^}"
+        done
+        # ── Patroni REST API ───────────────────────────────────────────
+        result=$(curl -sf {% if infra_tls_enabled | bool %}--cacert {{ tls_dir_patroni }}/ca.crt {% endif %}{{ 'https' if (infra_tls_enabled | bool) else 'http' }}://{{ node_public_ip }}:{{ patroni_rest_port }}/health 2>/dev/null)
+        if [ -n "$result" ]; then
+          role=$(echo "$result" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('role','N/A').upper())" 2>/dev/null)
+          tl=$(echo "$result"   | python3 -c "import sys,json; d=json.load(sys.stdin); v=d.get('timeline'); print(str(v) if v is not None else '—')" 2>/dev/null)
+          st=$(echo "$result"   | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('state','N/A'))" 2>/dev/null)
+          rp=$(echo "$result"   | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('replication_state','—'))" 2>/dev/null)
+          printf "    %-10s: %-8s  tl=%-4s  state=%s  repl=%s\n" "REST API" "$role" "$tl" "$st" "$rp"
+        else
+          printf "    %-10s: ERİŞİLEMİYOR ({{ 'https' if (infra_tls_enabled | bool) else 'http' }}://{{ node_public_ip }}:{{ patroni_rest_port }}/health)\n" "REST API"
+        fi
+        # ── OOM Koruması ───────────────────────────────────────────────
+        printf "  OOM Koruması:\n"
+        for svc in etcd patroni sshd; do
+          f="/etc/systemd/system/${svc}.service.d/oom-protect.conf"
+          if [ -f "$f" ]; then
+            printf "    %-10s: KORUNUYOR  (OOMScoreAdjust=-1000)\n" "$svc"
+          else
+            printf "    %-10s: UYGULANMADI\n" "$svc"
+          fi
+        done
+        # ── user.slice (cgroup) ────────────────────────────────────────
+        printf "  user.slice (cgroup):\n"
+        _conf=/etc/systemd/system/user.slice.d/10-limits.conf
+        if [ -f "$_conf" ]; then
+          # CPUQuota: conf dosyasından oku (systemctl show bazı RHEL 9 sürümlerinde boş döner)
+          _quota=$(grep "^CPUQuota=" "$_conf" 2>/dev/null | cut -d= -f2)
+          printf "    CPUQuota    : %s\n" "${_quota:-—}"
+          # CPUWeight, MemoryMax, MemoryHigh, MemorySwapMax, TasksMax: systemctl show güvenilir
+          systemctl show user.slice \
+            -p CPUWeight,MemoryMax,MemoryHigh,MemorySwapMax,TasksMax 2>/dev/null | \
+          awk -F'=' '
+            /^CPUWeight=/     { printf "    CPUWeight   : %s  (system.slice=100; HA öncelikli)\n", $2 }
+            /^MemoryMax=/     { v=$2+0; if (v>0 && v<1e18) printf "    MemoryMax   : %.0fM  (hard — aşılırsa OOM kill)\n", v/1048576; else printf "    MemoryMax   : —\n" }
+            /^MemoryHigh=/    { v=$2+0; if (v>0 && v<1e18) printf "    MemoryHigh  : %.0fM  (soft — throttle)\n", v/1048576; else printf "    MemoryHigh  : —\n" }
+            /^MemorySwapMax=/ { printf "    MemorySwapMax: %s\n", ($2=="0" ? "0  (swap yasak)" : $2) }
+            /^TasksMax=/      { printf "    TasksMax    : %s\n", $2 }
+          '
+          # Kullanıcı-başına şablon (user-.slice.d) — asıl izolasyon katmanı
+          _uconf=/etc/systemd/system/user-.slice.d/50-user-limits.conf
+          if [ -f "$_uconf" ]; then
+            printf "    Kullanıcı-başına (her UID; root muaf):\n"
+            grep -E '^(CPUQuota|MemoryHigh|MemoryMax|TasksMax)=' "$_uconf" | \
+              awk -F'=' '{printf "      %-11s: %s\n", $1, $2}'
+          else
+            printf "    Kullanıcı-başına şablon YOK — --tags limits ile çalıştırın\n"
+          fi
+        else
+          printf "    UYGULANMADI — --tags limits ile çalıştırın\n"
+        fi
+        # ── Disk Kullanımı ─────────────────────────────────────────────
+        printf "  Disk Kullanımı:\n"
+        df -h /var/lib/pgsql 2>/dev/null | \
+          awk 'NR>1 {printf "    %-22s kullanılan=%-8s toplam=%-8s (%s)\n", $6, $3, $2, $5}'
+        if [ -d /var/lib/pgwal ]; then
+          df -h /var/lib/pgwal 2>/dev/null | \
+            awk 'NR>1 {printf "    %-22s kullanılan=%-8s toplam=%-8s (%s)\n", $6, $3, $2, $5}'
+        fi
+      register: _node_summary
+      changed_when: false
+
+# --- 6) Kurulum raporu -----------------------------------------------
+- name: Patroni kurulum raporu
+  hosts: localhost
+  gather_facts: false
+  tags: verify
+  tasks:
+    - name: Rapor zaman damgaları
+      ansible.builtin.set_fact:
+        _report_ts:      "{{ lookup('pipe', 'date \"+%Y-%m-%d %H:%M:%S\"') }}"
+        _report_ts_file: "{{ lookup('pipe', 'date \"+%Y-%m-%d-%H%M\"') }}"
+
+    # ── Rapor ön koşulu ──────────────────────────────────────────────
+    # Rapor, doğrulama play'inde toplanan hostvars'a (_patronictl_list,
+    # _etcd_health, _etcd_members, _pg_version_install) bakar. Önceki
+    # play'ler başarısız olduysa (ör. preflight/paket adımı) o veriler
+    # HİÇ oluşmaz; localhost play'i yine de koştuğu için rapor görevi
+    # "'HostVarsVars object' has no attribute '_patronictl_list'" ile
+    # patlıyor ve GERÇEK hatayı MASKELİYORDU. Artık veri yoksa rapor
+    # üretilmez ve nedeni açıkça yazılır (koşum zaten hatayla biter).
+    - name: Rapor ön koşulu — doğrulama verisi toplandı mı?
+      ansible.builtin.set_fact:
+        _rapor_veri_var: >-
+          {{ (groups['patroni'] | default([]) | length > 0)
+             and (hostvars[(groups['patroni'] | sort)[0]] | default({}))._patronictl_list is defined
+             and ((hostvars[(groups['patroni'] | sort)[0]] | default({}))._patronictl_list.stdout
+                  is defined) }}
+
+    - name: "SORUN — kurulum raporu ÜRETİLMEDİ (doğrulama verisi yok)"
+      ansible.builtin.debug:
+        msg: >-
+          SORUN: Patroni düğümlerinden doğrulama verisi toplanamadı; kurulum
+          raporu ÜRETİLMEDİ. Bu, raporun kendi hatası DEĞİLDİR — kurulum
+          daha önceki bir adımda durmuştur. Yukarıdaki PLAY RECAP'te
+          'failed=1' olan düğümün ilk 'fatal:' satırına bakın (tipik neden:
+          preflight paket sürüm teyidi, depo erişimi ya da disk/mount
+          doğrulaması). Sorun giderildikten sonra playbook yeniden koşulur.
+      when: not (_rapor_veri_var | bool)
+
+    - name: reports/ dizinini oluştur
+      ansible.builtin.file:
+        path: "{{ proje_rapor_dizin }}"
+        state: directory
+        mode: "0755"
+
+    - name: Kurulum raporunu oluştur ve kaydet (TXT)
+      ansible.builtin.copy:
+        dest: "{{ proje_rapor_dizin }}/patroni-kurulum-{{ _report_ts_file }}.txt"
+        mode: "0644"
+        content: |
+          ╔══════════════════════════════════════════════════════════════════════╗
+          ║     PATRONI HA KÜMESİ — KURULUM RAPORU                             ║
+          ║     {{ _report_ts }}                                                ║
+          ╚══════════════════════════════════════════════════════════════════════╝
+
+          ── KÜME TOPOLOJİSİ ─────────────────────────────────────────────────────
+          Küme Adı    : {{ patroni_scope }}
+          PostgreSQL  : {{ postgres_version }}
+          DCS         : etcd ({{ nodes | length }} üye, cluster ağı: {{ networks.cluster.subnet }}/{{ networks.cluster.prefix }})
+          WAL Diski   : {{ 'Ayrı disk (/var/lib/pgwal)' if separate_wal else 'PGDATA içinde' }}
+
+          Düğümler:
+          {% for n in nodes %}
+            {{ n.name }}: pub={{ n.public_ip }}  cluster={{ n.cluster_ip }}
+          {% endfor %}
+
+          ── PostgreSQL KÜMESİ (patronictl) ───────────────────────────────────────
+          {% if hostvars[(groups['patroni'] | sort)[0]]._cluster_converged | default(false) | bool %}
+          Yakınsama: TAMAM — tüm üyeler running/streaming, tek leader
+                     ({{ hostvars[(groups['patroni'] | sort)[0]]._cluster_wait_attempts }}. denemede doğrulandı, kontrol aralığı 10 sn)
+          {% else %}
+          ⚠ UYARI: Küme 10 dakika içinde YAKINSAMADI — aşağıdaki tablo geçici
+                   durumu gösteriyor olabilir. Kontrol: patronictl list
+          {% endif %}
+          {{ hostvars[(groups['patroni'] | sort)[0]]._patronictl_list.stdout }}
+
+          ── etcd DCS SAĞLIK ──────────────────────────────────────────────────────
+          {{ hostvars[(groups['patroni'] | sort)[0]]._etcd_health.stdout }}
+
+          ── etcd ÜYE LİSTESİ ─────────────────────────────────────────────────────
+          {{ hostvars[(groups['patroni'] | sort)[0]]._etcd_members.stdout }}
+
+          ── REPLIKASYON DURUMU (pg_stat_replication) ─────────────────────────────
+          {{ hostvars[(groups['patroni'] | sort)[0]]._pg_version_install.stdout | trim }}
+
+          Replica               | State     | Write Lag | Replay Lag | Sync State
+          ──────────────────────|───────────|───────────|────────────|────────────
+          {% set repl_ns = namespace(found=false) %}
+          {% for h in groups['patroni'] %}
+          {% if not repl_ns.found and hostvars[h]._repl_stats.stdout | trim not in ['', '(replikasyon verisi alınamadı)'] %}
+          {% set repl_ns.found = true %}
+          {% for line in hostvars[h]._repl_stats.stdout_lines %}
+          {% if line | trim != '' %}
+          {% set cols = line.split('|') %}
+          {{ '%-22s| %-10s| %-10s| %-11s| %s' | format(
+               cols[0]|default('') | trim,
+               cols[1]|default('') | trim,
+               cols[2]|default('') | trim,
+               cols[3]|default('') | trim,
+               cols[4]|default('') | trim) }}
+          {% endif %}
+          {% endfor %}
+          {% endif %}
+          {% endfor %}
+          {% if not repl_ns.found %}
+          (replikasyon verisi alınamadı — tüm düğümler replica durumunda olabilir)
+          {% endif %}
+
+          ── DÜĞÜM DURUMLARI ──────────────────────────────────────────────────────
+          {% for h in groups['patroni'] %}
+          ── {{ h }} ──
+          {{ hostvars[h]._node_summary.stdout | default('(veri alınamadı)') }}
+          {% endfor %}
+
+          ══════════════════════════════════════════════════════════════════════════
+           AUTO-TUNE RAPORU — DONANIM BAZLI OTOMATİK PARAMETRE HESAPLAMA
+          ══════════════════════════════════════════════════════════════════════════
+
+          auto_tune_enabled={{ auto_tune_enabled | default(true) }}
+          Not: Kapatmak için vars.yml → auto_tune_enabled: false
+               Kapalıyken vars.yml'deki sabit değerler kullanılır.
+          {% for h in groups['patroni'] %}
+          {{ hostvars[h]._auto_tune_report | default('  (auto_tune çalışmadı — always tag ile tekrar çalıştırın)') }}
+          {% endfor %}
+
+          ══════════════════════════════════════════════════════════════════════════
+           KURULUM SONRASI YAPILMASI ÖNERİLEN İŞLEMLER
+          ══════════════════════════════════════════════════════════════════════════
+
+          [ DATABASE ADMİNİ ]
+
+          1. PostgreSQL kullanıcı parolalarını değiştirin:
+               psql -h {{ nodes[0].public_ip }} -U postgres
+               ALTER USER postgres        PASSWORD 'YeniGüçlüParola';
+               ALTER USER {{ repl_user }} PASSWORD 'YeniGüçlüParola';
+             Ansible Vault'u da güncelleyin (tek şifreli dosya):
+               ansible-vault edit group_vars/all/vault.yml
+               → vault_super_password ve vault_repl_password değerlerini değiştirin
+
+          2. Uygulama için ayrı PostgreSQL kullanıcısı oluşturun:
+               CREATE USER appuser WITH PASSWORD 'AppParola' NOSUPERUSER;
+               CREATE DATABASE appdb OWNER appuser;
+               GRANT CONNECT ON DATABASE appdb TO appuser;
+               GRANT USAGE, CREATE ON SCHEMA public TO appuser;
+             HAProxy VM'lerinde PgBouncer userlist'e ekleyin:
+               /etc/pgbouncer/userlist.txt → "appuser" "md5hash"
+
+          3. pg_hba.conf'u uygulama subnet'ine kısıtlayın:
+               patronictl -c /etc/patroni/patroni.yml edit-config
+             postgresql.pg_hba içine YALNIZCA uygulama IP bloğunu ekleyin.
+             Genel "host all all 0.0.0.0/0" satırını kaldırın.
+
+          4. Yedekleme stratejisi kurun (en az biri zorunlu):
+             - pgBackRest : Artımlı yedek, PITR, paralel gzip (önerilir)
+                 dnf install -y pgbackrest
+                 /etc/pgbackrest/pgbackrest.conf ile yapılandırın
+             - pg_basebackup: Haftalık tam + WAL arşivleme (en basit)
+                 pg_basebackup -h {{ nodes[0].public_ip }} -U replicator \
+                   -D /backup/$(date +%F) -Ft -Xs -P
+
+          5. Replikasyon gecikmesini ve küme sağlığını izleyin:
+               -- Primary'de çalıştırın:
+               SELECT client_addr, state, sent_lsn, replay_lsn,
+                      pg_size_pretty(sent_lsn - replay_lsn) AS lag
+               FROM pg_stat_replication;
+               -- Patroni küme görünümü:
+               patronictl -c /etc/patroni/patroni.yml list
+
+          6. Düzenli failover testi yapın (en az ayda bir):
+               patronictl -c /etc/patroni/patroni.yml switchover {{ patroni_scope }}
+             Failover sonrası replikasyonu doğrulayın:
+               patronictl -c /etc/patroni/patroni.yml list
+
+          7. PostgreSQL parametre değişikliklerini DCS'e uygulayın:
+             ÖNEMLİ: bootstrap.dcs yalnızca İLK bootstrap'ta DCS'e yazılır —
+             sonradan vars.yml/auto_tune değişikliği çalışan kümeye YANSIMAZ.
+             Çalışan kümede yakınsama için (dry-run varsayılan):
+               ansible-playbook playbooks/10-dcs-guncelle.yml
+               ansible-playbook playbooks/10-dcs-guncelle.yml -e dcs_apply=true
+             (fark tablosu, config yedeği, reload/RESTART işaretleme ve
+              güvenli rolling restart otomatiktir)
+
+          [ SİSTEM YÖNETİCİSİ ]
+
+          8. Ansible Vault yapılandırılmıştır (.vault_pass — şablon varsayılanı DEĞİŞTİRİLMİŞ olmalı):
+             Üretim için şifreli değerleri güncelleyin:
+               ansible-vault edit group_vars/all/vault.yml
+               → vault_super_password, vault_repl_password, vault_vbmc_password,
+                 vault_keepalived_auth_pass değerlerini değiştirin
+             Vault şifresini değiştirmek için:
+               echo 'YeniVaultParolasi' > .vault_pass && chmod 0400 .vault_pass
+               ansible-vault rekey group_vars/all/vault.yml
+
+          9. TLS/SSL durumu:
+          {% if infra_tls_enabled | bool %}
+             ETKİN (infra_ssl_tls=enable) — dört katman uçtan uca şifreli:
+             etcd (peer+client mTLS), PostgreSQL (sunucu-TLS+SCRAM; replikasyon
+             mTLS), Patroni REST (HTTPS), HAProxy (pass-through + stats HTTPS).
+             İç CA: controller {{ tls_local_dir }} (CA anahtarı düğümlere gitmez).
+             Sertifika yenileme: --tags tls sonrası her düğümde sırayla
+             systemctl restart etcd patroni  (bkz. "TLS / mTLS Mimarisi").
+          {% else %}
+             KAPALI (infra_ssl_tls=disable — düz metin). Etkinleştirmek için:
+             vars.yml → infra_ssl_tls: enable, sonra 01 ve 02 playbook'unu yeniden
+             çalıştırın. Dört katman (etcd/PostgreSQL/Patroni REST/HAProxy) tek
+             anahtarla otomatik ve uçtan uca şifrelenir; elle config gerekmez.
+          {% endif %}
+
+          10. Log rotasyonu ve merkezi log:
+                /etc/logrotate.d/postgresql-{{ postgres_version }}  (genellikle paketten gelir)
+              Merkezi log: rsyslog/fluentd → ELK / Graylog / Loki
+
+          11. İzleme ve alarm kurun:
+              - Prometheus + postgres_exporter (port 9187) + node_exporter (9100)
+              - Patroni exporter (port 8008 → /metrics mevcut değilse patroni_exporter)
+              - Alertmanager kuralları:
+                  replica lag > 100MB → UYARI
+                  etcd quorum kaybı   → KRİTİK
+                  patroni leader yok  → KRİTİK
+                  disk doluluk > %80  → UYARI
+                  OOM kill eventi     → KRİTİK
+
+          12. etcd snapshot yedekleme cron'u otomatik kurulur (04:00, etcd kullanıcısı):
+                etcdctl \
+                  --endpoints={{ etcd_scheme }}://{{ nodes[0].cluster_ip }}:2379 {{ etcdctl_tls_flags }} \
+                  snapshot save /backup/etcd-$(date +%F).db
+              Manuel yedek veya doğrulama:
+                etcdctl snapshot info /backup/etcd-<tarih>.db --write-out=table
+              14 günden eski snapshot'lar otomatik silinir (cron ile).
+
+          13. Patroni TTL ve watchdog değerlerini ortama göre ayarlayın:
+              vars.yml → patroni_ttl / patroni_loop_wait / patroni_retry_timeout
+              (mevcut: {{ patroni_ttl }}/{{ patroni_loop_wait }}/{{ patroni_retry_timeout }};
+               kural: ttl ≥ loop_wait + 2×retry_timeout — 30/10/10 tam sınırdır,
+               45 güvenli tampon bırakır). WAN/yüksek gecikmeli ağda artırın.
+              Çalışan kümeye uygulamak için:
+                ansible-playbook playbooks/10-dcs-guncelle.yml -e dcs_apply=true
+
+          14. Self-fencing / watchdog testi yapın:
+              a) Bir node'un leader olduğunu doğrulayın:
+                   patronictl -c /etc/patroni/patroni.yml list
+              b) Leader'da Patroni servisini durdurun:
+                   systemctl stop patroni   # patroni01'de
+              c) Yeni leader seçildiğini doğrulayın:
+                   patronictl -c /etc/patroni/patroni.yml list   # patroni02 veya 03
+              d) Eski leader'ı geri getirin:
+                   systemctl start patroni   # patroni01'de → replica olarak başlar
+
+          15. Yeni servisler için kaynak limitleri belirleyin:
+              Her eklenen servis için /etc/systemd/system/<svc>.service.d/limits.conf:
+                [Service]
+                CPUQuota=20%
+                MemoryMax=1536M
+                MemoryHigh=1024M
+                OOMScoreAdjust=900
+                Nice=15
+              systemctl daemon-reload && systemctl restart <svc>
+
+          16. Disaster recovery planı hazırlayın ve test edin:
+              a) etcd quorum kaybı:
+                   etcd-health           # sağlıklı üyeleri kontrol et
+                   docs/tr/etcd-aksaklik-giderme-proseduru.md bölüm 7.6 ve 7.7
+              b) Tüm Patroni node çökmesi:
+                   pg_basebackup ile kurtarma → Patroni bootstrap
+              c) Split-brain senaryosu:
+                   patronictl failover --primary <node> {{ patroni_scope }}
+              d) Tatbikat: her 6 ayda bir tam DR tatbikatı yapın.
+
+          ══════════════════════════════════════════════════════════════════════════
+           İLAVE SERVİS KAYNAK LİMİTLENDİRMESİ
+           (Monitoring / Güvenlik / Yedekleme ve diğer servisler)
+          ══════════════════════════════════════════════════════════════════════════
+
+          Bu sunucular kritik HA altyapısıdır. Sisteme ekleyeceğiniz HER yeni
+          servis için CPU, bellek, disk I/O ve ağ limiti belirlemeniz gerekir.
+          Aksi takdirde bir servis spike ile etcd/patroni/PostgreSQL'i etkileyebilir.
+
+          ── Şablon: /etc/systemd/system/<servis>.service.d/limits.conf ───────────
+
+          [Service]
+          # CPU: 50% = 0.5 çekirdek, 100% = 1 çekirdek, 200% = 2 çekirdek
+          CPUQuota=50%
+
+          # Bellek: hard limit — aşılırsa OOM kill
+          MemoryMax=1536M
+          # Soft limit — aşılınca throttle edilir, öldürülmez
+          MemoryHigh=1024M
+          # Swap kullanımını engelle
+          MemorySwapMax=0
+
+          # OOM önceliği: -1000=asla öldürme, 0=normal, 1000=ilk öldür
+          OOMScoreAdjust=900
+
+          # Disk I/O (cihaz adını ortamınıza göre değiştirin)
+          IOReadBandwidthMax=/dev/sda 50M
+          IOWriteBandwidthMax=/dev/sda 20M
+          IOWeight=10
+
+          # CPU scheduler önceliği
+          Nice=10
+          IOSchedulingClass=3      # idle: sistem boşken disk kullanır
+          IOSchedulingPriority=7
+
+          Uygula:
+            systemctl daemon-reload
+            systemctl restart <servis>
+
+          ── Örnek Servis Limitleri ───────────────────────────────────────────────
+
+          [ Prometheus node_exporter — İzleme ]
+          CPUQuota=20%
+          MemoryMax=128M
+          OOMScoreAdjust=800
+          Nice=15
+
+          [ pgBackRest / Barman — Yedekleme ]
+          CPUQuota=50%
+          MemoryMax=2G
+          IOReadBandwidthMax=/dev/sda 100M
+          IOWriteBandwidthMax=/dev/sda 50M
+          IOSchedulingClass=3
+          Nice=19
+
+          [ Fail2ban — Güvenlik ]
+          CPUQuota=10%
+          MemoryMax=512M
+          OOMScoreAdjust=900
+
+          [ Logstash / Fluentd — Log iletimi ]
+          CPUQuota=100%
+          MemoryMax=1G
+          MemoryHigh=768M
+          OOMScoreAdjust=700
+          IOSchedulingClass=3
+
+          ── Ağ Bant Genişliği Kısıtlama (tc ile) ────────────────────────────────
+
+          Systemd ağ bant genişliğini doğrudan kısıtlamaz; tc ile yapın:
+
+          ExecStartPost=/sbin/tc qdisc add dev eth0 root tbf rate 50mbit burst 32kbit latency 400ms
+          ExecStopPost=/sbin/tc qdisc del dev eth0 root
+
+          ── SSH Kullanıcı Kaynak Limitleri (KATMANLI, kullanıcı-başına) ──────────
+
+          Mimari (cgroup v2):
+            user.slice               → TOPLAM güvenlik ağı (per-user'dan BÜYÜK)
+            ├─ user-0.slice          → ROOT: muaf (90-root-exempt.conf)
+            └─ user-<UID>.slice      → HER KULLANICI: user-.slice.d ŞABLONU
+                                       (LDAP/SSSD yüksek UID'ler dahil, otomatik)
+
+          KULLANICI-BAŞINA (asıl izolasyon — komşuyu ETKİLEYEMEZ):
+            user_slice_user_cpu_quota  : "100%"  → kişi başı en fazla 1 çekirdek
+            user_slice_user_memory_max : ""      → otomatik: RAM≤4G→768M, >4G→1G (hard)
+            user_slice_user_memory_high: ""      → otomatik: RAM≤4G→512M, >4G→768M (soft)
+            user_slice_user_tasks_max  : 256     → fork bomb burada durur (PAM nproc=256 hizalı)
+
+          TOPLAM (güvenlik ağı — root'a her senaryoda headroom kalır):
+            user_slice_cpu_quota    : "200%"   → per-user 100%'ün 2 katı
+            user_slice_cpu_weight   : 10       → system.slice(=100) rekabetinde servisler öncelikli
+            user_slice_memory_max   : ""       → otomatik: RAM≤4G→1536M, >4G→3G
+            user_slice_tasks_max    : 32768
+            (Toplama MemoryHigh KONMAZ: parent soft-limit throttle'ı root dahil
+             herkesi yavaşlatır — bu yüzden soft limit yalnızca kullanıcı-başınadır)
+
+          ROOT: user-0.slice muaf (CPUQuota boş, Memory/Tasks=infinity) —
+            bir kullanıcı kendi limitini doldursa da root SSH ve yönetim
+            işlemleri etkilenmez; acil durumda root her zaman çalışır.
+
+          Non-root SSH OOM skoru : 500 (PAM hook — toplam dolarsa önce onlar ölür)
+          Servis OOM skoru       : -1000 → OOM Killer asla seçmez (etcd, patroni, sshd)
+
+          Kullanıcının kendi durumunu görüntüle (limitler status'ta görünür):
+            systemctl status user-$(id -u).slice     → Memory (high/max), Tasks
+            systemd-cgtop                            → canlı slice tüketimi
+
+          Özel limit ile yeniden uygula (örnek: kişi başı 2G / 2 çekirdek):
+            # inventory/group_vars/all/vars.yml veya envantere ekle:
+            user_slice_user_memory_max: "2G"
+            user_slice_user_cpu_quota: "200%"
+            user_slice_memory_max: "6G"        # toplamı da büyüt (KURAL: toplam > per-user)
+            # Sonra:
+            ansible-playbook playbooks/01-patroni.yml --tags limits
+
+          Belirli BİR kullanıcıya farklı limit (şablonu ezmek için 90- öneki):
+            mkdir -p /etc/systemd/system/user-1001.slice.d/
+            cat > /etc/systemd/system/user-1001.slice.d/90-ozel.conf <<'EOF'
+            [Slice]
+            CPUQuota=50%
+            MemoryMax=512M
+            EOF
+            systemctl daemon-reload
+
+          ══════════════════════════════════════════════════════════════════════════
+          TXT : {{ proje_rapor_dizin }}/patroni-kurulum-{{ _report_ts_file }}.txt
+          HTML: {{ proje_rapor_dizin }}/patroni-kurulum-{{ _report_ts_file }}.html
+          ══════════════════════════════════════════════════════════════════════════
+
+      register: _report_file
+
+      when: _rapor_veri_var | bool
+    - name: Kurulum raporunu HTML formatında oluştur
+      ansible.builtin.template:
+        src: "{{ proje_kok }}/templates/patroni-install-report.html.j2"
+        dest: "{{ proje_rapor_dizin }}/patroni-kurulum-{{ _report_ts_file }}.html"
+        mode: "0644"
+      vars:
+        # Düğüm özetleri ayrı değişkenle verilmez — HTML template groups['patroni']
+        # üzerinde döngüyle hostvars'tan okur (N-node). Cluster-geneli çıktılar
+        # (patronictl/etcd) herhangi bir node'dan aynı görünür → [0] bilinçli.
+        _patronictl_out:  "{{ hostvars[(groups['patroni'] | sort)[0]]._patronictl_list.stdout }}"
+        _etcd_health_out: "{{ hostvars[(groups['patroni'] | sort)[0]]._etcd_health.stdout }}"
+        _etcd_members_out: "{{ hostvars[(groups['patroni'] | sort)[0]]._etcd_members.stdout }}"
+        _pg_ver: "{{ hostvars[(groups['patroni'] | sort)[0]]._pg_version_install.stdout | trim }}"
+        # Yakınsama kapısının JSON çıktısı — kartlar rol/durum sayımını
+        # regex yerine buradan yapar (Quorum Standby gibi rol adlarına dayanıklı)
+        _cluster_json: "{{ hostvars[(groups['patroni'] | sort)[0]]._cluster_members_json | default([]) }}"
+        _converged: "{{ hostvars[(groups['patroni'] | sort)[0]]._cluster_converged | default(false) }}"
+        _converge_attempts: "{{ hostvars[(groups['patroni'] | sort)[0]]._cluster_wait_attempts | default(1) }}"
+
+      when: _rapor_veri_var | bool
+    - name: Raporları ilk patroni düğümüne yayınla
+      ansible.builtin.include_role:
+        name: rapor_yayin
+      vars:
+        rapor_yayin_dosyalar:
+          - "{{ proje_rapor_dizin }}/patroni-kurulum-{{ _report_ts_file }}.txt"
+          - "{{ proje_rapor_dizin }}/patroni-kurulum-{{ _report_ts_file }}.html"
+      when: _rapor_veri_var | bool
+
+    - name: "Raporlar hazır"
+      ansible.builtin.debug:
+        msg:
+          - "TXT : {{ proje_rapor_dizin }}/patroni-kurulum-{{ _report_ts_file }}.txt"
+          - "HTML: {{ proje_rapor_dizin }}/patroni-kurulum-{{ _report_ts_file }}.html"
+
+      when: _rapor_veri_var | bool
+
+# Bu playbook /etc ya da /usr altını değiştirir; gece AIDE taraması
+# tabanı bu işarete göre ek okuma yapmadan günceller (playbooks/ortak/aide-onay-isareti.yml).
+- name: AIDE onaylı değişiklik işareti
+  ansible.builtin.import_playbook: ortak/aide-onay-isareti.yml
+  vars:
+    aide_onay_hedef: patroni
+    aide_onay_kaynak: 01-patroni

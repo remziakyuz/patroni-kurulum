@@ -1,0 +1,10 @@
+module my-perl 1.0;
+
+require {
+    type var_log_t;
+    type pcp_pmcd_t;
+    class file { open read };
+}
+
+allow pcp_pmcd_t var_log_t:file read;
+allow pcp_pmcd_t var_log_t:file open;

@@ -1,0 +1,136 @@
+#!/bin/bash
+# ansible tarafından yönetilir (patroni rolü) - elle düzenlemeyin
+# =====================================================================
+#  lider kaydı
+#
+#  NEDEN: boşta kümede, güç kaybından dönen eski lider replika olarak
+#  başlar ama "starting / rejecting connections" durumunda bekler:
+#  tutarlılık noktası liderin o anki yazma konumudur ve lider boştayken o
+#  konumda WAL kaydı yoktur (lab güç kesme testi: 5 dk).
+#  Liderde tek küçük yazma durumu çözer. Sürekli yazan bir kalp atışı
+#  tablosu İSTENMEDİ: boşta kümede her yazma
+#  archive_timeout dolunca bir WAL parçasına (16 MB) mal olur.
+#
+#  NE YAPAR: her patroni düğümünde çalışır,
+#  {{ patroni_lider_kaydi_aralik_sn }} sn'de bir yerel Patroni REST'ine sorar (GET /patroni).
+#  - Düğüm replika ise HİÇBİR ŞEY yapmaz.
+#  - Düğüm lider ise ve {{ patroni_lider_kaydi_sema }}.lider_kaydi tablosundaki kayıt kendisini
+#    ve güncel zaman çizgisini göstermiyorsa TEK satırı günceller. Kayıt
+#    doğruysa yazmaz; aynı lider sürdükçe tabloya bir daha bakmaz.
+{% if patroni_lider_kaydi_durtme_enabled | bool %}
+#  - Bekleyen üye dürtmesi (AÇIK): liderde GET /cluster ile üye durumlarına bakar;
+#    bir üye art arda {{ patroni_lider_kaydi_durtme_tur }} turda "starting" ise aynı satırın son_durtme alanını
+#    günceller (olay başına en çok {{ patroni_lider_kaydi_durtme_sinir }} kez). Kapalı duran düğüm "starting"
+#    görünmez; onun için yazma olmaz.
+{% else %}
+#  - Bekleyen üye dürtmesi KAPALI (patroni_lider_kaydi_durtme_enabled).
+{% endif %}
+#
+#  YÜK: turda bir curl (yerel adres, 3 sn zaman aşımı){% if patroni_lider_kaydi_durtme_enabled | bool %}, liderde ikinci bir curl{% endif %} ve bir
+#  sleep. Veritabanına bağlantı yalnız lider değişiminde{% if patroni_lider_kaydi_durtme_enabled | bool %} ve dürtmede{% endif %} açılır
+#  (bir okuma, gerekirse bir yazma). Yazma başına etki: tek küçük WAL kaydı;
+#  boşta kümede archive_timeout dolunca bir WAL parçası (16 MB) arşivlenir.
+#  CPU ve bellek etkisi lab dışında ÖLÇÜLMEDİ (etkisi bilinmiyor); bu yüzden
+#  varsayılan kapalıdır. /proc/<pid>/smaps OKUNMAZ, dosya sistemi taranmaz.
+#  ÖLÇEK: her düğüm yalnız kendi Patroni'sine sorar; zamanlanmış iş yok,
+#  merkezi bileşen yok, düğümler arası eşzamanlılık ortak kaynak üretmez.
+#  Yazma yalnız liderde ve yalnız olayda olur (küme başına olay başına bir).
+#  GÜNLÜK: yalnız durum değişiminde tek satır; normal turda susar.
+# =====================================================================
+set -u
+
+ARALIK={{ patroni_lider_kaydi_aralik_sn | int }}
+AD='{{ node_name }}'
+URL='{{ 'https' if (infra_tls_enabled | bool) else 'http' }}://{{ node_public_ip }}:{{ patroni_rest_port }}'
+CURL=(curl -sf --max-time 3{% if infra_tls_enabled | bool %} --cacert {{ tls_dir_patroni }}/ca.crt{% endif %})
+PSQL=(/usr/pgsql-{{ postgres_version }}/bin/psql -XAtq -v ON_ERROR_STOP=1 -p {{ patroni_pg_port }} -d {{ patroni_lider_kaydi_db }})
+TABLO='{{ patroni_lider_kaydi_sema }}.lider_kaydi'
+DURTME={{ 1 if (patroni_lider_kaydi_durtme_enabled | bool) else 0 }}
+DURTME_TUR={{ patroni_lider_kaydi_durtme_tur | int }}
+DURTME_SINIR={{ patroni_lider_kaydi_durtme_sinir | int }}
+
+# Sorgu zaman aşımı: kilit ya da yanıtsız sunucu betiği asılı bırakmasın.
+export PGCONNECT_TIMEOUT=5
+export PGOPTIONS='-c statement_timeout=5000 -c lock_timeout=2000'
+export PGAPPNAME=lider-kaydi
+
+{% raw %}yazilan=""         # bu süreçte doğrulanan/yazılan zaman çizgisi ("" = henüz yok)
+sorun=""           # son bildirilen sorun (aynı sorun yeniden yazılmaz)
+bekleyen=0         # art arda "starting" üye görülen tur sayısı
+durtme=0           # bu olayda yapılan dürtme sayısı
+
+trap 'exit 0' TERM INT
+
+# Sorunu yalnız değiştiğinde bir kez yazar; düzelince bir kez "duzeldi" yazar.
+bildir() {
+    if [ "$1" != "$sorun" ]; then
+        if [ -n "$1" ]; then
+            echo "<4>lider kaydi: $1 (duzelene kadar yeniden yazilmaz)"
+        else
+            echo "lider kaydi: sorun duzeldi ($sorun)"
+        fi
+        sorun="$1"
+    fi
+}
+
+while :; do
+    sleep "$ARALIK" &
+    wait $!
+
+    y=$("${CURL[@]}" "$URL/patroni" 2>/dev/null) || { bildir "yerel Patroni REST yanit vermiyor"; continue; }
+
+    # Rol ve zaman çizgisi (jq'ya bağımlılık yok; bash düzenli ifadesi)
+    rol=""; tl=""; dur=""
+    [[ $y =~ \"role\":\ *\"([a-z_]+)\" ]] && rol=${BASH_REMATCH[1]}
+    [[ $y =~ \"timeline\":\ *([0-9]+) ]] && tl=${BASH_REMATCH[1]}
+    [[ $y =~ \"state\":\ *\"([a-z\ ]+)\" ]] && dur=${BASH_REMATCH[1]}
+
+    if [ "$rol" != primary ] && [ "$rol" != master ]; then
+        # Replika (ya da rol okunamadı): hiçbir şey yapma. Yeniden lider olursa kayıt yeniden doğrulanır.
+        yazilan=""; bekleyen=0; durtme=0
+        if [ -z "$rol" ]; then bildir "Patroni yanitinda rol okunamadi"; else bildir ""; fi
+        continue
+    fi
+    if [ "$dur" != running ] || [ -z "$tl" ]; then
+        continue    # lider henüz açılıyor; sonraki turda bakılır
+    fi
+
+    # ── Lider: kayıt bu düğümü ve zaman çizgisini gösteriyor mu ──────
+    if [ "$yazilan" != "$tl" ]; then
+        if ! k=$("${PSQL[@]}" -c "select lider || '|' || zaman_cizgisi from $TABLO where id = 1" 2>&1); then
+            bildir "tablo okunamadi: ${k:0:200}"
+            continue
+        fi
+        if [ "$k" = "$AD|$tl" ]; then
+            yazilan=$tl
+        elif s=$("${PSQL[@]}" -c "insert into $TABLO (id, lider, zaman_cizgisi, degisim_zamani)
+                   values (1, '$AD', $tl, now())
+                   on conflict (id) do update set lider = excluded.lider,
+                     zaman_cizgisi = excluded.zaman_cizgisi, degisim_zamani = excluded.degisim_zamani" 2>&1); then
+            yazilan=$tl
+            echo "lider kaydi guncellendi: lider=$AD zaman_cizgisi=$tl (onceki kayit: ${k:-yok})"
+        else
+            bildir "tablo yazilamadi: ${s:0:200}"
+            continue
+        fi
+    fi
+    bildir ""
+
+    # ── Bekleyen üye dürtmesi (isteğe bağlı) ─────────────────────────
+    [ "$DURTME" -eq 1 ] || continue
+    c=$("${CURL[@]}" "$URL/cluster" 2>/dev/null) || continue
+    if [[ $c =~ \"state\":\ *\"starting\" ]]; then
+        bekleyen=$((bekleyen + 1))
+        if [ "$bekleyen" -ge "$DURTME_TUR" ] && [ "$durtme" -lt "$DURTME_SINIR" ]; then
+            if "${PSQL[@]}" -c "update $TABLO set son_durtme = now() where id = 1" >/dev/null 2>&1; then
+                durtme=$((durtme + 1)); bekleyen=0
+                echo "lider kaydi: bir uye 'starting' durumunda bekliyor; kayit guncellendi (durtme $durtme/$DURTME_SINIR)"
+                [ "$durtme" -ge "$DURTME_SINIR" ] &&
+                    echo "<4>lider kaydi: durtme siniri doldu; uye hala bekliyorsa elle inceleyin (ADMIN 18.16e)"
+            fi
+        fi
+    else
+        bekleyen=0; durtme=0
+    fi
+done
+{% endraw %}

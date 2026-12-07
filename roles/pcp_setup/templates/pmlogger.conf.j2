@@ -1,0 +1,431 @@
+# =====================================================================
+#  pmlogger metrik yapılandırması — /etc/pcp/pmlogger/config.patroni-ha
+#  Ansible yönetimli (pcp_setup). Düğüm: {{ inventory_hostname }}
+#  Kapsam: ortak işletim sistemi
+{%- if 'patroni' in group_names %} + PostgreSQL (postgresql PMDA){% endif %}
+{%- if 'haproxy' in group_names %} + HAProxy (haproxy PMDA){% endif %}
+{%- if pcp_bcc_enabled | bool %} + bcc netproc{% endif %}
+#
+#  Örnekleme:
+#    {{ pcp_interval_fast }}s   — CPU, yük, basınç (PSI)
+#    {{ pcp_interval_normal }}s  — bellek, disk, ağ, uygulama metrikleri
+#    {{ pcp_interval_slow }}s  — dosya sistemi doluluk, proses kuyruğu
+#
+#  KURALLAR (6 düğümde ölçüldü):
+#   1. Her metrik adı PCP 6.3.7'de VAR olmalı. Eski şablonda ~119 ad
+#      yoktu (haproxy.frontend.*, dm.*, kernel.all.context, …): pmlogger
+#      açılışta uyarıp o metrikleri HİÇ yazmıyordu. 06_services_verify.yml
+#      (arşiv metrik kapısı) her adı pminfo ile doğrular, sapmada koşu düşer.
+#   2. TÜRETİLMİŞ metrik (PMID 511.*) YAZILMAZ. disk.dev.await/avg_qlen/util
+#      yazılınca pmlogger 6.3.7 HER örneklemede "check_inst: cannot find
+#      PMID 511.0.x" + tam __pmResult dökümü basıyordu (pmlogger.log
+#      61-112 MB/gün). Yerine HAM sayaçlar (*_rawactive, aveq, avactive)
+#      yazılır; pmiostat/pmrep await, %util, kuyruk derinliğini OKUMA
+#      anında bunlardan hesaplar (/etc/pcp/derived/iostat.conf).
+#   3. Yüksek kardinaliteli ya da içerik taşıyan metrik yazılmaz:
+#      postgresql.stat.activity.current_query (sorgu metni → arşivde
+#      kişisel/finansal veri riski), tablo başına user_tables/statio.
+# =====================================================================
+
+# ── CPU / yük / basınç ({{ pcp_interval_fast }}s) ─────────────────────────────────
+log mandatory on {{ pcp_interval_fast }} seconds {
+    kernel.all.cpu.user
+    kernel.all.cpu.sys
+    kernel.all.cpu.idle
+    kernel.all.cpu.wait.total
+    kernel.all.cpu.intr
+    kernel.all.cpu.steal
+    kernel.all.cpu.nice
+    kernel.all.load
+    kernel.percpu.cpu.user
+    kernel.percpu.cpu.sys
+    kernel.percpu.cpu.idle
+    kernel.percpu.cpu.wait.total
+
+    # PSI — kaynak darlığında bekleyen iş oranı (yük altında ilk gösterge)
+    kernel.all.pressure.cpu.some.avg
+    kernel.all.pressure.memory.some.avg
+    kernel.all.pressure.memory.full.avg
+    kernel.all.pressure.io.some.avg
+    kernel.all.pressure.io.full.avg
+}
+
+# ── Bellek ({{ pcp_interval_normal }}s) ────────────────────────────────────────────
+log mandatory on {{ pcp_interval_normal }} seconds {
+    mem.util.used
+    mem.util.free
+    mem.util.cached
+    mem.util.bufmem
+    mem.util.available
+    mem.util.shmem
+    mem.util.dirty
+    mem.util.writeback
+    mem.util.swapFree
+    mem.util.swapTotal
+    mem.util.slab
+    mem.util.slabReclaimable
+    # overcommit=2 bütçesi: CommitLimit'e yaklaşan committed_AS
+    # yeni bellek isteklerini (fork, PG backend) ENOMEM ile düşürür
+    mem.util.committed_AS
+    mem.util.commitLimit
+    mem.util.hugepagesTotal
+    mem.util.hugepagesFree
+    mem.util.hugepagesRsvd
+    mem.util.hugepagesSurp
+    mem.vmstat.pgpgin
+    mem.vmstat.pgpgout
+    mem.vmstat.pswpin
+    mem.vmstat.pswpout
+    mem.vmstat.pgfault
+    mem.vmstat.pgmajfault
+    mem.vmstat.oom_kill
+    mem.vmstat.compact_stall
+    mem.vmstat.numa_hit
+    mem.vmstat.numa_miss
+    mem.physmem
+}
+
+# ── Disk G/Ç ({{ pcp_interval_normal }}s) — yalnız HAM sayaçlar (kural 2) ───────────
+log mandatory on {{ pcp_interval_normal }} seconds {
+    # Toplam (tüm diskler)
+    disk.all.total
+    disk.all.read
+    disk.all.write
+    disk.all.read_bytes
+    disk.all.write_bytes
+    disk.all.avactive
+    disk.all.aveq
+    disk.all.read_rawactive
+    disk.all.write_rawactive
+    disk.all.total_rawactive
+
+    # Fiziksel aygıt (sdb=PGDATA, sdc=WAL …)
+    disk.dev.total
+    disk.dev.read
+    disk.dev.write
+    disk.dev.read_bytes
+    disk.dev.write_bytes
+    disk.dev.read_merge
+    disk.dev.write_merge
+    disk.dev.avactive
+    disk.dev.aveq
+    disk.dev.read_rawactive
+    disk.dev.write_rawactive
+    disk.dev.total_rawactive
+    disk.dev.flush
+    disk.dev.flush_rawactive
+
+    # LVM mantıksal birim (vg_pgdata/lv_pgdata, vg_pgwal/lv_pgwal, rootvg-*)
+    disk.dm.total
+    disk.dm.read
+    disk.dm.write
+    disk.dm.read_bytes
+    disk.dm.write_bytes
+    disk.dm.avactive
+    disk.dm.aveq
+    disk.dm.read_rawactive
+    disk.dm.write_rawactive
+    disk.dm.total_rawactive
+}
+
+# ── Ağ ({{ pcp_interval_normal }}s) ────────────────────────────────────────────────
+log mandatory on {{ pcp_interval_normal }} seconds {
+    network.interface.in.bytes
+    network.interface.out.bytes
+    network.interface.total.bytes
+    network.interface.in.packets
+    network.interface.out.packets
+    network.interface.in.errors
+    network.interface.out.errors
+    network.interface.in.drops
+    network.interface.out.drops
+
+    # TCP
+    network.tcp.activeopens
+    network.tcp.passiveopens
+    network.tcp.currestab
+    network.tcp.retranssegs
+    network.tcp.inerrs
+    network.tcp.outrsts
+    network.tcp.insegs
+    network.tcp.outsegs
+    network.tcp.estabresets
+    network.tcp.attemptfails
+    network.tcp.timeouts
+    # Kabul kuyruğu taşması — somaxconn/backlog darlığı (SYN düşer, istemci
+    # "connection timeout" görür, uygulama logunda iz kalmaz)
+    network.tcp.listenoverflows
+    network.tcp.listendrops
+
+    # UDP
+    network.udp.indatagrams
+    network.udp.outdatagrams
+    network.udp.inerrors
+    network.udp.noports
+
+    # Soket özeti
+    network.sockstat.total
+    network.sockstat.tcp.inuse
+    network.sockstat.tcp.orphan
+    network.sockstat.tcp.tw
+    network.sockstat.tcp.alloc
+    network.sockstat.tcp.mem
+    network.sockstat.udp.inuse
+}
+
+# ── Sistem genel ({{ pcp_interval_normal }}s) ──────────────────────────────────────
+log mandatory on {{ pcp_interval_normal }} seconds {
+    kernel.all.nprocs
+    kernel.all.runnable
+    kernel.all.blocked
+    kernel.all.intr
+    kernel.all.pswitch
+    kernel.all.sysfork
+    kernel.all.uptime
+    kernel.all.hz
+    kernel.uname.release
+    kernel.uname.version
+    kernel.uname.machine
+
+    # Dosya tanımlayıcıları (eski ad kernel.all.files.* PCP 6'da yok)
+    vfs.files.count
+    vfs.files.max
+    vfs.files.free
+
+    kernel.all.entropy.avail
+    kernel.all.entropy.poolsize
+}
+
+# ── Dosya sistemi doluluk ({{ pcp_interval_slow }}s) ───────────────────────────────
+log mandatory on {{ pcp_interval_slow }} seconds {
+    filesys.capacity
+    filesys.used
+    filesys.free
+    filesys.avail
+    filesys.usedfiles
+    filesys.freefiles
+    filesys.maxfiles
+    filesys.full
+    filesys.mountdir
+    filesys.type
+}
+
+# ── Proses kuyruğu ({{ pcp_interval_slow }}s) ──────────────────────────────────────
+log mandatory on {{ pcp_interval_slow }} seconds {
+    proc.nprocs
+    proc.runq.runnable
+    proc.runq.sleeping
+    proc.runq.defunct
+    proc.runq.stopped
+    proc.runq.blocked
+}
+
+# ── Per-process kaynak kullanımı ({{ pcp_interval_normal }}s) — mod: {{ pcp_proc_logging }} ──
+#  Uygulama-bazlı CPU / bellek / disk I/O analizi için ZORUNLU.
+#  infra_health "En Fazla Kaynak Kullanan Uygulamalar" bölümü bu metrikleri
+#  kullanır (prefix'i arşivden otomatik algılar: hotproc → proc).
+#  Örnekleme {{ pcp_interval_normal }}s → infra_health 1 dakikalık analiz adımıyla hizalı.
+#
+#  pcp_proc_logging:
+#    hotproc → yalnızca predicate'i aşan prosesler (arşiv/pmlogger yükü düşük)
+#    full    → TÜM prosesler (eski davranış; arşiv hızla büyür)
+#    both    → geçiş dönemi karşılaştırması
+{% if pcp_proc_logging in ['full', 'both'] %}
+#  UYARI: Yüzlerce process × {{ pcp_interval_normal }}s → arşiv boyutu hızla büyür.
+#  pcp-size-manager.sh döndürme ile dengelenir:
+#    • /var/log/pcp ayrı LV ise  → %{{ pcp_lv_usage_high_pct }} doluluk
+#    • ayrı LV değilse           → {{ pcp_fallback_max_size_gb }}GB üst sınır
+log mandatory on {{ pcp_interval_normal }} seconds {
+    # CPU (kümülatif jiffies → pmrep rate'e çevirir)
+    proc.psinfo.utime
+    proc.psinfo.stime
+
+    # Bellek (anlık)
+    proc.memory.rss
+    proc.memory.vmsize
+
+    # Disk I/O (kümülatif byte → rate)  ← "veri yok" düzeltmesi (B seçeneği)
+    proc.io.read_bytes
+    proc.io.write_bytes
+    proc.io.rchar
+    proc.io.wchar
+
+    # Kullanıcı kimliği — KULLANICI bazlı tüketim analizi için ZORUNLU
+    # (uid→ad eşlemesi; saha bulgusu:
+    #  uid arşivde yoksa kullanıcı bazlı geçmiş analiz yapılamıyor)
+    proc.id.uid
+}
+{% endif %}
+{% if pcp_hotproc_enabled | bool and pcp_proc_logging in ['hotproc', 'both'] %}
+
+# ── hotproc: yalnızca "ilginç" prosesler ({{ pcp_interval_normal }}s) ──────────────
+#  Predicate (hotproc.conf): >{{ pcp_hotproc_cpu_cores }} çekirdek CPU, >{{ pcp_hotproc_rss_mb }}MB RSS,
+#  iowait >{{ pcp_hotproc_iowait }} sn/sn, I/O >{{ pcp_hotproc_iodemand_mbs }}MB/s veya kritik uygulama
+#  ({{ pcp_hotproc_always_track | join(', ') }}).
+#  Metrik adları canlı PMDA'dan doğrulandı; ağaç proc.* ile birebir aynı.
+log mandatory on {{ pcp_interval_normal }} seconds {
+    # Kaç proses "sıcak" + kimlik
+    hotproc.nprocs
+    hotproc.psinfo.psargs
+
+    # Kullanıcı kimliği — KULLANICI bazlı tüketim analizi için ZORUNLU
+    # (uid→ad eşlemesi; saha bulgusu)
+    hotproc.id.uid
+
+    # CPU (kümülatif jiffies → pmrep rate'e çevirir)
+    hotproc.psinfo.utime
+    hotproc.psinfo.stime
+
+    # Bellek (anlık)
+    hotproc.memory.rss
+    hotproc.memory.vmsize
+
+    # Disk I/O (kümülatif byte → rate)
+    hotproc.io.read_bytes
+    hotproc.io.write_bytes
+    hotproc.io.rchar
+    hotproc.io.wchar
+
+    # Dosya tanımlayıcı sayısı
+    hotproc.fd.count
+
+    # Predicate anlık değerleri (eşik kalibrasyonu için)
+    hotproc.predicate.cpuburn
+    hotproc.predicate.residentsize
+    hotproc.predicate.iowait
+    hotproc.predicate.iodemand
+}
+
+#  Gözlemlenmeyen proseslerin toplamları — görünürlük kaybını kapatır
+log mandatory on {{ pcp_interval_normal }} seconds {
+    hotproc.total.cpuidle
+    hotproc.total.cpuburn
+    hotproc.total.cpuother.transient
+    hotproc.total.cpuother.not_cpuburn
+    hotproc.total.cpuother.total
+    hotproc.total.cpuother.percent
+}
+{% endif %}
+
+{% if pcp_bcc_enabled | bool %}
+# ── Uygulama-bazlı ağ trafiği — bcc netproc ({{ pcp_interval_normal }}s) ────────
+#  SINIR: pmlogger açılışta bcc hazır değilse ("Try again") bu girdiyi bir
+#  daha denemez — PMDA hazır olduktan sonra pmlogger restart gerekir.
+log advisory on {{ pcp_interval_normal }} seconds {
+    bcc.proc.net.tcp.send.calls
+    bcc.proc.net.tcp.send.bytes
+    bcc.proc.net.tcp.recv.calls
+    bcc.proc.net.tcp.recv.bytes
+    bcc.proc.net.udp.send.calls
+    bcc.proc.net.udp.send.bytes
+    bcc.proc.net.udp.recv.calls
+    bcc.proc.net.udp.recv.bytes
+}
+{% endif %}
+{% if 'patroni' in group_names %}
+
+# ── PostgreSQL — postgresql PMDA ({{ pcp_interval_normal }}s) ────────────────────
+#  PMDA (pcp 6.3.7) PG18 ile doğrulandı. KAPSAM DIŞI (PMDA desteklemiyor —
+#  "Metric not supported by this version"): pg_stat_checkpointer
+#  (checkpoint sayı/süre, PG17+ taşındı), bgwriter.buffers_backend,
+#  postgresql.recovery.* / active.* (PG10 öncesi xlog işlevleri),
+#  replication.*_location (PG10'da *_lsn oldu — yalnız LİDERDE satır
+#  olduğundan kapı yalnız lider düğümde yakalar).
+#  Replika gecikmesi ve checkpoint izleme Patroni REST ve pg-replica-lag-
+#  guard ile yapılır. replication.* yalnız LİDERDE değer üretir.
+log mandatory on {{ pcp_interval_normal }} seconds {
+    postgresql.stat.database.numbackends
+    postgresql.stat.database.xact_commit
+    postgresql.stat.database.xact_rollback
+    postgresql.stat.database.blks_read
+    postgresql.stat.database.blks_hit
+    postgresql.stat.database.tup_returned
+    postgresql.stat.database.tup_fetched
+    postgresql.stat.database.tup_inserted
+    postgresql.stat.database.tup_updated
+    postgresql.stat.database.tup_deleted
+    postgresql.stat.database.conflicts
+    postgresql.stat.database_conflicts.lock
+    postgresql.stat.database_conflicts.snapshot
+    postgresql.stat.database_conflicts.bufferpin
+    postgresql.stat.database_conflicts.deadlock
+    postgresql.stat.database_conflicts.tablespace
+
+    postgresql.stat.bgwriter.buffers_clean
+    postgresql.stat.bgwriter.maxwritten_clean
+    postgresql.stat.bgwriter.buffers_alloc
+
+    postgresql.stat.replication.application_name
+    postgresql.stat.replication.client_addr
+    postgresql.stat.replication.state
+    postgresql.stat.replication.sync_state
+    postgresql.stat.replication.sync_priority
+}
+{% endif %}
+{% if 'haproxy' in group_names %}
+
+# ── HAProxy — haproxy PMDA ({{ pcp_interval_normal }}s) ─────────────────────────
+#  Kaynak: salt okunur izleme soketi ({{ pcp_haproxy_socket }}, level user).
+#  Örnek başına proxy/sunucu ("pxname::svname"). Mod TCP — hrsp_* yok;
+#  qlimit yalnız maxqueue tanımlıysa değer taşır (bizde yok → desteksiz).
+log mandatory on {{ pcp_interval_normal }} seconds {
+    haproxy.stat.status
+    haproxy.stat.check_status
+    haproxy.stat.check_code
+    haproxy.stat.check_duration
+    haproxy.stat.chkfail
+    haproxy.stat.chkdown
+    haproxy.stat.lastchg
+    haproxy.stat.downtime
+    haproxy.stat.weight
+    haproxy.stat.act
+    haproxy.stat.bck
+    haproxy.stat.scur
+    haproxy.stat.smax
+    haproxy.stat.slim
+    haproxy.stat.stot
+    haproxy.stat.qcur
+    haproxy.stat.qmax
+    haproxy.stat.qtime
+    haproxy.stat.ctime
+    haproxy.stat.ttime
+    haproxy.stat.rate
+    haproxy.stat.rate_max
+    haproxy.stat.conn_rate
+    haproxy.stat.conn_tot
+    haproxy.stat.bin
+    haproxy.stat.bout
+    haproxy.stat.dreq
+    haproxy.stat.dresp
+    haproxy.stat.ereq
+    haproxy.stat.econ
+    haproxy.stat.eresp
+    haproxy.stat.wretr
+    haproxy.stat.wredis
+    haproxy.stat.cli_abrt
+    haproxy.stat.srv_abrt
+
+    haproxy.info.currconns
+    haproxy.info.maxconn
+    haproxy.info.cumconns
+    haproxy.info.connrate
+    haproxy.info.maxconnrate
+    haproxy.info.currsslconns
+    haproxy.info.cumsslconns
+    haproxy.info.sslrate
+    haproxy.info.idle_pct
+    haproxy.info.run_queue
+    haproxy.info.tasks
+    haproxy.info.poolused_mb
+    haproxy.info.poolfailed
+    haproxy.info.uptime_sec
+}
+{% endif %}
+
+# ── Donanım özeti ({{ pcp_interval_slow }}s) ───────────────────────────────────────
+log mandatory on {{ pcp_interval_slow }} seconds {
+    hinv.ncpu
+    hinv.nnode
+    hinv.physmem
+    hinv.pagesize
+}

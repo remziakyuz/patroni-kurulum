@@ -1,0 +1,211 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  patroni  —  yapılandırma + bootstrap  — v1.0
+# =====================================================================
+
+- name: /etc/patroni dizini
+  ansible.builtin.file:
+    path: /etc/patroni
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0750"
+
+# Gözcü aygıtı doğrulaması: `common` softdog'u yükledikten SONRA,
+# Patroni başlatılmadan ÖNCE. Gerekçe: tasks/gozcu_dogrula.yml başlığı.
+- name: Gözcü aygıtı doğrulaması (required kipinde zorunlu)
+  ansible.builtin.include_tasks: gozcu_dogrula.yml
+
+- name: patroni.yml yapılandır
+  ansible.builtin.template:
+    src: patroni.yml.j2
+    dest: /etc/patroni/patroni.yml
+    owner: postgres
+    group: postgres
+    mode: "0600"
+  # reload (SIGHUP): failover'sız config uygulaması — restart DEĞİL.
+  # Ayrıntı: roles/patroni/handlers/main.yml
+  notify: reload patroni
+  no_log: true          # super/repl parola içerir — --diff/-vv ile sızmasın
+
+# systemd patroni.service birimi — paketten gelen birimi ezebiliriz;
+# /etc/systemd/system/ her zaman /usr/lib/systemd/system/ önünde gelir.
+- name: patroni.service systemd birimi dağıt
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/patroni.service
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Patroni PostgreSQL HA
+      Documentation=https://patroni.readthedocs.io
+      After=network-online.target etcd.service
+      # Wants (Requires DEĞİL): Patroni üç etcd endpoint'ine birden bağlanır
+      # ve DCS kesintilerini kendi retry mantığıyla tolere eder — yerel
+      # etcd'nin restart'ı Patroni'yi durdurmayı GEREKTİRMEZ. Eski
+      # 'Requires=etcd.service', her etcd restart'ını (bakım/config değişimi)
+      # patroni restart'ına çeviriyordu → lider düğümde ZORUNLU FAILOVER
+      # (etcd rolling restart'ında TL 3→5 iki failover yaşanmıştı).
+      Wants=network-online.target etcd.service
+
+      [Service]
+      Type=simple
+      User=postgres
+      Group=postgres
+      ExecStart=/usr/bin/patroni /etc/patroni/patroni.yml
+      ExecReload=/bin/kill -HUP $MAINPID
+      KillMode=process
+      KillSignal=SIGINT
+      Restart=on-failure
+      RestartSec=5
+      TimeoutStartSec=120
+      # Sabit 60 sn, ağır yükte kapanış checkpoint'ine
+      # yetmiyordu — lab ölçümü: 276 MB kirli tampon 10,4 sn (~26 MB/s);
+      # shared_buffers'ın tamamı kirliyken ~150 sn. Aşılırsa systemd yalnız
+      # Patroni'yi öldürür (KillMode=process), postmaster öksüz kapanır ve
+      # gözcü açık kalırsa düğüm resetlenir. Değer shared_buffers'tan türetilir
+      # (vars.yml patroni_timeout_stop_sec).
+      TimeoutStopSec={{ patroni_timeout_stop_sec }}
+
+      [Install]
+      WantedBy=multi-user.target
+  register: _service_unit
+
+# Handler DEĞİL: daemon-reload, aşağıdaki 'Patroni başlat' görevinden ÖNCE
+# koşmak zorunda; handler play sonunda tetiklenirdi (bilinçli sıralama).
+- name: Systemd daemon-reload (yeni/değişen unit dosyası için)  # noqa: no-handler
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: _service_unit is changed
+
+# Handler'ları burada boşaltmıyoruz; restart handler'ı servis
+# başlatıldıktan sonra play sonunda tetiklenir.
+
+# ── Patroni başlamadan önce kritik ön koşulları doğrula ──────────────────────
+
+- name: "Ön Kontrol: io_uring erişilebilirliğini doğrula"
+  when: pg_io_method | default('worker') == 'io_uring'
+  block:
+    - name: kernel.io_uring_disabled değerini oku
+      ansible.builtin.command: sysctl -n kernel.io_uring_disabled
+      register: _io_uring_val
+      changed_when: false
+
+    - name: io_uring kullanılabilir mi?
+      ansible.builtin.assert:
+        that:
+          - _io_uring_val.stdout | int == 0
+        fail_msg: |
+          ============================================================
+          HATA: kernel.io_uring_disabled={{ _io_uring_val.stdout }}
+          PostgreSQL 18 io_uring backend'i başlatamayacak.
+
+          ÇÖZÜM: pg_tune rolünü çalıştırın ve ardından yeniden deneyin:
+            ansible-playbook playbooks/patroni-infra-kur.yml --tags pg_tune
+            ansible-playbook playbooks/patroni-infra-kur.yml --tags patroni
+
+          Alternatif: vars.yml'de pg_io_method: "worker" yapıp
+            ansible-playbook playbooks/patroni-infra-kur.yml --tags patroni
+          ============================================================
+        success_msg: "kernel.io_uring_disabled=0 ✓"
+
+- name: Patroni başlat ve etkinleştir
+  ansible.builtin.service:
+    name: patroni
+    state: started
+    enabled: true
+
+# Hata kurtarma — leader-bekleme başarısız olursa play abort olmadan
+# ÖNCE teşhis (journal) toplanır, sonra anlamlı bir mesajla fail edilir.
+# Eski akışta bu teşhis 'until' sonrası ölü koddu (asla çalışmıyordu).
+- name: Kümede leader oluşmasını bekle (teşhisli)
+  block:
+    - name: Kümede leader oluşmasını bekle
+      ansible.builtin.shell: |
+        set -o pipefail
+        patronictl -c /etc/patroni/patroni.yml list | grep -qiE '\bLeader\b'
+      register: _leader
+      until: _leader.rc == 0
+      retries: 24
+      delay: 10
+      changed_when: false
+      run_once: true
+  rescue:
+    - name: Leader oluşmadı — Patroni journal'ını topla (hata ayıklama)
+      ansible.builtin.command: journalctl -u patroni -n 40 --no-pager
+      register: _patroni_log
+      changed_when: false
+      run_once: true
+
+    - name: Patroni journal (leader oluşmadı)
+      ansible.builtin.debug:
+        var: _patroni_log.stdout_lines
+      run_once: true
+
+    - name: Leader oluşmadı — kurulumu durdur
+      ansible.builtin.fail:
+        msg: >-
+          Patroni kümesinde {{ 24 * 10 }} saniye içinde leader oluşmadı.
+          Yukarıdaki journal çıktısını inceleyin (etcd erişimi, io_uring,
+          disk/mount, parola/DCS). Servis: systemctl status patroni.
+      run_once: true
+
+- name: Küme durumunu göster
+  ansible.builtin.command: patronictl -c /etc/patroni/patroni.yml list
+  register: _list
+  changed_when: false
+  run_once: true
+
+- name: Patroni küme durumu
+  ansible.builtin.debug:
+    var: _list.stdout_lines
+  run_once: true
+
+# pg_stat_statements preload'dadır ama
+# extension oluşturulmadan sorgulanamaz — performans baz çizgisi için
+# lider üzerinde idempotent oluşturulur (IF NOT EXISTS → ikinci koşu no-op).
+- name: pg_stat_statements extension (liderde, idempotent)
+  ansible.builtin.shell: |
+    set -o pipefail
+    RECOV=$(su - postgres -c "psql -XtAc 'SELECT pg_is_in_recovery()'")
+    [ "$RECOV" != "f" ] && { echo "replika-atlandi"; exit 0; }
+    su - postgres -c "psql -XtAc \"SELECT count(*) FROM pg_extension WHERE extname='pg_stat_statements'\"" | grep -q '^1$' \
+      && { echo "zaten-var"; exit 0; }
+    su - postgres -c "psql -XtAc 'CREATE EXTENSION pg_stat_statements'"
+    echo "olusturuldu"
+  register: _pgss
+  changed_when: "'olusturuldu' in _pgss.stdout"
+
+# Lider kaydı servisi (varsayılan kapalı). Küme ayakta ve
+# lider belli olduktan sonra gelir (tablo liderde oluşturulur).
+- name: Lider kaydı servisi (varsayılan kapalı)
+  ansible.builtin.include_tasks:
+    file: lider_kaydi.yml
+    apply:
+      tags: [lider_kaydi]
+  tags: [lider_kaydi]
+
+# ── IPA entegrasyonu uygulanmış mı? ─────────────
+# ipa_auth_enabled=true iken patroni.yml pg_hba'ya '+ipa_login ... pam
+# pamservice=postgresql-ipa' kuralını ANA kurulumda yazar; PAM servisi ve
+# ipa_login rolü ise ayrı 09-ipa-auth.yml adımında oluşturulur (tasarım:
+# IPA entegrasyonu kurulum test edildikten SONRA elle devreye alınır).
+# Sıfır kurulumdan sonra bu adım koşulmazsa hiçbir yer bunu
+# söylemez: kural hiçbir kullanıcıyla eşleşmez, IPA girişi olmaz.
+- name: IPA PAM servisi mevcut mu?
+  ansible.builtin.stat:
+    path: "/etc/pam.d/{{ ipa_auth_pam_service_pg | default('postgresql-ipa') }}"
+  register: _ipa_pam_dosyasi
+  when: ipa_auth_enabled | default(false) | bool
+
+- name: "SONRAKİ ADIM — IPA entegrasyonu henüz uygulanmadı"
+  ansible.builtin.debug:
+    msg: >-
+      ipa_auth_enabled=true fakat /etc/pam.d/{{ ipa_auth_pam_service_pg |
+      default('postgresql-ipa') }} yok: pg_hba'daki IPA kuralı etkisiz, IdM
+      kullanıcıları PostgreSQL'e giremez. Kurulum doğrulandıktan sonra:
+      ansible-playbook -i inventory/infra.yml playbooks/09-ipa-auth.yml
+  when:
+    - ipa_auth_enabled | default(false) | bool
+    - not (_ipa_pam_dosyasi.stat.exists | default(true))

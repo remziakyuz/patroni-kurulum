@@ -1,0 +1,161 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  24-pgbouncer-guncelle.yml - çalışan kümede PgBouncer paket güncellemesi
+#
+#  Ne zaman: pkg_version_pins içindeki pgbouncer değeri değiştirildikten
+#  (seri değişimi, örnek 1.25 serisinden 1.26 serisine) ya da aynı seride
+#  yeni bir sürüm depoya geldikten sonra. Sıradan 02-haproxy.yml koşusu
+#  kurulu sürümü DEĞİŞTİRMEZ (roles/pgbouncer/tasks/surum_kapisi.yml);
+#  sürüm değişimi yalnız bu playbook ile yapılır.
+#
+#  Neden ayrı playbook: pgbouncer paketi güncellenince RPM betiği
+#  pgbouncer.service birimini (yazma havuzu) o anda yeniden başlatır. Bu
+#  engellenemez; bu playbook yeniden başlatmayı SIRAYA ve KAPIYA bağlar:
+#    1) aynı anda TEK yük dengeleyici (serial 1),
+#    2) önce VIP sahibi OLMAYAN, en son VIP sahibi,
+#    3) VIP sahibine dokunmadan önce eş yük dengeleyici hazır olmalı
+#       (haproxy ve keepalived aktif, keepalived BACKUP durumunda),
+#    4) paket güncellenir; eski ikiliyle kalan birim (pgbouncer-ro) yeniden
+#       başlatılır,
+#    5) son kapı: dört servis aktif, iki havuz yeni ikiliyle çalışıyor,
+#       VIP yazma ucu yanıt veriyor. Kapı geçmeden sonraki sunucuya GEÇİLMEZ.
+#
+#  UYARI (etki): her yük dengeleyicide yazma (6432) ve okuma (6433)
+#  havuzları birer kez yeniden başlar; o sunucudaki açık istemci bağlantıları
+#  KOPAR. VIP sahibinin sırasında bu, VIP üzerinden gelen bütün havuz
+#  bağlantılarını etkiler. Lab ölçümü (0,2 sn aralıklı TCP sondası): kapının
+#  yeni bağlantı kabul etmediği süre havuz başına 0,4 sn'nin altında. Açık
+#  bağlantıların kopmasının uygulamaya etkisi ÖLÇÜLMEDİ (etkisi bilinmiyor).
+#  HAProxy ve keepalived'a dokunulmaz; VIP taşınmaz. Doğrudan uçlar
+#  (5432/5433) etkilenmez.
+#  Yük: sunucu başına bir dnf paket işlemi (tek küçük paket; depo üst verisi
+#  indirilir) ve birkaç systemctl sorgusu. Tam dosya taraması yok.
+#
+#  Geri alma: dnf history undo <işlem> ile önceki paket kurulur; ardından bu
+#  playbook envanterdeki eski sabitle yeniden koşulur (havuzlar yine yeniden
+#  başlar).
+#
+#  Kullanım (bakım zaman diliminde):
+#    ansible-playbook playbooks/24-pgbouncer-guncelle.yml -e pgbouncer_guncelle_onay=EVET
+#  Önce ne yapılacağını görmek için (hiçbir şey değiştirmez):
+#    ansible-playbook playbooks/24-pgbouncer-guncelle.yml -e pgbouncer_guncelle_onay=EVET --check
+# =====================================================================
+
+# AIDE onaylı değişiklik aralığının başı (yalnız denetleyicide değişken)
+- name: AIDE onaylı değişiklik aralığı başlangıcı
+  ansible.builtin.import_playbook: ortak/aide-onay-baslangic.yml
+
+- name: PgBouncer güncelleme onayı
+  hosts: localhost
+  gather_facts: false
+  become: false
+  tags: [always]
+  tasks:
+    - name: Onay kapısı
+      ansible.builtin.assert:
+        that: (pgbouncer_guncelle_onay | default('HAYIR') | string | upper) == 'EVET'
+        fail_msg: >-
+          PgBouncer güncellemesi her yük dengeleyicide yazma ve okuma havuzlarını yeniden başlatır;
+          açık istemci bağlantıları kopar. Bakım zaman diliminde açık onayla çalıştırın:
+          -e pgbouncer_guncelle_onay=EVET
+        quiet: true
+
+- name: Yük dengeleyici sırası (VIP sahibi en son)
+  hosts: haproxy
+  gather_facts: false
+  tags: [always]
+  tasks:
+    - name: VIP bu düğümde mi
+      ansible.builtin.shell: |
+        set -o pipefail
+        ip -o addr show | grep -c ' {{ haproxy_vip }}/' || true
+      register: _pg_vip
+      check_mode: false   # salt okunur yoklama (--check'te de koşar)
+      changed_when: false
+
+    - name: Sıralı dinamik grup
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: pgbouncer_guncelle_sirali
+      loop: >-
+        {{ (ansible_play_hosts | map('extract', hostvars) | selectattr('_pg_vip.stdout', 'equalto', '0')
+            | map(attribute='inventory_hostname') | list)
+           + (ansible_play_hosts | map('extract', hostvars) | rejectattr('_pg_vip.stdout', 'equalto', '0')
+            | map(attribute='inventory_hostname') | list) }}
+      run_once: true
+      changed_when: false
+
+- name: PgBouncer paket güncellemesi (sırayla, kapılı)
+  hosts: pgbouncer_guncelle_sirali
+  serial: 1
+  gather_facts: false
+  any_errors_fatal: true
+  tags: [always]
+  vars:
+    _pgb_spec: "{{ (pkg_spec | default({})).pgbouncer | default('pgbouncer') }}"
+  tasks:
+    # VIP sahibinin sırasında eş yük dengeleyici VIP'i devralabilecek durumda
+    # olmalı (ortak kapı; 19-kontrollu-yama ve 03-security de kullanır).
+    - name: Eş LB hazır kapısı
+      ansible.builtin.import_tasks: tasks/kume-lb-es-hazir.yml
+
+    - name: Kurulu sürüm (önce)
+      ansible.builtin.command: rpm -q pgbouncer
+      register: _pgb_once
+      check_mode: false
+      changed_when: false
+
+    # state: latest sabitleme desenine uyan EN YENİ paketi kurar (desen PGDG
+    # yapısıyla sınırlıysa başka depodaki aynı sürüm seçilmez).
+    - name: "PgBouncer paketini güncelle ({{ _pgb_spec }})"
+      ansible.builtin.dnf:
+        name: "{{ _pgb_spec }}"
+        state: latest   # noqa: package-latest - bu playbook'un işi güncellemedir; kapsam sabitleme deseniyle sınırlı
+      become: true
+      register: _pgb_paket
+
+    # RPM betiği yalnız pgbouncer.service birimini yeniden başlatır; okuma
+    # havuzu (pgbouncer-ro) eski ikiliyle kalır. Aynı görev dosyası rolde de koşar.
+    - name: Eski ikiliyle çalışan birimi yeniden başlat
+      ansible.builtin.include_role:
+        name: pgbouncer
+        tasks_from: eski_ikili
+        apply:
+          become: true
+      when: not ansible_check_mode
+
+    - name: LB son kapısı
+      ansible.builtin.import_tasks: tasks/kume-lb-son-kapi.yml
+
+    - name: Son doğrulama - iki havuz güncel ikiliyle çalışıyor (salt okunur)
+      ansible.builtin.shell: |
+        set -o pipefail
+        for u in pgbouncer pgbouncer-ro; do
+          p=$(systemctl show "$u" -p MainPID --value)
+          e=$(readlink "/proc/$p/exe" 2>/dev/null || true)
+          case "$e" in *"(deleted)"|"") echo "ESKI-IKILI $u"; exit 1 ;; esac
+        done
+        rpm -q pgbouncer
+      become: true
+      register: _pgb_sonra
+      check_mode: false
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Sonuç
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }} (VIP {{ 'BURADA' if (_kume_vip_burada | default(false) | bool) else 'yok' }}):
+          {{ _pgb_once.stdout | trim }} iken
+          {{ (_pgb_sonra.stdout_lines | default(['kuru koşu - değişiklik yapılmadı'])) | last }} oldu;
+          paket {{ 'GÜNCELLENDİ' if (_pgb_paket is changed) else 'zaten günceldi' }}.
+
+# Bu playbook /usr ve /etc altını değiştirir; gece AIDE taraması tabanı bu
+# işarete göre ek okuma yapmadan günceller.
+- name: AIDE onaylı değişiklik işareti
+  ansible.builtin.import_playbook: ortak/aide-onay-isareti.yml
+  vars:
+    aide_onay_hedef: haproxy
+    aide_onay_kaynak: 24-pgbouncer-guncelle

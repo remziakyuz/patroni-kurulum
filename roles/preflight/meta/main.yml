@@ -1,0 +1,17 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+galaxy_info:
+  role_name: preflight
+  author: patroni-kurulum
+  description: Kurulum öncesi fail-fast yapılandırma doğrulaması
+  license: MIT
+  min_ansible_version: "2.16"
+  platforms:
+    - name: EL
+      versions: ["9"]
+  galaxy_tags:
+    - validation
+    - preflight
+    - patroni
+dependencies: []

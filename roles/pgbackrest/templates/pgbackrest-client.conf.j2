@@ -1,0 +1,67 @@
+# /etc/pgbackrest/pgbackrest.conf — PG DÜĞÜMÜ ({{ inventory_hostname }})
+# ansible tarafından yönetilir (pgbackrest rolü) — elle düzenlemeyin.
+# Plan: docs/tr/yedekleme-pgbackrest-plani.md  Kaynak: [K9][K10]
+
+[global]
+# ── repo1: Adanmış repo host (patroni-backup01) — mTLS ──────────────
+repo1-host={{ pgbackrest_repo_host }}
+repo1-host-type=tls
+repo1-host-port={{ pgbackrest_repo_tls_port }}
+repo1-host-ca-file={{ pgbackrest_tls_dir }}/ca.crt
+repo1-host-cert-file={{ pgbackrest_tls_dir }}/server.crt
+repo1-host-key-file={{ pgbackrest_tls_dir }}/server.key
+{% if pgbackrest_repo2_enabled | bool %}
+
+# ── repo2: MERKEZİ yedekleme sistemi (SEÇENEK 3 — hibrit) ────────────
+# archive-push her iki repoya iter (async; biri düşerse diğeri sürer).
+# repo2 yedeklerini MERKEZİ taraf zamanlar; restore önceliği repo1'dedir
+# (yerel/hızlı). Karşı taraf yapılandırması: teslim paketi README'si.
+repo2-host={{ pgbackrest_repo2_host }}
+repo2-host-type=tls
+repo2-host-port={{ pgbackrest_repo2_tls_port }}
+repo2-host-ca-file={{ pgbackrest_tls_dir }}/ca.crt
+repo2-host-cert-file={{ pgbackrest_tls_dir }}/server.crt
+repo2-host-key-file={{ pgbackrest_tls_dir }}/server.key
+{% endif %}
+
+# Arşiv itiş kipi (ölçümlü karar — kesinti ≤5 sn hedefi):
+# async'in spool dansı (ön süreç ok-dosyası bekler) tekil segmentte ~0,4 sn
+# EK gecikme koyar; doğrudan itiş zst-1 ile 223-246 ms ölçüldü (async+gz
+# 1131 ms). Demote yolundaki final WAL itişi bu yüzden DOĞRUDAN yapılır.
+# NOT: async repo kesintisine koruma SAĞLAMAZ (spool yalnız durum dosyası
+# tutar; repo kapalıysa iki kipte de WAL pg_wal'da birikir) — tek faydası
+# yoğun WAL patlamasında paralellik. Seri doğrudan itiş ~68 MB/sn karşılar;
+# daha yoğun üretim için pgbackrest_archive_async=true yapın.
+{% if pgbackrest_archive_async | bool %}
+archive-async=y
+spool-path={{ pgbackrest_spool_path }}
+{% endif %}
+process-max={{ pgbackrest_process_max_client }}
+# Arşiv sıkıştırması: gz-6 varsayılanı 16MB segmentte ~0,5 sn CPU yiyordu;
+# zst-1 aynı segmenti ~0,2 sn'de itiyor (repo'da gz/zst karışık durabilir,
+# archive-get ikisini de okur). Yedekler repo host conf'undaki seviyeyi kullanır.
+compress-type={{ pgbackrest_compress_type }}
+compress-level={{ pgbackrest_archive_compress_level }}
+# separate_wal: pg_wal symlink'i restore'da korunur (delta restore/reinit)
+link-all={{ pgbackrest_link_all }}
+
+log-level-console=info
+log-level-file=detail
+log-path=/var/log/pgbackrest
+
+# ── TLS server: repo host'un backup-standby/check erişimi için ──────
+tls-server-address=*
+tls-server-port={{ pgbackrest_tls_port }}
+tls-server-ca-file={{ pgbackrest_tls_dir }}/ca.crt
+tls-server-cert-file={{ pgbackrest_tls_dir }}/server.crt
+tls-server-key-file={{ pgbackrest_tls_dir }}/server.key
+tls-server-auth={{ pgbackrest_repo_host_cn }}={{ pgbackrest_stanza }}
+{% if pgbackrest_repo2_enabled | bool %}
+# Merkezi sunucu da backup-standby/check için düğüme bağlanabilir
+tls-server-auth={{ pgbackrest_repo2_host_cn }}={{ pgbackrest_stanza }}
+{% endif %}
+
+[{{ pgbackrest_stanza }}]
+pg1-path=/var/lib/pgsql/{{ postgres_version }}/data
+pg1-port=5432
+pg1-socket-path=/var/run/postgresql

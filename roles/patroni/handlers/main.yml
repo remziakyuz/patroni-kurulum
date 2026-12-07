@@ -1,0 +1,20 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+- name: reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+# ENTERPRISE DAVRANIŞ: patroni.yml değişikliği artık
+# RESTART DEĞİL RELOAD tetikler:
+#   - Patroni SIGHUP ile patroni.yml'i yeniden okur ve uygular
+#     (PostgreSQL'e dokunmaz, FAILOVER OLMAZ).
+#   - Restart gerektiren PostgreSQL parametreleri Patroni tarafından
+#     "pending restart" olarak işaretlenir → operatör bakım penceresinde
+#     'patronictl restart' ile uygular (bkz. 08-backup.yml'deki desen).
+# 'try-reload-or-restart': servis çalışmıyorsa NO-OP (ilk kurulumda
+# başlatma 'Patroni başlat ve etkinleştir' görevine bırakılır) — eski
+# 'failed_when: false' maskesi kaldırıldı; gerçek hatalar gizlenmez.
+- name: reload patroni
+  ansible.builtin.command: systemctl try-reload-or-restart patroni
+  changed_when: true

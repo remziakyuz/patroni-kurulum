@@ -1,0 +1,5 @@
+# {{ ansible_managed }}
+# chk_haproxy vrrp_script'inin HAProxy stats kimliği (curl -K). 0600 root.
+# Komut satırında 'curl -u kullanıcı:parola' HER 2 SANİYEDE süreç argv'sine
+# düşüyordu → ps ile okunabiliyordu.
+user = "{{ haproxy_stats_user }}:{{ haproxy_stats_pass | replace('\\', '\\\\') | replace('"', '\\"') }}"

@@ -1,0 +1,27 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  05-db-test.yml — pgbench HAProxy PostgreSQL DB Testi
+#  Sürüm  : v1.0  (patroni-kurulum — enterprise)
+#
+#  Çalıştırma:
+#    ansible-playbook -i inventory/infra.yml 05-db-test.yml
+#
+#  Seçenekler:
+#    -e db_test_scale=200        → ~scale×16 MB veri (200 → ~280MB)
+#    -e db_test_duration=60      → test süresi (saniye)
+#    -e db_test_clients=10       → eş zamanlı bağlantı
+#    -e db_test_cleanup=true     → test sonrası DB sil
+#
+#  Akış:
+#    patroni01 → haproxy VIP:5432 → master  (yazma testi)
+#    patroni01 → haproxy VIP:5433 → replica (okuma testi)
+# =====================================================================
+
+- name: "pgbench — HAProxy DB Testi"
+  hosts: patroni
+  run_once: true
+  gather_facts: true
+  roles:
+    - db_test

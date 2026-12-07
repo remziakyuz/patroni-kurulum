@@ -1,0 +1,26 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  group_vars/haproxy.yml — HAProxy grubu SSH/bağlantı ayarları
+#
+#  Host'a özel ansible_user / ansible_password / keepalived_* değerleri
+#  inventory/haproxy.yml (veya infra.yml) içinde tanımlıdır ve bu
+#  grup değişkenlerini ezer (host vars > group vars).
+# =====================================================================
+ansible_python_interpreter: /usr/bin/python3
+ansible_ssh_common_args: >-
+  -o StrictHostKeyChecking=no
+  -o UserKnownHostsFile=/dev/null
+
+# ── Log yönetimi (logging rolü) — LB düğümü override'ları ────────────
+# HAProxy tcplog bağlantı BAŞINA bir satır üretir: hedef yükte 5000 conn/s
+# ≈ 150k mesaj / 30s pencere → global 50k burst SESSİZCE log düşürürdü.
+# journald tavanı da trafiğe göre büyütülür (dosya logları ayrıca
+# /var/log/haproxy'de logrotate ile döner).
+logging_journald_rate_burst: 200000
+# Tavan alan boyutundan türetilir; sabit
+# 'logging_journald_system_max_use' değişkenini rol OKUMAZ (kullanmayın).
+# LB düğümünde karşılığı: adanmış LV'de zaten %85 pay alınır; alan
+# PAYLAŞIMLI ise mutlak tavan LB trafiği için 4 GiB'e yükseltilir.
+logging_journald_shared_max_mb: 4096

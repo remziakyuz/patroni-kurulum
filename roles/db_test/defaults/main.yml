@@ -1,0 +1,30 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# ── Bağlantı ─────────────────────────────────────────────────────────
+db_test_haproxy_host: "{{ haproxy_vip }}"
+db_test_write_port:   "{{ haproxy_write_port }}"   # 5432 → master
+db_test_read_port:    "{{ haproxy_read_port }}"    # 5433 → replikalar
+# YÜK (pgbench -c N) uygulamanın gerçek yolundan: PgBouncer.
+# Doğrudan 5432/5433 kotası LB başına 10'dur (yönetim/izleme); 15 istemcili
+# pgbench orada 5 bağlantıyı sonsuza dek kuyrukta bekletip asılıyordu.
+# DB oluşturma/silme, init ve gecikme kontrolü tek
+# bağlantıyla doğrudan yolda kalır. DİKKAT: PgBouncer test bitince
+# pgbench_test'e boşta sunucu bağlantılarını 600 sn tutar; yolun doğrudan
+# olması DROP'u kurtarmaz ("being accessed by other users") — bu yüzden
+# DROP ... WITH (FORCE) (PG13+) kullanılır.
+db_test_load_write_port: "{{ pgbouncer_write_port }}"   # 6432 → PgBouncer → master
+db_test_load_read_port:  "{{ pgbouncer_read_port }}"    # 6433 → PgBouncer → replikalar
+db_test_db_user:      postgres
+db_test_db_password:  "{{ super_password }}"
+
+# ── pgbench ──────────────────────────────────────────────────────────
+db_test_db_name:      pgbench_test
+db_test_scale:        100     # scale × 16 MB ≈ toplam boyut; 200 → ~280 MB
+db_test_clients:      15      # eş zamanlı bağlantı
+db_test_threads:      2       # worker thread
+db_test_duration:     90      # test süresi (saniye)
+
+# ── Diğer ────────────────────────────────────────────────────────────
+db_test_cleanup:      false   # true → test sonrası DB sil
+db_test_report_dir:   "{{ proje_rapor_dizin | default(proje_kok ~ '/reports') }}"

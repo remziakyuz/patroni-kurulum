@@ -1,0 +1,281 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# Tek senaryonun ölçümü (14-kesinti-olcumu.yml tarafından include edilir).
+# _olay: switchover | crash | reboot | saat_geri | elle
+#
+# LİDER HER SENARYODA YENİDEN OKUNUR: lider
+# eskiden döngüden ÖNCE bir kez okunuyordu; switchover lideri değiştirince
+# crash ve reboot ESKİ lidere — artık REPLİKA — uygulanıyordu: "düğüm kaybı
+# 0,32 sn", "süreç çökmesi 0,55 sn / 0 hata" ölçümleri replika olaylarıydı.
+# Sonda düğümü DELEGASYONSUZ görevde sabitlenir: delegate_to'lu görevlerde
+# inventory_hostname ÇAĞIRAN düğümdür ve yanlış okunabilir (tuzak T2).
+- name: "[{{ _olay }}] Sonda düğümü"
+  ansible.builtin.set_fact:
+    _sonda_dugum: "{{ inventory_hostname }}"
+
+- name: "[{{ _olay }}] Güncel lider"
+  ansible.builtin.shell: |
+    set -o pipefail
+    patronictl -c /etc/patroni/patroni.yml list -f tsv 2>/dev/null \
+      | awk -F'\t' 'NR>1 && tolower($4) ~ /leader/ {print $2}' | head -1
+  register: _lider
+  changed_when: false
+  delegate_to: "{{ (groups['patroni'] | sort)[0] }}"
+
+# Sonda lider üzerindeyse crash/reboot sondanın kendisini vurur (ölçüm yok).
+- name: "[{{ _olay }}] Lider sonda düğümü DEĞİL"
+  ansible.builtin.assert:
+    that: (_lider.stdout | trim) != _sonda_dugum
+    fail_msg: >-
+      Lider ({{ _lider.stdout | trim }}) sonda düğümüyle aynı — {{ _olay }}
+      ölçümü geçersiz olurdu. Senaryo durduruldu.
+    quiet: true
+# Parola 0600 geçici pgpass'ta: sonda 60+ sn yaşar; eski
+# PGPASSWORD önekli satır o süre boyunca 'sh -c' argümanı olarak ps'te
+# görünüyordu. Kaçış kuralları db_test şablonuyla ortak (pgpass.j2).
+- name: "[{{ _olay }}] Sonda için geçici pgpass"
+  ansible.builtin.tempfile:
+    state: file
+    suffix: .pgpass
+  check_mode: false
+  register: _sonda_pgpass
+
+- name: "[{{ _olay }}] Sonda pgpass içeriği (0600)"
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/../roles/db_test/templates/pgpass.j2"
+    dest: "{{ _sonda_pgpass.path }}"
+    mode: "0600"
+  vars:
+    db_test_db_user: postgres
+    db_test_db_password: "{{ super_password }}"
+  no_log: true
+
+- name: "[{{ _olay }}] Sonda başlat (arka plan, {{ _sure }} sn)"
+  ansible.builtin.shell: |
+    PGPASSFILE={{ _sonda_pgpass.path }} PGUSER=postgres PGDATABASE=postgres \
+      KESINTI_SONDA_CIKTI={{ _sonda_dizin.path }}/logs \
+      bash {{ _sonda_uzak }} {{ haproxy_vip }} {{ pgbouncer_write_port }} {{ _olay }} {{ _sure }}
+  async: "{{ (_sure | int) + 60 }}"
+  poll: 0
+  register: _sonda_job
+  changed_when: false
+  no_log: true
+
+- name: "[{{ _olay }}] Liderin boot_id'si (saat_geri: sıfırlandı mı?)"
+  ansible.builtin.command: cat /proc/sys/kernel/random/boot_id
+  register: _boot_once
+  changed_when: false
+  delegate_to: "{{ _lider.stdout | trim }}"
+  when: _olay == 'saat_geri'
+
+# etcd tarafı (gözlem: sıfırlanan lider dönüp kilidi GERİ alabiliyor;
+# hipotez: etcd raft lideri de aynı düğümdeyse yeni seçimde lease'ler uzar).
+# Adım ÖNCESİ ve SONRASI kaydedilir: raft lideri (endpoint status), leader
+# anahtarının lease kimliği ve kalan TTL (lease timetolive). Salt okunur.
+- name: "[{{ _olay }}] etcd raft lideri ve leader kilidi (önce)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    E="{{ etcd_client_endpoints }}"; T="{{ etcdctl_tls_flags }}"
+    RAFT=$(etcdctl --endpoints="$E" $T endpoint status -w json 2>/dev/null \
+      | python3 -c 'import sys,json; d=json.load(sys.stdin); print(",".join("%s:%s:t%s"%(x["Endpoint"].split("//")[1].split(":")[0], "LIDER" if x["Status"]["header"]["member_id"]==x["Status"]["leader"] else "uye", x["Status"]["raftTerm"]) for x in d))' 2>/dev/null)
+    LEASE=$(etcdctl --endpoints="$E" $T get /service/{{ patroni_scope }}/leader -w json 2>/dev/null \
+      | python3 -c 'import sys,json,base64; d=json.load(sys.stdin); k=d.get("kvs",[{}])[0]; print("%x|%s"%(k.get("lease",0), base64.b64decode(k.get("value","")).decode()))' 2>/dev/null)
+    LID=${LEASE%%|*}; SAHIP=${LEASE#*|}
+    TTL=$(etcdctl --endpoints="$E" $T lease timetolive "$LID" 2>/dev/null | sed -n 's/.*remaining(\([0-9-]*\)s).*/\1/p')
+    echo "raft=${RAFT:-?}|kilit_sahibi=${SAHIP:-?}|lease=${LID:-?}|ttl_kalan=${TTL:-?}"
+  register: _etcd_once
+  changed_when: false
+  failed_when: false
+  delegate_to: "{{ (groups['patroni'] | sort)[0] }}"
+  when: _olay == 'saat_geri'
+
+- name: "[{{ _olay }}] Sonda ısınsın (15 sn)"
+  ansible.builtin.wait_for:
+    timeout: 15
+
+# ELLE OLAY: playbook olay uygulamaz; operatör sonda süresi içinde uygular.
+- name: "[{{ _olay }}] ELLE OLAY - şimdi uygulanabilir"
+  ansible.builtin.debug:
+    msg: >-
+      SONDA KOŞUYOR ({{ _sure }} sn). Güncel lider: {{ _lider.stdout | trim }}; sonda düğümü: {{ _sonda_dugum }}
+      (sonda düğümüne DOKUNMAYIN). Olayı şimdi elle uygulayın.
+  when: _olay == 'elle'
+
+- name: "[{{ _olay }}] Planlı geçiş uygula (switchover)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    patronictl -c /etc/patroni/patroni.yml switchover {{ patroni_scope }} \
+      --leader {{ _lider.stdout | trim }} \
+      --candidate {{ _aday }} --force 2>&1 | tail -3
+  vars:
+    # Aday: ne mevcut lider ne sonda düğümü — sonda asla lider olmasın.
+    _aday: >-
+      {{ groups['patroni'] | reject('equalto', _lider.stdout | trim)
+         | reject('equalto', _sonda_dugum) | sort | first }}
+  register: _switchover
+  changed_when: true
+  delegate_to: "{{ (groups['patroni'] | sort)[0] }}"
+  when: _olay == 'switchover'
+
+- name: "[{{ _olay }}] Lider postmaster'ı kill -9 (süreç çökmesi)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    pid=$(head -1 /var/lib/pgsql/{{ postgres_version }}/data/postmaster.pid 2>/dev/null)
+    # Köşeli parantez hilesi ZORUNLU: desen komutun kendi satırında da
+    # geçtiği için `pgrep -f "bin/postgres"` kendi kabuğunu bulur ve
+    # kill -9 postmaster yerine ONU öldürürdü (postmaster.pid dalı
+    # çalıştığı sürece bu yedek dala düşülmez).
+    [ -n "$pid" ] || pid=$(pgrep -f "[b]in/postgres .*-D" | head -1)
+    [ -n "$pid" ] || { echo "postmaster PID bulunamadi"; exit 1; }
+    kill -9 "$pid" && echo "kill -9 $pid uygulandi"
+  register: _crash
+  changed_when: true
+  delegate_to: "{{ _lider.stdout | trim }}"
+  when: _olay == 'crash'
+
+# DÜĞÜM KAYBI sınıfı: lider düğüm topyekûn yeniden başlatılır. Süreç
+# çökmesinden farkı, etcd üyesinin de gitmesi ve gözcünün devreye
+# girebilmesidir; taban ttl'dir (bu sınıfta 3-5 sn mümkün değildir).
+- name: "[{{ _olay }}] Lider düğümü yeniden başlat (düğüm kaybı)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    systemd-run --on-active=2 --timer-property=AccuracySec=100ms \
+      /usr/sbin/reboot --force >/dev/null 2>&1
+    echo "reboot zamanlandi (2 sn)"
+  register: _reboot
+  changed_when: true
+  delegate_to: "{{ _lider.stdout | trim }}"
+  when: _olay == 'reboot'
+
+# SAAT TATBİKATI: liderde duvar saati X sn GERİ. chrony
+# (makestep 1 -1, maxpoll 2) birkaç sn içinde ileri düzeltir; geri adımın
+# Patroni uykusuna etkisi o ana dek oluşmuştur. Komut tek seferlik; saat
+# düzeltmesi chrony'ye bırakılır (elle geri alma YOK — ikinci adım üretir).
+# Değer 1..60 dışında reddedilir (negatif değer
+# 'date -s "--5 seconds"' ile saati İLERİ alırdı); date -s başarısızsa ya da
+# saat gerçekten geri gitmediyse görev DÜŞER — yoksa "sifirlandi=HAYIR"
+# adım hiç atılmadan raporlanır ve "gözcü sıfırlamadı" diye yanlış okunurdu.
+- name: "[{{ _olay }}] Saat adımı değeri 1..60 sn olmalı"
+  ansible.builtin.assert:
+    that:
+      - (kesinti_saat_adim_sn | default(11) | string) is match('^[0-9]+$')
+      - (kesinti_saat_adim_sn | default(11) | int) >= 1
+      - (kesinti_saat_adim_sn | default(11) | int) <= 60
+    fail_msg: "kesinti_saat_adim_sn={{ kesinti_saat_adim_sn | default(11) }} geçersiz (1..60 tam sayı)"
+    quiet: true
+  when: _olay == 'saat_geri'
+
+- name: "[{{ _olay }}] Liderin saatini {{ kesinti_saat_adim_sn | default(11) }} sn GERİ adımla"
+  ansible.builtin.shell: |
+    set -eu
+    X={{ kesinti_saat_adim_sn | default(11) | int }}
+    once=$(date +%s)
+    date -s "-${X} seconds" >/dev/null
+    sonra=$(date +%s)
+    # Saat en az X-1 sn geri gitmiş olmalı (komut süresi payı 1 sn).
+    if [ "$sonra" -gt $(( once - X + 1 )) ]; then
+      echo "saat adimi ATILAMADI: once=$once sonra=$sonra X=$X" >&2
+      exit 1
+    fi
+    echo "saat adimi uygulandi: $once -> $sonra (X=$X)"
+  register: _saat
+  changed_when: true
+  delegate_to: "{{ _lider.stdout | trim }}"
+  when: _olay == 'saat_geri'
+
+- name: "[{{ _olay }}] Gözcü tepkisini bekle (40 sn)"
+  ansible.builtin.wait_for:
+    timeout: 40
+  when: _olay == 'saat_geri'
+
+- name: "[{{ _olay }}] Eski lider erişilebilir olana dek bekle"
+  ansible.builtin.wait_for_connection:
+    timeout: 300
+  delegate_to: "{{ _lider.stdout | trim }}"
+  when: _olay == 'saat_geri'
+
+- name: "[{{ _olay }}] Eski liderin boot_id'si (sonra)"
+  ansible.builtin.command: cat /proc/sys/kernel/random/boot_id
+  register: _boot_sonra
+  changed_when: false
+  delegate_to: "{{ _lider.stdout | trim }}"
+  when: _olay == 'saat_geri'
+
+- name: "[{{ _olay }}] etcd raft lideri, leader kilidi ve Patroni geçmişi (sonra)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    E="{{ etcd_client_endpoints }}"; T="{{ etcdctl_tls_flags }}"
+    RAFT=$(etcdctl --endpoints="$E" $T endpoint status -w json 2>/dev/null \
+      | python3 -c 'import sys,json; d=json.load(sys.stdin); print(",".join("%s:%s:t%s"%(x["Endpoint"].split("//")[1].split(":")[0], "LIDER" if x["Status"]["header"]["member_id"]==x["Status"]["leader"] else "uye", x["Status"]["raftTerm"]) for x in d))' 2>/dev/null)
+    LEASE=$(etcdctl --endpoints="$E" $T get /service/{{ patroni_scope }}/leader -w json 2>/dev/null \
+      | python3 -c 'import sys,json,base64; d=json.load(sys.stdin); k=d.get("kvs",[{}])[0]; print("%x|%s"%(k.get("lease",0), base64.b64decode(k.get("value","")).decode()))' 2>/dev/null)
+    LID=${LEASE%%|*}; SAHIP=${LEASE#*|}
+    TTL=$(etcdctl --endpoints="$E" $T lease timetolive "$LID" 2>/dev/null | sed -n 's/.*remaining(\([0-9-]*\)s).*/\1/p')
+    GECMIS=$(patronictl -c /etc/patroni/patroni.yml history -f tsv 2>/dev/null | tail -2 | awk -F'\t' '{printf "TL%s@%s(%s) ", $1, $3, $4}')
+    echo "raft=${RAFT:-?}|kilit_sahibi=${SAHIP:-?}|lease=${LID:-?}|ttl_kalan=${TTL:-?}|gecmis=${GECMIS:-?}"
+  register: _etcd_sonra
+  changed_when: false
+  failed_when: false
+  delegate_to: "{{ (groups['patroni'] | sort)[0] }}"
+  when: _olay == 'saat_geri'
+
+- name: "[{{ _olay }}] Yeniden başlatılan düğümün dönüşünü bekle"
+  ansible.builtin.wait_for_connection:
+    delay: 20
+    timeout: 300
+  delegate_to: "{{ _lider.stdout | trim }}"
+  when: _olay == 'reboot'
+
+- name: "[{{ _olay }}] Sonda bitişini bekle"
+  ansible.builtin.async_status:
+    jid: "{{ _sonda_job.ansible_job_id }}"
+  register: _sonda_sonuc
+  # finished 0/1 TAMSAYI döner; ansible 2.19'da int koşullar kaldırılıyor.
+  until: _sonda_sonuc.finished | bool
+  retries: "{{ ((_sure | int) + 60) // 10 }}"
+  delay: 10
+
+- name: "[{{ _olay }}] Sonda pgpass'ını sil"
+  ansible.builtin.file:
+    path: "{{ _sonda_pgpass.path }}"
+    state: absent
+  check_mode: false
+
+- name: "[{{ _olay }}] Ölçüm özeti"
+  ansible.builtin.set_fact:
+    _kesinti_ozet: >-
+      {{ _kesinti_ozet | default([]) + [
+         {'senaryo': _olay,
+          'ozet': (_sonda_sonuc.stdout_lines | default([]) | select('search', 'EN UZUN KESINTI|EN UZUN KESİNTİ|deneme=') | list | join(' | ')),
+          'olay_ciktisi': ((_switchover.stdout | default('')) if _olay == 'switchover'
+                           else ((_crash.stdout | default('')) if _olay == 'crash'
+                                 else ((_reboot.stdout | default('')) if _olay == 'reboot'
+                                       else (('elle olay (operator uyguladi); kosu basindaki lider ' ~ (_lider.stdout | trim)) if _olay == 'elle'
+                                       else ((_saat.stdout | default('')) ~ ' · eski lider '
+                                             ~ (_lider.stdout | trim) ~ ' sifirlandi='
+                                             ~ ('EVET' if (_boot_once.stdout | default('')) != (_boot_sonra.stdout | default(''))
+                                                else 'HAYIR')
+                                             ~ ' · etcd ONCE[' ~ (_etcd_once.stdout | default('?')) ~ ']'
+                                             ~ ' SONRA[' ~ (_etcd_sonra.stdout | default('?')) ~ ']')))))} ] }}
+
+- name: "[{{ _olay }}] Sonuç"
+  ansible.builtin.debug:
+    msg: "{{ (_kesinti_ozet | last).senaryo }}: {{ (_kesinti_ozet | last).ozet | default('ölçüm okunamadı') }}"
+
+- name: "[{{ _olay }}] Küme toparlanmasını bekle (sonraki senaryodan önce)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    for i in $(seq 1 30); do
+      c=$(patronictl -c /etc/patroni/patroni.yml list -f tsv 2>/dev/null \
+          | awk -F'\t' 'NR>1 && ($5=="running" || $5=="streaming")' | wc -l)
+      [ "$c" -ge {{ groups['patroni'] | length }} ] && { echo "kume-hazir"; exit 0; }
+      sleep 5
+    done
+    echo "kume-TOPARLANMADI"
+    exit 1
+  register: _toparlanma
+  changed_when: false
+  delegate_to: "{{ (groups['patroni'] | sort)[0] }}"
+  # elle: kapatılan düğümü operatör açar; toparlanma burada beklenmez.
+  when: _olay != 'elle'

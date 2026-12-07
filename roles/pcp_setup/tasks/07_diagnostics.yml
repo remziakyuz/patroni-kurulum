@@ -1,0 +1,251 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  PCP Kurulum Sonrası Kapsamlı Tanılama
+#  Tüm çıktı: /tmp/pcp-diag-<hostname>.log (uzak sunucuda)
+# =====================================================================
+
+- name: Tanılama log dizini oluştur
+  ansible.builtin.set_fact:
+    _diag_log: "/tmp/pcp-diag-{{ inventory_hostname }}.log"
+
+- name: Tanılama başlığını yaz
+  ansible.builtin.shell: |
+    cat > {{ _diag_log }} << 'DIAGHDR'
+    =====================================================================
+    PCP KURULUM TANILAMASı
+    =====================================================================
+    DIAGHDR
+    echo "Host         : $(hostname -f)" >> {{ _diag_log }}
+    echo "Tarih        : $(date)" >> {{ _diag_log }}
+    echo "Kernel       : $(uname -r)" >> {{ _diag_log }}
+    echo "RHEL sürümü  : $(cat /etc/redhat-release 2>/dev/null || echo '?')" >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+  changed_when: false
+
+# ── 1. pmlogger.service unit dosyası ─────────────────────────────────
+- name: "[DIAG] pmlogger.service unit dosyasını yakala"
+  ansible.builtin.shell: |
+    echo "=====[1] pmlogger.service UNIT DOSYASI=====" >> {{ _diag_log }}
+    systemctl cat pmlogger 2>&1 >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+  changed_when: false
+
+# ── 2. pmlogger rc betiği ─────────────────────────────────────────────
+- name: "[DIAG] pmlogger rc betiğini yakala"
+  ansible.builtin.shell: |
+    set -o pipefail
+    echo "=====[2] /etc/pcp/pmlogger/rc İÇERİĞİ=====" >> {{ _diag_log }}
+    cat /etc/pcp/pmlogger/rc 2>&1 >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+    echo "=====[2b] rc betiğindeki NOTIFY_SOCKET/systemd-notify referansları=====" >> {{ _diag_log }}
+    grep -n -i "notify\|READY\|sd_notify\|systemd.notify\|SYSTEMD" /etc/pcp/pmlogger/rc 2>/dev/null \
+      >> {{ _diag_log }} || echo "  (eşleşme yok)" >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+  changed_when: false
+
+# ── 3. pmlogger systemctl durumu ──────────────────────────────────────
+- name: "[DIAG] pmlogger systemctl durumunu yakala"
+  ansible.builtin.shell: |
+    echo "=====[3] systemctl status pmlogger=====" >> {{ _diag_log }}
+    systemctl status pmlogger --no-pager -l 2>&1 >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+    echo "=====[3b] systemctl show pmlogger (tüm özellikler)=====" >> {{ _diag_log }}
+    systemctl show pmlogger 2>&1 >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+  changed_when: false
+
+# ── 4. journalctl — tam pmlogger geçmişi ─────────────────────────────
+- name: "[DIAG] journalctl pmlogger geçmişini yakala"
+  ansible.builtin.shell: |
+    echo "=====[4] journalctl -u pmlogger (son 200 satır, verbose)=====" >> {{ _diag_log }}
+    journalctl -u pmlogger --no-pager -n 200 --output=short-precise 2>&1 >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+    echo "=====[4b] journalctl -u pmlogger (kernel AVC dahil)=====" >> {{ _diag_log }}
+    journalctl -u pmlogger -k --no-pager -n 50 2>&1 >> {{ _diag_log }} || true
+    echo "" >> {{ _diag_log }}
+  changed_when: false
+
+# ── 5. NOTIFY_SOCKET testi ────────────────────────────────────────────
+# Geçici bir betik dosyasına yaz, çalıştır — YAML çok satırlı \ sorununu önler.
+# NOT: /tmp noexec bağlanır (güvenlik sertleştirmesi) — betik oradan
+# ÇALIŞTIRILAMAZ. Yönetici betikleri /usr/local/sbin altına yazılır.
+- name: "[DIAG] NOTIFY_SOCKET test betiğini oluştur"
+  ansible.builtin.copy:
+    dest: /usr/local/sbin/pcp_notify_test.sh
+    mode: "0755"
+    content: |
+      #!/bin/bash
+      DIAG_LOG="$1"
+      # Soket ve alınan veri mktemp dizininde (tuzak T7): /tmp/<sabit ad>
+      # root betiğinde öngörülebilirdi.
+      W=$(mktemp -d)
+      trap 'rm -rf "$W"' EXIT
+
+      echo "=====[5] sh -x /etc/pcp/pmlogger/rc start-systemd (NOTIFY_SOCKET test)=====" >> "$DIAG_LOG"
+      echo "  NOTIFY_SOCKET=$W/notify.sock" >> "$DIAG_LOG"
+
+      rm -f "$W/notify.sock" "$W/notify.txt"
+
+      # Mevcut pmlogger PID'lerini kaydet — testten sonra sadece YENIleri durdurulacak
+      PIDS_BEFORE=$(pgrep -x pmlogger 2>/dev/null | tr '\n' ' ')
+
+      # nc ile Unix domain soketini dinle
+      if command -v nc >/dev/null 2>&1; then
+        nc -lU "$W/notify.sock" > "$W/notify.txt" 2>/dev/null &
+        NC_PID=$!
+      fi
+
+      # rc betiğini sh -x (debug) modunda çalıştır
+      export NOTIFY_SOCKET="$W/notify.sock"
+      sh -x /etc/pcp/pmlogger/rc start-systemd 2>&1 | head -300 >> "$DIAG_LOG"
+
+      sleep 5
+
+      echo "" >> "$DIAG_LOG"
+      echo "--- NOTIFY_SOCKET'e gelen veri ---" >> "$DIAG_LOG"
+      if [ -n "${NC_PID}" ]; then
+        kill "${NC_PID}" 2>/dev/null || true
+      fi
+      if [ -s "$W/notify.txt" ]; then
+        cat "$W/notify.txt" >> "$DIAG_LOG"
+      else
+        echo "  (soket verisi yok — READY=1 GONDERILMEDI)" >> "$DIAG_LOG"
+      fi
+
+      # Sadece TEST sirasinda baslayan YENI pmlogger'lari durdur.
+      # PIDS_BEFORE'da olan PID'lere dokunulmaz (production pmlogger korunur).
+      for test_pid in $(pgrep -x pmlogger 2>/dev/null); do
+        if ! echo " ${PIDS_BEFORE} " | grep -qw " ${test_pid} "; then
+          kill -9 "$test_pid" 2>/dev/null || true
+        fi
+      done
+      echo "" >> "$DIAG_LOG"
+  changed_when: false
+
+- name: "[DIAG] NOTIFY_SOCKET testini calistir"
+  ansible.builtin.command: /usr/local/sbin/pcp_notify_test.sh {{ _diag_log }}
+  changed_when: false
+  ignore_errors: true
+
+# ── 6. Proses listesi ─────────────────────────────────────────────────
+- name: "[DIAG] PCP proses listesini yakala"
+  ansible.builtin.shell: |
+    set -o pipefail
+    echo "=====[6] PCP İLGİLİ PROSESLER=====" >> {{ _diag_log }}
+    ps auxww | grep -E 'pmlogger|pmcd|pmproxy|rc ' | grep -v grep >> {{ _diag_log }} \
+      || echo "  (hiç PCP prosesi yok)" >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+    echo "=====[6b] PCP cgroup (systemd-cgls)=====" >> {{ _diag_log }}
+    systemd-cgls /system.slice/pmlogger.service 2>&1 >> {{ _diag_log }} || true
+    echo "" >> {{ _diag_log }}
+  changed_when: false
+
+# ── 7. pmlogger konfigürasyon dosyaları ──────────────────────────────
+- name: "[DIAG] pmlogger konfigürasyon dosyalarını yakala"
+  ansible.builtin.shell: |
+    echo "=====[7] /etc/pcp/pmlogger/control=====" >> {{ _diag_log }}
+    cat /etc/pcp/pmlogger/control 2>&1 >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+    echo "=====[7b] /etc/pcp/pmlogger/control.d/=====" >> {{ _diag_log }}
+    ls -la /etc/pcp/pmlogger/control.d/ 2>/dev/null >> {{ _diag_log }}
+    for f in /etc/pcp/pmlogger/control.d/*; do
+      [ -f "$f" ] || continue
+      echo "--- $f ---" >> {{ _diag_log }}
+      cat "$f" >> {{ _diag_log }}
+    done
+    echo "" >> {{ _diag_log }}
+    echo "=====[7c] /etc/pcp/pmlogger/config.patroni-ha (ilk 50 satır)=====" >> {{ _diag_log }}
+    head -50 /etc/pcp/pmlogger/config.patroni-ha 2>/dev/null >> {{ _diag_log }} \
+      || echo "  (dosya yok)" >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+    echo "=====[7d] /etc/sysconfig/pcp=====" >> {{ _diag_log }}
+    cat /etc/sysconfig/pcp 2>&1 >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+  changed_when: false
+
+# ── 8. Dizin durumları ────────────────────────────────────────────────
+- name: "[DIAG] PCP dizin durumlarını yakala"
+  ansible.builtin.shell: |
+    echo "=====[8] /var/lib/pcp/tmp/ SELinux context=====" >> {{ _diag_log }}
+    ls -laZ /var/lib/pcp/tmp/ 2>&1 >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+    echo "=====[8b] /var/lib/pcp/tmp/pmlogger/ içeriği=====" >> {{ _diag_log }}
+    ls -laZ /var/lib/pcp/tmp/pmlogger/ 2>&1 >> {{ _diag_log }} \
+      || echo "  (dizin boş veya yok)" >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+    echo "=====[8c] /var/log/pcp/pmlogger/ içeriği=====" >> {{ _diag_log }}
+    ls -laZ /var/log/pcp/pmlogger/ 2>&1 >> {{ _diag_log }} \
+      || echo "  (dizin yok)" >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+  changed_when: false
+
+# ── 9. SELinux durumu ─────────────────────────────────────────────────
+- name: "[DIAG] SELinux durumunu yakala"
+  ansible.builtin.shell: |
+    echo "=====[9] SELinux DURUMU=====" >> {{ _diag_log }}
+    getenforce >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+    echo "=====[9b] Permissive domain'ler=====" >> {{ _diag_log }}
+    semanage permissive -l 2>/dev/null >> {{ _diag_log }} || echo "  (semanage yok)" >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+    echo "=====[9c] AVC redleri (tüm audit.log — pcp/pmlogger ile ilgili)=====" >> {{ _diag_log }}
+    ausearch -m avc --raw 2>/dev/null | grep -E 'pcp|pmlog|pmcd|init_t' \
+      >> {{ _diag_log }} || echo "  (AVC yok veya ausearch yok)" >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+    echo "=====[9d] Yüklü my-* SELinux modülleri=====" >> {{ _diag_log }}
+    semodule -l 2>/dev/null | grep '^my-' >> {{ _diag_log }} \
+      || echo "  (hiç my-* modülü yok)" >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+  changed_when: false
+  ignore_errors: true
+
+# ── 10. pmcd durumu ───────────────────────────────────────────────────
+- name: "[DIAG] pmcd durumunu yakala"
+  ansible.builtin.shell: |
+    echo "=====[10] pmcd DURUMU=====" >> {{ _diag_log }}
+    systemctl status pmcd --no-pager -l 2>&1 >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+    echo "=====[10b] /etc/pcp/pmcd/pmcd.conf=====" >> {{ _diag_log }}
+    cat /etc/pcp/pmcd/pmcd.conf 2>&1 >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+  changed_when: false
+
+# ── 11. Servis durumları özeti ────────────────────────────────────────
+- name: "[DIAG] Servis durumları özetini yakala"
+  ansible.builtin.shell: |
+    set -o pipefail
+    echo "=====[11] TÜM PCP SERVİS DURUMLARI=====" >> {{ _diag_log }}
+    for svc in pmcd pmlogger pmproxy pmlogger_check; do
+      echo "--- $svc ---" >> {{ _diag_log }}
+      systemctl status $svc --no-pager 2>&1 | head -10 >> {{ _diag_log }}
+    done
+    echo "" >> {{ _diag_log }}
+    echo "=====[11b] systemd StartLimit parametreleri=====" >> {{ _diag_log }}
+    systemctl show pmlogger \
+      --property=StartLimitBurst,StartLimitIntervalSec,RestartSec,TimeoutStartSec,Type,NotifyAccess \
+      2>&1 >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+  changed_when: false
+
+# ── 12. pcp.env ───────────────────────────────────────────────────────
+- name: "[DIAG] pcp.env içeriğini yakala"
+  ansible.builtin.shell: |
+    echo "=====[12] /etc/pcp.env=====" >> {{ _diag_log }}
+    cat /etc/pcp.env 2>&1 >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+    echo "=====[12b] pcp kullanıcısı=====" >> {{ _diag_log }}
+    id pcp 2>&1 >> {{ _diag_log }}
+    echo "" >> {{ _diag_log }}
+  changed_when: false
+
+# ── Log dosyasının konumunu bildir ────────────────────────────────────
+- name: Tanılama log dosyası hazır
+  ansible.builtin.debug:
+    msg: >
+      TANILAMa LOGU: {{ _diag_log }}
+      Bu dosyayı indirmek için:
+        ansible {{ inventory_hostname }} -m fetch -a
+        'src={{ _diag_log }} dest=./pcp-diag/ flat=yes'
+      VEYA: scp root@{{ inventory_hostname }}:{{ _diag_log }} .

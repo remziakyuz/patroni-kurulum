@@ -1,0 +1,230 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  repo_setup — PGDG/EPEL depolarını YALNIZ GEREKİYORSA kur — v1.0
+#
+#  Neden: Satellite kayıtlı sunucularda gerekli paketler (patroni, etcd,
+#  postgresqlNN, watchdog, pgbackrest...) Satellite'ın kendi depolarından
+#  gelir; internetten pgdg-redhat-repo / epel-release kurmak hem gereksiz
+#  hem de kurumsal politikaya aykırıdır. Bu rol 'auto' modda önce mevcut
+#  depoları yoklar (dnf repoquery); paketlerin tümü sağlanabiliyorsa
+#  hiçbir depo kurmaz.
+#
+#  Çağıran rol repo_probe_packages + repo_setup_pgdg/epel/pgdg_extras
+#  değişkenlerini geçirir (bkz. defaults/main.yml).
+# =====================================================================
+
+- name: Depo kurulum modunu belirle
+  ansible.builtin.set_fact:
+    _repo_mode: "{{ setup_repos | default('auto') | string | lower }}"
+
+# --- auto: mevcut depolar gerekli paketleri ÇÖZEBİLİYOR mu? ----------
+# Ad-bazlı repoquery yetmez — paket depoda VAR ama
+# bağımlılığı YOK olabilir (Satellite içerik görünümünde pgbackrest
+# var, libssh2 sağlayan EPEL yok → "nothing provides libssh2" ile kurulum
+# düştü). Yoklama artık dnf çözümleyicisiyle yapılır (--assumeno: hiçbir
+# şey kurmaz); "nothing provides … needed by <paket>" ve "No match for
+# argument: <paket>" satırlarından eksikler çıkarılır. Metadata indirme
+# hataları görünür kalır (stderr bastırılmaz).
+- name: "Mevcut depolarla çözümlenebilirlik kontrolü ({{ repo_probe_packages | join(', ') }})"
+  ansible.builtin.shell: |
+    set -o pipefail
+    dnf install --assumeno --setopt=install_weak_deps=False \
+      {{ repo_probe_packages | join(' ') }} 2>&1 | \
+      grep -E 'nothing provides|No match for argument|Failed to download metadata|Error:' || true
+  register: _repo_probe
+  changed_when: false
+  failed_when: false
+  when:
+    - _repo_mode not in ['true', 'yes', '1', 'false', 'no', '0']   # yalnız auto
+    - repo_probe_packages | length > 0
+
+- name: Eksik / çözümlenemeyen paketleri hesapla (auto)
+  ansible.builtin.set_fact:
+    _repo_missing: >-
+      {{ ((_repo_probe.stdout | default('')
+           | regex_findall('needed by ([A-Za-z0-9_.+-]+?)-[0-9][^ ]* from'))
+          + (_repo_probe.stdout | default('')
+             | regex_findall('No match for argument: ([A-Za-z0-9_.+-]+)')))
+         | unique | list }}
+    _repo_probe_unres: >-
+      {{ _repo_probe.stdout | default('') | regex_findall('nothing provides ([^ ]+) needed by') | unique | list }}
+  when: _repo_probe is not skipped
+
+- name: Depo metadata hatası (yoklama güvenilmez)
+  ansible.builtin.fail:
+    msg: >-
+      dnf metadata indirilemedi — depo yoklaması yapılamıyor:
+      {{ _repo_probe.stdout_lines | select('search', 'Failed to download metadata') | list | join(' | ') }}.
+      Bozuk depoyu düzeltin/devre dışı bırakın (subscription-manager repos --disable
+      veya dnf config-manager --set-disabled), sonra yeniden çalıştırın.
+  when:
+    - _repo_probe is not skipped
+    - "'Failed to download metadata' in (_repo_probe.stdout | default(''))"
+
+# Karar: true → kur; false → kurma; auto → yalnız eksik paket varsa kur.
+# auto + boş probe listesi = ölçüt yok → güvenli taraf (kur).
+- name: Depo kurulum kararı
+  ansible.builtin.set_fact:
+    _repo_install: >-
+      {{ true if _repo_mode in ['true', 'yes', '1']
+         else (false if _repo_mode in ['false', 'no', '0']
+               else (_repo_missing | default(['?']) | length > 0)) }}
+
+- name: Depo kurulum kararı — özet
+  ansible.builtin.debug:
+    msg: >-
+      setup_repos={{ _repo_mode }} →
+      {{ 'depolar KURULACAK' if _repo_install | bool else 'mevcut depolar yeterli — depo kurulumu ATLANIYOR' }}
+      {%- if _repo_missing is defined and _repo_missing | length > 0 %}
+      (mevcut depolarla çözümlenemeyen: {{ _repo_missing | join(', ') }}
+      {%- if _repo_probe_unres | default([]) | length > 0 %} — eksik bağımlılık: {{ _repo_probe_unres | join(', ') }}{% endif %})
+      {%- endif %}
+
+# --- Satellite yeterliyken harici depo artıklarını kaldır ------------
+# Önceki bir koşunun internetten kurduğu pgdg-redhat-repo
+# Satellite'takinden YENİ sürümler sunup (etcd 3.7, pgbackrest 2.59.1)
+# preflight ana-sürüm kapısını düşürdü ve repo-host/istemci pgbackrest
+# sürüm uyuşmazlığı üretti. Karar "mevcut depolar yeterli" + düğüm
+# Satellite kayıtlıysa harici depo RPM'leri kaldırılır → tek kaynak
+# Satellite, sürüm kayması yok. (Satellite kaydı yoksa dokunulmaz:
+# yeterliliği harici depolar sağlıyor olabilir.)
+- name: Satellite kaydı var mı? (harici depo temizliği kararı)
+  ansible.builtin.command: subscription-manager identity
+  register: _rhsm_ident
+  changed_when: false
+  failed_when: false
+  when:
+    - _repo_mode not in ['true', 'yes', '1', 'false', 'no', '0']
+    - not (_repo_install | bool)
+    - repo_setup_prune_external | bool
+
+- name: "Satellite yeterli → harici depo RPM'lerini kaldır (sürüm kayması önlemi)"
+  ansible.builtin.dnf:
+    name:
+      - pgdg-redhat-repo
+      - epel-release
+    state: absent
+  when:
+    - _rhsm_ident is not skipped
+    - _rhsm_ident.rc == 0
+
+# --- Kurulum (yalnız karar 'kur' ise) --------------------------------
+- name: PGDG + EPEL depolarını kur
+  when: _repo_install | bool
+  block:
+
+    # -- PGDG ---------------------------------------------------------
+    # rpm -q ile önce kurulu mu bakılır: URL'den state=present her koşuda
+    # indirme gerektirir; kuruluysa ağa hiç çıkılmaz (idempotent + hızlı).
+    - name: pgdg-redhat-repo kurulu mu?
+      ansible.builtin.command: rpm -q pgdg-redhat-repo
+      register: _pgdg_rpm
+      changed_when: false
+      failed_when: false
+      when: repo_setup_pgdg | bool
+
+    - name: "PGDG deposu kur (EL-9-{{ vm_arch }})"
+      ansible.builtin.dnf:
+        name: "https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-{{ vm_arch }}/pgdg-redhat-repo-latest.noarch.rpm"
+        state: present
+        disable_gpg_check: true   # repo RPM kendi GPG anahtarını içerir; sonraki paketler imzalı
+      when:
+        - repo_setup_pgdg | bool
+        - _pgdg_rpm.rc != 0
+
+    - name: pgdg-rhel9-extras deposunu etkinleştir (patroni + etcd)
+      ansible.builtin.command: dnf config-manager --set-enabled pgdg-rhel9-extras
+      changed_when: false
+      failed_when: false
+      when:
+        - repo_setup_pgdg | bool
+        - repo_setup_pgdg_extras | bool
+
+    # -- EPEL (+ CRB) -------------------------------------------------
+    - name: "[x86_64] CodeReady Builder (CRB) etkinleştir — RHEL abonelikli"
+      community.general.rhsm_repository:
+        name: "codeready-builder-for-rhel-9-x86_64-rpms"
+        state: enabled
+      when:
+        - repo_setup_epel | bool
+        - vm_arch == 'x86_64'
+      failed_when: false
+      register: _crb_rhsm
+
+    - name: "[x86_64] CRB etkinleştir — AlmaLinux / Rocky Linux"
+      ansible.builtin.command: dnf config-manager --set-enabled crb
+      changed_when: false
+      failed_when: false
+      when:
+        - repo_setup_epel | bool
+        - vm_arch == 'x86_64'
+        - _crb_rhsm is failed or _crb_rhsm is skipped
+
+    # -- Satellite'ta tanımlı ama KAPALI EPEL -------------------------
+    # example.com: içerik görünümü EPEL'i sunuyordu ama düğümlerde depo
+    # etkin değildi → libssh2 çözümlenemedi. İnternete çıkmadan ÖNCE
+    # RHSM'deki epel depoları etkinleştirilir ve çözümlenebilirlik yeniden
+    # yoklanır; yeterliyse harici epel-release kurulmaz (kurumsal politika).
+    - name: RHSM/Satellite'ta tanımlı EPEL depolarını bul
+      ansible.builtin.shell: |
+        set -o pipefail
+        subscription-manager repos --list 2>/dev/null | awk '/^Repo ID:/{print $3}' | grep -i epel || true
+      register: _rhsm_epel
+      changed_when: false
+      failed_when: false
+      when: repo_setup_epel | bool
+
+    - name: "Satellite EPEL depolarını etkinleştir"
+      community.general.rhsm_repository:
+        name: "{{ _rhsm_epel.stdout_lines }}"
+        state: enabled
+      when:
+        - repo_setup_epel | bool
+        - _rhsm_epel.stdout_lines | default([]) | length > 0
+
+    - name: Satellite EPEL sonrası çözümlenebilirlik (yeniden yoklama)
+      ansible.builtin.shell: |
+        set -o pipefail
+        dnf install --assumeno --setopt=install_weak_deps=False \
+          {{ repo_probe_packages | join(' ') }} 2>&1 | \
+          grep -E 'nothing provides|No match for argument' || true
+      register: _repo_reprobe
+      changed_when: false
+      failed_when: false
+      when:
+        - repo_setup_epel | bool
+        - _rhsm_epel.stdout_lines | default([]) | length > 0
+        - repo_probe_packages | length > 0
+
+    - name: Satellite EPEL yeterli — harici EPEL kurulmayacak
+      ansible.builtin.debug:
+        msg: "RHSM EPEL etkinleştirildi, tüm paketler çözümleniyor → internetten epel-release KURULMAZ"
+      when:
+        - _repo_reprobe is not skipped
+        - _repo_reprobe.stdout | default('') | length == 0
+
+    - name: epel-release kurulu mu?
+      ansible.builtin.command: "rpm -q {{ 'epel-release' if vm_arch == 'x86_64' else 'oracle-epel-release-el9' }}"
+      register: _epel_rpm
+      changed_when: false
+      failed_when: false
+      when: repo_setup_epel | bool
+
+    # HATA MASKELENMEZ: sessiz başarısızlık ileride
+    # libssh2/watchdog benzeri "paket yok" hatası olarak patlar. Bu depo
+    # gerçekten gerekli olduğu için (auto yoklaması eksik paket buldu ya
+    # da true zorlandı) kurulamaması NET bir hatadır. Satellite ortamında
+    # buraya hiç girilmez (auto → atlanır) ya da setup_repos=false verin.
+    - name: "EPEL deposu kur ({{ vm_arch }})"
+      ansible.builtin.dnf:
+        name: >-
+          {{ 'https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm'
+             if vm_arch == 'x86_64' else 'oracle-epel-release-el9' }}
+        state: present
+        disable_gpg_check: true   # bootstrap rpm anahtarı paketin içinde gelir
+      when:
+        - repo_setup_epel | bool
+        - _epel_rpm.rc != 0
+        - _repo_reprobe is skipped or (_repo_reprobe.stdout | default('') | length > 0)

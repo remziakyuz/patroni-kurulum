@@ -1,0 +1,218 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  19-kontrollu-yama.yml — Çalışan kümede KONTROLLÜ OS güvenlik yaması
+#
+#  Sıralı (düğüm düğüm) yama prosedürünün otomasyonu. Bekleyen
+#  güvenlik yamaları bununla kapatılır.
+#
+#  KURAL: aynı anda TEK düğüm (serial: 1); etcd çoğunluğu ve Patroni
+#  çoğunluğu her an korunur. Sıra:
+#    1) yedek sunucusu       (arşiv itişi kısa süre kuyrukta bekler)
+#    2) yük dengeleyiciler   (VIP SAHİBİ EN SON — VIP bir kez taşınır)
+#    3) DB düğümleri         (replikalar önce, LİDER EN SON; lider her
+#                             adımda YENİDEN okunur)
+#  Lider sırası gelince önce planlı switchover (≈5 sn yazma kesintisi),
+#  sonra yama. Düğüm yeniden başlarsa: SSH → servisler → küme sağlığı
+#  (üye streaming + gecikme ≤ eşik, BEKLENEN TÜM üyeler listede, etcd
+#  3/3) beklenmeden sonrakine GEÇİLMEZ. Kapı kabukları `set -eo pipefail`
+#  ile koşar: set -e olmadan yalnız SON komutun (etcd) çıkış kodu sayılıyor,
+#  Patroni koşulları etkisiz kalıyordu (tuzak T8).
+#
+#  Yalnız `--security` yamaları uygulanır; kritik bileşenlerin serisi
+#  (expected_pkg_major_versions) yamadan sonra teyit edilir; çekirdek
+#  komut satırının korunduğu doğrulanır.
+#
+#  Bileşen (yığın) paketleri DIŞLANIR (vars.yml yama_yigin_haric):
+#  Patroni + Python 3.12, PostgreSQL, pgaudit, etcd, pgBackRest, HAProxy,
+#  keepalived, PgBouncer. Onların yaması ayrı bileşen güncellemesiyle,
+#  grup grup yapılır (ADMIN-HANDBOOK 17.2 / 17.4); özet "yığına kalan"
+#  sayısını gösterir. `needs-restarting -s` (smaps okur) varsayılan
+#  kapalıdır ve DB düğümünde koşmaz (yama_servis_taramasi).
+#
+#  Kullanım (bakım zaman diliminde):
+#    ansible-playbook playbooks/19-kontrollu-yama.yml -e yama_onay=EVET
+#    ... --limit 'localhost,backup'        # yalnız yedek sunucusu
+#  Sonra: bekleyen güvenlik yaması kalmadığı doğrulanır
+#  (dnf updateinfo list security).
+# =====================================================================
+
+- name: Yama onayı
+  hosts: localhost
+  gather_facts: false
+  tags: [always]
+  tasks:
+    - name: Onay kapısı
+      ansible.builtin.assert:
+        that: (yama_onay | default('HAYIR') | string | upper) == 'EVET'
+        fail_msg: >-
+          Kontrollü yama düğümleri yeniden başlatır ve lider devrinde kısa
+          yazma kesintisi üretir. Bakım zaman diliminde açık onayla çalıştırın:
+          -e yama_onay=EVET
+        quiet: true
+
+# ── 1) Yedek sunucusu ─────────────────────────────────────────────────
+- name: Yedek sunucusu — kontrollü yama
+  hosts: backup
+  serial: 1
+  gather_facts: false
+  tags: [yama_backup]
+  tasks:
+    # Ortak yedek sunucusu: başka kümelere de hizmet veriyorsa
+    # yeniden başlatılmaz. pgbackrest paketi her durumda yamadan dışlanır
+    # (yama_yigin_haric): istemci ile depo aynı sürümü ister.
+    - name: Ortak yedek sunucusu kapısı
+      ansible.builtin.include_tasks: tasks/yedek-sunucu-kapi.yml
+
+    - name: Düğüm yaması
+      ansible.builtin.import_tasks: tasks/19-yama-dugum.yml
+      vars:
+        _yama_reboot_yok: "{{ _yedek_kapi_reboot_yok | default(false) | bool }}"
+        _yama_reboot_neden: "{{ _yedek_kapi_neden | default('') }}"
+
+    # Yeni düzende küme başına örnek; eski düzende tek birim
+    - name: pgBackRest TLS sunucusu çalışıyor
+      ansible.builtin.shell: |
+        systemctl is-active --quiet pgbackrest-tls-server@{{ pgbackrest_stanza }}.service \
+          || systemctl is-active --quiet pgbackrest-tls-server.service
+      register: _yb_svc
+      check_mode: false   # salt okunur yoklama (--check'te de koşar)
+      retries: 15
+      delay: 4
+      until: _yb_svc.rc == 0
+      changed_when: false
+
+# ── 2) Yük dengeleyiciler (VIP sahibi en son) ─────────────────────────
+- name: Yük dengeleyici sırası (VIP sahibi en son)
+  hosts: haproxy
+  gather_facts: false
+  tags: [yama_lb]
+  tasks:
+    - name: VIP bu düğümde mi
+      ansible.builtin.shell: |
+        set -o pipefail
+        ip -o addr show | grep -c ' {{ haproxy_vip }}/' || true
+      register: _yl_vip
+      check_mode: false   # salt okunur yoklama (--check'te de koşar)
+      changed_when: false
+
+    - name: Sıralı dinamik grup
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: yama_lb_sirali
+      loop: >-
+        {{ (ansible_play_hosts | map('extract', hostvars) | selectattr('_yl_vip.stdout', 'equalto', '0')
+            | map(attribute='inventory_hostname') | list)
+           + (ansible_play_hosts | map('extract', hostvars) | rejectattr('_yl_vip.stdout', 'equalto', '0')
+            | map(attribute='inventory_hostname') | list) }}
+      run_once: true
+      changed_when: false
+
+- name: Yük dengeleyiciler — kontrollü yama
+  hosts: yama_lb_sirali
+  serial: 1
+  gather_facts: false
+  tags: [yama_lb]
+  tasks:
+    # VIP sahibi yeniden başlamadan önce VIP'i devralacak eş SAĞLIKLI
+    # olmalı (ortak kapı — 03-security AŞAMA 3 de kullanır).
+    - name: Eş LB hazır kapısı
+      ansible.builtin.import_tasks: tasks/kume-lb-es-hazir.yml
+
+    - name: Düğüm yaması
+      ansible.builtin.import_tasks: tasks/19-yama-dugum.yml
+
+    - name: LB son kapısı
+      ansible.builtin.import_tasks: tasks/kume-lb-son-kapi.yml
+
+# ── 3) DB düğümleri (replikalar önce, lider en son) ───────────────────
+- name: DB düğüm sırası (replikalar önce, lider en son)
+  hosts: patroni
+  gather_facts: false
+  tags: [yama_db]
+  tasks:
+    - name: Mevcut roller
+      ansible.builtin.shell: |
+        set -o pipefail
+        patronictl -c /etc/patroni/patroni.yml list -f json | python3 -c '
+        import json, sys
+        d = json.load(sys.stdin)
+        print(json.dumps({m["Member"]: m.get("Role", "?") for m in d}))'
+      register: _yd_roller
+      check_mode: false   # salt okunur yoklama (--check'te de koşar)
+      run_once: true
+      changed_when: false
+
+    - name: Sıralı dinamik grup
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: yama_db_sirali
+      loop: >-
+        {{ (ansible_play_hosts | reject('in', _lider) | list) + (ansible_play_hosts | select('in', _lider) | list) }}
+      vars:
+        _lider: >-
+          {{ (_yd_roller.stdout | from_json) | dict2items
+             | selectattr('value', 'equalto', 'Leader') | map(attribute='key') | list }}
+      run_once: true
+      changed_when: false
+
+- name: DB düğümleri — kontrollü yama
+  hosts: yama_db_sirali
+  serial: 1
+  gather_facts: false
+  tags: [yama_db]
+  vars:
+    kume_lag_esik_mb: 16
+  tasks:
+    # Küme sağlığı bu düğüme dokunmadan ÖNCE (ortak kapı).
+    - name: Küme ön kapısı
+      ansible.builtin.import_tasks: tasks/kume-db-on-kapi.yml
+
+    # Yapılacak iş yoksa (yama yok, reboot gerekmiyor) lider DEVREDİLMEZ:
+    # tekrar koşu kesinti üretmemeli (idempotency).
+    # Sayım, uygulamayla AYNI dışlamayla yapılır: yalnız yığın
+    # paketinin yaması bekliyorsa lider boşuna devredilmez.
+    - name: Bu düğümde iş var mı (bekleyen yama / reboot gereksinimi)
+      ansible.builtin.shell: |
+        set -eo pipefail
+        set -f   # desenler kabukta dosya adına genişlemesin
+        EX=(); for p in $YAMA_HARIC; do EX+=("--exclude=$p"); done
+        Y=$(timeout 180 dnf -q updateinfo list security "${EX[@]}" | { grep -c '/' || true; })
+        R=0; needs-restarting -r >/dev/null 2>&1 || R=$?
+        echo "$Y $R"
+      environment:
+        YAMA_HARIC: "{{ yama_yigin_haric | default([]) | join(' ') }}"
+      register: _yd_is
+      check_mode: false   # salt okunur yoklama (--check'te de koşar)
+      changed_when: false
+
+    - name: Lider devri (yalnız düğümde iş varsa)
+      ansible.builtin.import_tasks: tasks/kume-db-lider-devret.yml
+      when: (_yd_is.stdout.split()[0] | int) > 0 or (_yd_is.stdout.split()[1] | int) == 1
+
+    - name: Durdurma öncesi CHECKPOINT (yalnız düğümde iş varsa)
+      ansible.builtin.import_tasks: tasks/kume-db-checkpoint.yml
+      when: (_yd_is.stdout.split()[0] | int) > 0 or (_yd_is.stdout.split()[1] | int) == 1
+
+    # pgbackrest ve diğer yığın paketleri yama_yigin_haric ile dışlanır;
+    # düğüm tek başına yükselirse sürüm uyuşmaz ve arşiv durur.
+    # Sürüm bileşen güncellemesinde birlikte yükseltilir.
+    - name: Düğüm yaması
+      ansible.builtin.import_tasks: tasks/19-yama-dugum.yml
+
+    - name: Küme son kapısı
+      ansible.builtin.import_tasks: tasks/kume-db-son-kapi.yml
+
+# ── 4) Özet ───────────────────────────────────────────────────────────
+- name: Yama özeti
+  hosts: localhost
+  gather_facts: false
+  tags: [always]
+  tasks:
+    - name: Düğüm bazında sonuç
+      ansible.builtin.debug:
+        msg: >-
+          {{ ((groups['backup'] | default([])) + (groups['haproxy'] | default([])) + (groups['patroni'] | default([])))
+             | map('extract', hostvars) | selectattr('_yama_ozet', 'defined')
+             | map(attribute='_yama_ozet') | list }}

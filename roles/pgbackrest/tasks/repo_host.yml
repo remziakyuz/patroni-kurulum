@@ -1,0 +1,479 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  pgBackRest REPO HOST kurulumu (backup grubu)
+# =====================================================================
+
+# ── Ön kontrol: repo diski AYRI dosya sisteminde mount olmalı ────────
+# Repo OS diskinde büyürse kök dolar; ayrı disk şarttır
+# (docs/tr/yedekleme-pgbackrest-plani.md §4).
+# Eski assert kök LV ADI ('rhel-root') arıyordu — Alma/Rocky'de
+# LV adı farklı olduğundan sessizce delinir, repo OS diskine kurulurdu.
+# Gerçek test: dizinin bağlı olduğu mount NOKTASI kök ('/') olmamalı.
+# ── Repo diski otomatik hazırlık (storage rolüyle aynı mount-guard) ──
+# Taze kurulumda repo diski ham kalır; elle hazırlık
+# (docs/tr/yedekleme-pgbackrest-plani.md §4: vg_backup/lv_repo + XFS) role
+# alındı. Mount zaten varsa HİÇ dokunulmaz;
+# mount yok + pgbackrest_repo_disk tanımlı + disk mevcutsa LVM+XFS kurulur.
+- name: Repo mount durumu
+  ansible.builtin.command: findmnt -n {{ pgbackrest_repo_path }}
+  register: _pgb_premnt
+  changed_when: false
+  failed_when: false
+  check_mode: false   # salt okunur yoklama (--check'te de koşar)
+
+- name: Repo diski var mı? ({{ pgbackrest_repo_disk | default('tanımsız') }})
+  ansible.builtin.stat:
+    path: "{{ pgbackrest_repo_disk }}"
+  register: _pgb_disk_stat
+  when:
+    - _pgb_premnt.rc != 0
+    - pgbackrest_repo_disk | default('') | length > 0
+
+- name: Repo diski LVM+XFS kurulumu (vg_backup/lv_repo)
+  when:
+    - _pgb_premnt.rc != 0
+    - pgbackrest_repo_disk | default('') | length > 0
+    - _pgb_disk_stat.stat.exists | default(false)
+  block:
+    - name: VG oluştur (vg_backup)
+      community.general.lvg:
+        vg: vg_backup
+        pvs: "{{ pgbackrest_repo_disk }}"
+        state: present
+
+    - name: LV oluştur (lv_repo)
+      community.general.lvol:
+        vg: vg_backup
+        lv: lv_repo
+        size: 100%FREE
+        state: present
+
+    - name: XFS biçimlendir (lv_repo)
+      community.general.filesystem:
+        fstype: xfs
+        dev: /dev/vg_backup/lv_repo
+
+    - name: "{{ pgbackrest_repo_path }} bağla"
+      ansible.posix.mount:
+        path: "{{ pgbackrest_repo_path }}"
+        src: /dev/vg_backup/lv_repo
+        fstype: xfs
+        opts: noatime,nodiratime
+        state: mounted
+
+- name: Repo dizini ayrı dosya sisteminde mi?
+  ansible.builtin.shell: |
+    set -o pipefail
+    findmnt -n -o TARGET --target {{ pgbackrest_repo_path }} | head -1
+  register: _pgb_repo_mnt
+  changed_when: false
+  check_mode: false   # salt okunur yoklama — --check'te boş kalıp assert'i düşürüyordu
+
+- name: Repo diski doğrulaması
+  ansible.builtin.assert:
+    that:
+      - _pgb_repo_mnt.stdout | trim | length > 0
+      - _pgb_repo_mnt.stdout | trim != '/'
+    fail_msg: >-
+      {{ pgbackrest_repo_path }} ayrı bir dosya sisteminde DEĞİL
+      (bağlı olduğu mount: '{{ _pgb_repo_mnt.stdout | trim }}'). Plan §4: repo
+      için ayrı disk (LVM+XFS) mount edilmeli — repo dolunca OS etkilenmemeli.
+    success_msg: "Repo mount: {{ _pgb_repo_mnt.stdout | trim }} (ayrı fs ✓)"
+
+# ── Paket + kullanıcı ────────────────────────────────────────────────
+# pgbackrest, libssh2'ye bağımlı (EPEL). setup_repos: auto → her ikisi de
+# mevcut depolardan (ör. Satellite) sağlanabiliyorsa harici depo kurulmaz;
+# eksikse repo_setup EPEL+PGDG'yi SERT hata ile kurar (neden:
+# sessiz başarısızlık libssh2 hatası olarak patlıyordu — maskelenmez).
+- name: Depoları gerekiyorsa kur (repo_setup — EPEL + PGDG)
+  ansible.builtin.include_role:
+    name: repo_setup
+  vars:
+    repo_setup_pgdg: true
+    repo_setup_epel: true
+    repo_probe_packages:
+      - pgbackrest
+      - libssh2
+
+- name: pgbackrest paketi
+  ansible.builtin.dnf:
+    name: "{{ (pkg_spec | default({})).pgbackrest | default('pgbackrest') }}"
+    state: present
+
+- name: pgbackrest servis kullanıcısı
+  ansible.builtin.user:
+    name: "{{ pgbackrest_repo_user }}"
+    system: true
+    shell: /sbin/nologin
+    home: "{{ pgbackrest_repo_path }}"
+    create_home: false
+
+- name: Repo ve yapılandırma dizinleri
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ pgbackrest_repo_user }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ pgbackrest_repo_path }}", owner: "{{ pgbackrest_repo_user }}", mode: "0750" }
+    - { path: /etc/pgbackrest, owner: root, mode: "0750" }
+    - { path: "{{ pgbackrest_repo_conf_d }}", owner: root, mode: "0750" }
+    - { path: "{{ pgbackrest_repo_sunucu_dir }}", owner: root, mode: "0750" }
+    - { path: /var/log/pgbackrest, owner: "{{ pgbackrest_repo_user }}", mode: "0750" }
+  loop_control:
+    label: "{{ item.path }}"
+
+# ── Ortak yedek sunucusu: düzen yoklaması ve kapı denetimi ──
+# Bu sunucu birden çok kümeye hizmet verebilir. Her küme YALNIZ kendi
+# <stanza> adlı dosya/birimlerine yazar; eski düzen (tek küme) başka bir
+# kümeye aitse ana dosyasına, birimine ve cron'una dokunulmaz.
+- name: Yedek sunucusu düzen yoklaması
+  ansible.builtin.include_tasks: yokla.yml
+
+- name: Eski düzende tek stanza beklenir
+  ansible.builtin.assert:
+    that: (_pgb_duzen.eski_stanzalar | length) <= 1
+    fail_msg: >-
+      /etc/pgbackrest/pgbackrest.conf eski düzende ve birden çok stanza
+      taşıyor ({{ _pgb_duzen.eski_stanzalar | join(', ') }}): bu proje bunu
+      üretmez, elle düzenlenmiş. Önce elle yeni düzene ayrılmalı.
+    quiet: true
+
+# Aynı stanza adını taşıyan BAŞKA bir küme (ör. patroni_scope'u değiştirmeyi
+# unutan ikinci envanter) birinci kümenin dosyalarını kendi dosyası sanıp ezerdi
+# (eski düzende birimini durdurur, yeni düzende stanza dosyasını yeniden yazar).
+# Sunucuda kayıtlı düğüm adresleri bu envanterin düğümleriyle hiç kesişmiyorsa dur.
+- name: Stanza adı başka bir kümeye ait değil (kimlik denetimi)
+  vars:
+    _bu_kume_ipleri: "{{ groups['patroni'] | map('extract', hostvars, 'node_public_ip') | list }}"
+  ansible.builtin.assert:
+    that: >-
+      (_pgb_duzen.kendi_hostlar | length) == 0
+      or (_pgb_duzen.kendi_hostlar | intersect(_bu_kume_ipleri) | length) > 0
+    fail_msg: >-
+      Yedek sunucusunda '{{ pgbackrest_stanza }}' stanzası BAŞKA düğümlerle
+      kayıtlı ({{ _pgb_duzen.kendi_hostlar | join(', ') }}); bu envanterin
+      düğümleri: {{ _bu_kume_ipleri | join(', ') }}. Büyük olasılıkla
+      patroni_scope değiştirilmedi. Bu kümeye benzersiz bir patroni_scope verin.
+      Küme gerçekten taşındıysa (tüm düğümler yeni adreste) eski stanza
+      dosyasını elle inceleyip kaldırın.
+    quiet: true
+
+- name: Bu kümenin yedek sunucusu kapısı başka bir stanzada değil
+  vars:
+    _diger_kapilar: >-
+      {{ (_pgb_duzen.kapilar | dict2items | rejectattr('key', 'equalto', pgbackrest_stanza)
+          | map(attribute='value') | list)
+         + ([_pgb_duzen.eski_kapi] if (_pgb_eski_baska | bool) else []) }}
+  ansible.builtin.assert:
+    that: (pgbackrest_repo_tls_port | string) not in _diger_kapilar
+    fail_msg: >-
+      pgbackrest_repo_tls_port={{ pgbackrest_repo_tls_port }} bu yedek
+      sunucusunda başka bir stanzanın TLS kapısı (kullanılanlar:
+      {{ _diger_kapilar | join(', ') }}). Bu kümenin envanterinde boş bir kapı
+      verin (ör. 8433) - düğümler ona bağlanır.
+    quiet: true
+
+- name: Kapı başka bir süreç tarafından dinlenmiyor
+  vars:
+    _kendi_kapi: >-
+      {{ (_pgb_duzen.kapilar.get(pgbackrest_stanza, '') == (pgbackrest_repo_tls_port | string))
+         or ((_pgb_eski_kendi | bool) and _pgb_duzen.eski_kapi == (pgbackrest_repo_tls_port | string)) }}
+  ansible.builtin.assert:
+    that: (_kendi_kapi | bool) or ((pgbackrest_repo_tls_port | string) not in _pgb_duzen.dinleyen)
+    fail_msg: >-
+      {{ pgbackrest_repo_tls_port }}/tcp yedek sunucusunda zaten dinleniyor ve
+      bu kümenin TLS sunucusuna ait değil. pgbackrest_repo_tls_port değerini
+      değiştirin.
+    quiet: true
+
+# ── TLS sertifikaları (grup artık mevcut) ────────────────────────────
+# Yedek sunucusunda küme başına dizin: {{ pgbackrest_repo_tls_dir }}
+- name: TLS sertifikaları
+  ansible.builtin.include_tasks: certs.yml
+
+# ── Yapılandırma (küme başına dosyalar) ──────────────────────────────
+- name: "TLS sunucusu yapılandırması ({{ pgbackrest_repo_sunucu_dir }}/{{ pgbackrest_stanza }}.conf)"
+  ansible.builtin.template:
+    src: pgbackrest-sunucu.conf.j2
+    dest: "{{ pgbackrest_repo_sunucu_dir }}/{{ pgbackrest_stanza }}.conf"
+    owner: root
+    group: "{{ pgbackrest_repo_user }}"
+    mode: "0640"
+  notify: restart pgbackrest tls-server
+
+- name: pgbackrest TLS server şablon birimi (küme başına örnek)
+  ansible.builtin.template:
+    src: pgbackrest-tls-server@.service.j2
+    dest: /etc/systemd/system/pgbackrest-tls-server@.service
+    owner: root
+    group: root
+    mode: "0644"
+  register: _pgb_sablon_birim
+  notify: restart pgbackrest tls-server
+
+# Eski düzen BU kümeye aitse: eski birim durdurulur (kapı boşalır), ana dosya
+# ortak içerikle yazılır (eski [stanza] bölümü kalkar: conf.d ile çift tanım
+# olmasın), sonra stanza dosyası yazılır ve örnek aynı kapıda başlar.
+# Arşiv itme bu birkaç saniyede hata alıp yeniden dener (archive_command).
+# Geçiş güvenliği: eski birim durdurulmadan ÖNCE stanza
+# dosyası bir hazırlık dosyasına işlenir. Şablon düşerse (tanımsız değişken
+# vb.) eski düzen hiç bozulmadan durur. Hazırlık dosyası '.conf' ile
+# bitmediği için pgBackRest onu okumaz; geçişin sonunda kaldırılır.
+- name: "Eski düzen geçişi: stanza dosyasını önce hazırlık dosyasına işle"
+  ansible.builtin.template:
+    src: pgbackrest-stanza.conf.j2
+    dest: "{{ pgbackrest_repo_conf_d }}/.{{ pgbackrest_stanza }}.conf.hazir"
+    owner: root
+    group: "{{ pgbackrest_repo_user }}"
+    mode: "0640"
+  no_log: true          # repo1-cipher-pass içerir
+  when: _pgb_eski_kendi | bool
+
+- name: "Eski düzen geçişi: eski TLS sunucusunu durdur (pgbackrest-tls-server)"
+  ansible.builtin.systemd:
+    name: pgbackrest-tls-server.service
+    state: stopped
+    enabled: false
+  failed_when: false
+  when: _pgb_eski_kendi | bool
+
+- name: "Eski düzen geçişi: eski birim dosyasını kaldır"
+  ansible.builtin.file:
+    path: /etc/systemd/system/pgbackrest-tls-server.service
+    state: absent
+  when: _pgb_eski_kendi | bool
+
+- name: Ortak ana dosya (/etc/pgbackrest/pgbackrest.conf - kümeye özgü değer yok)
+  ansible.builtin.template:
+    src: pgbackrest-ortak.conf.j2
+    dest: /etc/pgbackrest/pgbackrest.conf
+    owner: root
+    group: "{{ pgbackrest_repo_user }}"
+    mode: "0640"
+  when: _pgb_duzen.ana in ['yok', 'yeni'] or (_pgb_eski_kendi | bool)
+
+- name: "Eski düzen başka kümeye ait - ana dosya korunuyor (bilgi)"
+  ansible.builtin.debug:
+    msg: >-
+      /etc/pgbackrest/pgbackrest.conf eski düzende ve
+      '{{ _pgb_duzen.eski_stanzalar | join(',') }}' kümesine ait: dokunulmadı.
+      Bu küme yalnız kendi dosyalarını ekledi. O küme kendi 08-backup'ını bu
+      sürümle koşunca yeni düzene geçer.
+  when: _pgb_eski_baska | bool
+
+- name: "Stanza yapılandırması ({{ pgbackrest_repo_conf_d }}/{{ pgbackrest_stanza }}.conf)"
+  ansible.builtin.template:
+    src: pgbackrest-stanza.conf.j2
+    dest: "{{ pgbackrest_repo_conf_d }}/{{ pgbackrest_stanza }}.conf"
+    owner: root
+    group: "{{ pgbackrest_repo_user }}"
+    mode: "0640"
+  no_log: true          # repo1-cipher-pass içerir - --diff/-vv ile sızmasın
+  register: _pgb_stanza_dosyasi
+  notify: restart pgbackrest tls-server
+
+- name: "Eski düzen geçişi: hazırlık dosyasını kaldır"
+  ansible.builtin.file:
+    path: "{{ pgbackrest_repo_conf_d }}/.{{ pgbackrest_stanza }}.conf.hazir"
+    state: absent
+  when: _pgb_eski_kendi | bool
+
+- name: "pgbackrest TLS server etkin ve çalışıyor (@{{ pgbackrest_stanza }})"
+  ansible.builtin.systemd:
+    name: "pgbackrest-tls-server@{{ pgbackrest_stanza }}.service"
+    state: started
+    enabled: true
+    daemon_reload: true
+  # Kuru koşuda birim/dosyalar henüz yazılmamışsa "servis yok" der: atlanır
+  when: not (ansible_check_mode and (_pgb_sablon_birim is changed or _pgb_stanza_dosyasi is changed))
+
+# ── Firewall: bu kümenin kapısı yalnız bu kümenin PG düğümlerinden ────
+- name: "Firewalld: {{ pgbackrest_repo_tls_port }}/tcp yalnız PG düğümlerinden"
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule family="ipv4" source address="{{ item }}/32"
+      port port="{{ pgbackrest_repo_tls_port }}" protocol="tcp" accept
+    permanent: true
+    immediate: true
+    state: enabled
+  loop: "{{ groups['patroni'] | map('extract', hostvars, 'node_public_ip') | list }}"
+
+# ── Zamanlama (cron - pgbackrest kullanıcısı, stanza başına) ─────────
+# Ölçek kuralı: SAAT politikası (pgbackrest_cron_*_hour)
+# korunur; DAKİKA küme+sunucu özetinden sabit [0..59] — yüzlerce kümenin
+# yedeği aynı dakikada ortak depolamaya binmez. Denetim dakikası yedekten
+# bağımsız (+29) seçilir. Ortak yedek sunucusunda her kümenin dakikası kendi
+# küme özetinden gelir; aynı saatte koşan kümeler için tasarım belgesi bölüm 7.
+- name: pgBackRest cron dakikası (sabit kaydırma)
+  ansible.builtin.set_fact:
+    _pgbr_dk: "{{ ((yuk_kume_ozet | int) + (yuk_sunucu_ozet | int)) % 60 }}"
+
+- name: "Cron: haftalık FULL yedek (Pazar, saat {{ pgbackrest_cron_backup_hour }})"
+  ansible.builtin.cron:
+    name: "pgbackrest-full-{{ pgbackrest_stanza }}"
+    user: "{{ pgbackrest_repo_user }}"
+    weekday: "{{ pgbackrest_cron_full_dow }}"
+    hour: "{{ pgbackrest_cron_backup_hour }}"
+    minute: "{{ _pgbr_dk }}"
+    job: "pgbackrest --stanza={{ pgbackrest_stanza }} --type=full backup >> /var/log/pgbackrest/cron-{{ pgbackrest_stanza }}.log 2>&1"
+
+- name: "Cron: günlük DIFF yedek (Pzt-Cmt, saat {{ pgbackrest_cron_backup_hour }})"
+  ansible.builtin.cron:
+    name: "pgbackrest-diff-{{ pgbackrest_stanza }}"
+    user: "{{ pgbackrest_repo_user }}"
+    weekday: "{{ pgbackrest_cron_diff_dow }}"
+    hour: "{{ pgbackrest_cron_backup_hour }}"
+    minute: "{{ _pgbr_dk }}"
+    job: "pgbackrest --stanza={{ pgbackrest_stanza }} --type=diff backup >> /var/log/pgbackrest/cron-{{ pgbackrest_stanza }}.log 2>&1"
+
+- name: "Cron: günlük check (saat {{ pgbackrest_cron_check_hour }})"
+  ansible.builtin.cron:
+    name: "pgbackrest-check-{{ pgbackrest_stanza }}"
+    user: "{{ pgbackrest_repo_user }}"
+    hour: "{{ pgbackrest_cron_check_hour }}"
+    minute: "{{ (_pgbr_dk | int + 29) % 60 }}"
+    job: "pgbackrest --stanza={{ pgbackrest_stanza }} check >> /var/log/pgbackrest/cron-{{ pgbackrest_stanza }}.log 2>&1"
+
+# Eski düzen BU kümeye aitse eski adlı cron satırları kaldırılır (yenileri
+# yukarıda eklendi; aynı yedeğin iki kez koşmaması için)
+- name: "Eski düzen geçişi: eski adlı cron satırları"
+  ansible.builtin.cron:
+    name: "{{ item }}"
+    user: "{{ pgbackrest_repo_user }}"
+    state: absent
+  loop: [pgbackrest-full, pgbackrest-diff, pgbackrest-check]
+  when: _pgb_eski_kendi | bool
+
+# ── Logrotate (cron-*.log + pgbackrest log dosyaları; ortak, aynı içerik) ──
+- name: logrotate — pgbackrest
+  ansible.builtin.copy:
+    dest: /etc/logrotate.d/pgbackrest
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # pgBackRest log rotasyonu — ansible tarafından yönetilir (pgbackrest rolü)
+      /var/log/pgbackrest/*.log {
+          su {{ pgbackrest_repo_user }} {{ pgbackrest_repo_user }}
+          weekly
+          rotate 8
+          maxsize 100M
+          missingok
+          notifempty
+          compress
+          delaycompress
+          copytruncate
+      }
+
+# -- Eski düzen geçişi: tek kümelik durum yazıcısı ve TLS dizini ---------
+# Yalnız eski düzen BU kümeye aitse. Başka kümenin eski düzeni korunur.
+# SIRA ÖNEMLİ: eski birim RuntimeDirectory=pg-yedek-durum taşır;
+# durunca systemd /run/pg-yedek-durum dizinini İÇİNDEKİ yeni örnek alt
+# dizinleriyle birlikte siler. Bu yüzden yeni örneklerden ÖNCE durdurulur.
+- name: "Eski düzen geçişi: pg-yedek-durum.service durdur"
+  ansible.builtin.systemd:
+    name: pg-yedek-durum.service
+    state: stopped
+    enabled: false
+  failed_when: false
+  when: _pgb_eski_kendi | bool
+
+# Eski tek tatbikat kaydı (restore-drill.json, stanza alanı yok) bu kümenindir:
+# stanza adlı dosyaya taşınır (geçerli kayıt stanza adlı dosyadır).
+- name: "Eski düzen geçişi: geri yükleme tatbikatı kaydını stanza adına taşı"
+  ansible.builtin.shell: |
+    set -e
+    E=/etc/pgbackrest/restore-drill.json
+    Y=/etc/pgbackrest/restore-drill-{{ pgbackrest_stanza }}.json
+    [ -f "$E" ] || { echo yok; exit 0; }
+    [ -f "$Y" ] && { echo "yeni kayit zaten var"; exit 0; }
+    python3 - "$E" "$Y" {{ pgbackrest_stanza | quote }} <<'PYEOF'
+    import json, sys
+    d = json.load(open(sys.argv[1]))
+    if d.get("stanza", sys.argv[3]) != sys.argv[3]:
+        print("baska stanza"); sys.exit(0)
+    d["stanza"] = sys.argv[3]
+    open(sys.argv[2], "w").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+    print("tasindi")
+    PYEOF
+    if [ -f "$Y" ]; then rm -f "$E"; fi
+  register: _pgb_tatbikat_tasi
+  changed_when: "'tasindi' in _pgb_tatbikat_tasi.stdout"
+  when: _pgb_eski_kendi | bool
+
+- name: "Eski düzen geçişi: eski birim, betik ve TLS dizini"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/pg-yedek-durum.service
+    - /usr/local/sbin/pg-yedek-durum.sh
+    - /etc/pgbackrest/tls
+  when: _pgb_eski_kendi | bool
+
+# -- Yedek durum yazıcısı (stanza başına) --
+# YÜK: 300 sn'de bir `pgbackrest info` (yalnız bilgi dosyaları ve dizin
+# adları). Ortak yedek sunucusunda küme başına bir örnek. Ayrıntı: şablon başlığı.
+- name: pg-yedek-durum-stanza betiği (ortak, aynı içerik)
+  ansible.builtin.template:
+    src: pg-yedek-durum-stanza.sh.j2
+    dest: /usr/local/sbin/pg-yedek-durum-stanza.sh
+    owner: root
+    group: root
+    mode: "0755"
+  notify: restart pg-yedek-durum
+
+- name: pg-yedek-durum@ şablon birimi (sürekli süreç, depo kullanıcısı)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/pg-yedek-durum@.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # ansible tarafından yönetilir (pgbackrest rolü) - elle düzenlemeyin
+      # Örnek adı = stanza; çıktı /run/pg-yedek-durum/<stanza>/durum
+      [Unit]
+      Description=pgBackRest yedek ve arsiv durum yazicisi - stanza %i (izleme kaynagi)
+      After=network-online.target
+      ConditionPathExists={{ pgbackrest_repo_conf_d }}/%i.conf
+
+      [Service]
+      Type=simple
+      User={{ pgbackrest_repo_user }}
+      Group={{ pgbackrest_repo_user }}
+      RuntimeDirectory=pg-yedek-durum/%i
+      RuntimeDirectoryMode=0755
+      ExecStart=/usr/local/sbin/pg-yedek-durum-stanza.sh %i
+      Restart=on-failure
+      RestartSec=30
+      CPUQuota=10%
+      MemoryMax=128M
+      Nice=10
+
+      [Install]
+      WantedBy=multi-user.target
+  register: _yedek_durum_birim
+  notify: restart pg-yedek-durum
+
+- name: "pg-yedek-durum@{{ pgbackrest_stanza }} etkin ve çalışıyor"
+  ansible.builtin.systemd:
+    name: "pg-yedek-durum@{{ pgbackrest_stanza }}.service"
+    enabled: true
+    state: started
+    daemon_reload: true
+  when:
+    - pgbackrest_yedek_durum_enabled | bool
+    - not (ansible_check_mode and (_yedek_durum_birim is changed or _pgb_stanza_dosyasi is changed))
+
+- name: "pg-yedek-durum@{{ pgbackrest_stanza }} devre dışı (pgbackrest_yedek_durum_enabled=false)"
+  ansible.builtin.systemd:
+    name: "pg-yedek-durum@{{ pgbackrest_stanza }}.service"
+    enabled: false
+    state: stopped
+  # Birim hiç kurulmamışsa (ilk koşuda kapalı) systemd modülü "servis yok" der
+  failed_when: false
+  when: not (pgbackrest_yedek_durum_enabled | bool)

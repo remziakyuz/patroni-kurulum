@@ -1,0 +1,36 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  sysstat TOPLAYICISI — pmlogger aktifse kapatılır
+#  Ölçüm kaynağı PCP'dir; sar geri düşümdür. Dakikalık sysstat-collect.timer her
+#  tetikte yeni bir servis cgroup'u açıp kapatır; kapanan cgroup sayfa
+#  önbelleği geri kazanılana dek ÖLÜ kalır (lab: +21 ölü cgroup / 20 dk;
+#  toplayıcı kapalıyken +1). İki toplayıcı gereksizdir.
+#  Paket KALIR (iostat/sar canlı kullanım — common rolü kurar).
+#  pmlogger aktif DEĞİLSE dokunulmaz (kanıt kaybı olmasın).
+#  sysstat.service 'Also=' ile timer'ı geri getirir → o da kapatılır.
+# =====================================================================
+- name: pmlogger aktif mi (sysstat toplayıcısı kararı)
+  ansible.builtin.command: systemctl is-active pmlogger
+  register: _pcp_pmlogger_aktif
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: sysstat toplayıcısını kapat (paket kalır)
+  ansible.builtin.shell: |
+    set -o pipefail
+    D=0
+    for u in sysstat-collect.timer sysstat-summary.timer sysstat.service sysstat-surekli.service; do
+      systemctl cat "$u" >/dev/null 2>&1 || continue
+      if systemctl is-enabled --quiet "$u" 2>/dev/null || systemctl is-active --quiet "$u" 2>/dev/null; then
+        systemctl disable --now "$u" >/dev/null 2>&1 && D=$((D+1))
+      fi
+    done
+    echo "kapatilan=$D"
+  register: _pcp_sysstat
+  changed_when: "'kapatilan=0' not in _pcp_sysstat.stdout"
+  when:
+    - pcp_sysstat_toplayici_kapat | bool
+    - (_pcp_pmlogger_aktif.stdout | trim) == 'active'

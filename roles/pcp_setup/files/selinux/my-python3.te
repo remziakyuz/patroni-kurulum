@@ -1,0 +1,23 @@
+module my-python3 1.2;
+
+require {
+    type pcp_pmcd_t;
+    type ldconfig_exec_t;
+    type ntop_port_t;
+    type soundd_port_t;
+    type unreserved_port_t;
+    type modules_object_t;
+    type virt_etc_t;
+    class dir search;
+    class file { execute execute_no_trans map open read };
+    class tcp_socket name_connect;
+}
+
+allow pcp_pmcd_t ldconfig_exec_t:file { execute execute_no_trans map open read };
+allow pcp_pmcd_t ntop_port_t:tcp_socket name_connect;
+allow pcp_pmcd_t soundd_port_t:tcp_socket name_connect;
+allow pcp_pmcd_t unreserved_port_t:tcp_socket name_connect;
+allow pcp_pmcd_t virt_etc_t:dir search;
+allow pcp_pmcd_t virt_etc_t:file { open read };
+allow pcp_pmcd_t modules_object_t:dir search;
+

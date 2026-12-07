@@ -1,0 +1,52 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+- name: systemd daemon-reload
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: restart sshd
+  ansible.builtin.service:
+    name: sshd
+    state: restarted
+
+- name: restart auditd
+  # RHEL 9: auditd.service RefuseManualStart/Stop=yes içerir.
+  # systemctl restart çalışmaz; SysV compat "service" komutu gerekir.
+  ansible.builtin.command: service auditd restart
+  become: true
+
+- name: reload auditd rules
+  ansible.builtin.command: augenrules --load
+  changed_when: true
+  # "Old style watch rules are slower" uyarıları stderr'e gider ama
+  # başarılı yükleme rc=0 döndürür. Gerçek hata rc=1 + stderr'de ENOENT.
+  # failed_when: false → hata log'a düşer, playbook durur değil.
+  failed_when: false
+  register: _augenrules_result
+
+- name: augenrules yükleme sonucu
+  ansible.builtin.debug:
+    msg: >-
+      augenrules {{ 'OK' if _augenrules_result.rc == 0 else 'HATA (rc=' + (_augenrules_result.rc | string) + ')' }}
+      {{ _augenrules_result.stderr_lines | select('search', 'Error') | list | join('; ') }}
+
+- name: apply sysctl
+  ansible.builtin.command: sysctl --system
+  changed_when: true
+
+- name: reload firewalld
+  ansible.builtin.service:
+    name: firewalld
+    state: reloaded
+
+- name: restart rsyslog
+  # Önce TÜM yapılandırma denetlenir. Parça doğrulaması
+  # (validate: rsyslogd -N1 -f %s) dosyalar arası hatayı görmez; rsyslog
+  # 8.2510 (RHEL 9.8) aynı modülün ikinci yüklemesini HATA sayar
+  # ("module 'imuxsock' already in this config"). Bozuksa yeniden
+  # başlatılmaz — çalışan rsyslog eski yapılandırmayla kalır (fail-loud).
+  ansible.builtin.shell: |
+    rsyslogd -N1 || { echo "rsyslog yapilandirmasi GECERSIZ — yeniden baslatilmadi. Baska proje parcasi olabilir (/etc/rsyslog.d/49-haproxy.conf vb.): once 03-security.yml (yabanci_iz_temizle) kosun, sonra bu adimi yineleyin."; exit 1; }
+    systemctl restart rsyslog
+  changed_when: true

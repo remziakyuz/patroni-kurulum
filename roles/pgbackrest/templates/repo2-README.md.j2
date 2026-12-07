@@ -1,0 +1,113 @@
+# Merkezi Yedekleme Entegrasyonu — {{ pgbackrest_stanza }} kümesi
+
+> Üreten: patroni-kurulum otomasyonu · Tarih: {{ '%Y-%m-%d %H:%M' | strftime }}
+> Muhatap: **Yedekleme Sorumlusu** · Kaynak küme sahibi: {{ lookup('env', 'USER') }}
+
+Bu paket, `{{ pgbackrest_stanza }}` PostgreSQL {{ postgres_version }} /
+Patroni kümesinin **ikinci yedek kopyasının** (repo2) merkezi pgBackRest
+sunucunuzda tutulması için gereken HER ŞEYİ içerir. Kümenin birinci
+(yerel) repo'su bizim tarafımızda kalır — sizin sunucunuz ek/offsite
+kopyadır; WAL arşivi size **bizim düğümlerimizden** sürekli itilir,
+**yedekleri (full/diff) sizin sunucunuz** kendi zamanlamasıyla alır.
+
+## Paket içeriği
+
+| Dosya | Ne | Nereye |
+|---|---|---|
+| `ca.crt` | Küme iç CA sertifikası (genel) | `/etc/pgbackrest/tls-{{ pgbackrest_stanza }}/ca.crt` (0644) |
+| `{{ pgbackrest_repo2_host_cn }}.crt` | SİZİN sunucunuz için ürettiğimiz sertifika (CN={{ pgbackrest_repo2_host_cn }}, SAN: {{ pgbackrest_repo2_host }}) | aynı dizin (0644) |
+| `{{ pgbackrest_repo2_host_cn }}.key` | Yukarıdakinin ÖZEL ANAHTARI — **GİZLİ** | aynı dizin (0600, pgbackrest süreç kullanıcısı okuyabilmeli) |
+| `pgbackrest-{{ pgbackrest_stanza }}-parcasi.conf` | pgbackrest.conf'unuza eklenecek hazır bölümler | elle birleştirilir |
+| bu README | prosedür | — |
+
+## Ön koşullar (başlamadan doğrulayın)
+
+1. **Sürüm:** `pgbackrest version` ≥ **2.55** (PostgreSQL 18 desteği o
+   sürümde geldi; bizim istemciler 2.58 — repo sunucusu istemcilerden
+   ESKİ olamaz).
+2. **Ağ (çift yön):**
+   - Bizim düğümlerden size: {% for h in groups['patroni'] %}{{ hostvars[h].node_public_ip }}{{ ', ' if not loop.last }}{% endfor %} → {{ pgbackrest_repo2_host }}:{{ pgbackrest_repo2_tls_port }}/tcp (arşiv itme)
+   - Sizden bizim düğümlere: {{ pgbackrest_repo2_host }} → yukarıdaki 3 IP'nin {{ pgbackrest_tls_port }}/tcp portu (backup-standby/check; bizim firewall'da izniniz açıldı)
+3. **Disk:** bu stanza için retention politikanıza göre yer (bizim tavsiye:
+   full=4 → veri boyutunun ~4-6 katı; şu an sıkıştırılmış full ≈ yüz MB'ler,
+   üretimde büyür).
+
+## Kurulum adımları
+
+### 1. Sertifikaları yerleştirin
+
+```bash
+mkdir -p /etc/pgbackrest/tls-{{ pgbackrest_stanza }}
+# paketten kopyalayın, sonra:
+chmod 0644 /etc/pgbackrest/tls-{{ pgbackrest_stanza }}/ca.crt \
+           /etc/pgbackrest/tls-{{ pgbackrest_stanza }}/{{ pgbackrest_repo2_host_cn }}.crt
+chmod 0600 /etc/pgbackrest/tls-{{ pgbackrest_stanza }}/{{ pgbackrest_repo2_host_cn }}.key
+chown <pgbackrest-kullanıcınız>: /etc/pgbackrest/tls-{{ pgbackrest_stanza }}/{{ pgbackrest_repo2_host_cn }}.key
+```
+
+### 2. TLS server — iki seçenekten birini uygulayın
+
+pgBackRest `tls-server-ca-file` **tek CA** kabul eder. Bizim düğümlerimiz
+size **bizim iç CA'mızla** imzalı istemci sertifikalarıyla bağlanacak:
+
+- **Seçenek A — mevcut tls-server'ınız başka CA kullanmıyorsa** (veya bu
+  sunucu TLS'e yeni geçiyorsa): `[global]`'de
+  `tls-server-ca-file=.../tls-{{ pgbackrest_stanza }}/ca.crt`,
+  `tls-server-cert-file/key` olarak paketteki `{{ pgbackrest_repo2_host_cn }}.crt/.key`
+  kullanılabilir (SAN'ı {{ pgbackrest_repo2_host }} içerir — istemcilerimiz
+  IP ile doğrular).
+- **Seçenek B — mevcut tls-server'ınız kurumsal CA ile başka istemcilere
+  hizmet veriyorsa**: bu küme için **ayrı bir `pgbackrest server` instance'ı**
+  çalıştırın (farklı port, ör. 8433; systemd unit kopyası + `--config` ayrı
+  dosya). Bize bildirin — tarafımızda `pgbackrest_repo2_tls_port` o porta
+  çekilir. (Şu anki beklenen port: **{{ pgbackrest_repo2_tls_port }}**.)
+
+### 3. Yapılandırma parçasını birleştirin
+
+`pgbackrest-{{ pgbackrest_stanza }}-parcasi.conf` içindeki iki bölümü
+`/etc/pgbackrest/pgbackrest.conf`'unuza ekleyin (repo yolu/şifreleme/
+retention **sizin global politikanızdır** — dokunmuyoruz; öneri:
+`repoN-retention-full=4`, repo şifrelemesi açık).
+
+### 4. Stanza'yı oluşturun ve doğrulayın
+
+```bash
+sudo -u <pgbackrest-kullanıcınız> pgbackrest --stanza={{ pgbackrest_stanza }} stanza-create
+sudo -u <pgbackrest-kullanıcınız> pgbackrest --stanza={{ pgbackrest_stanza }} check
+# check "archive_mode must be enabled" derse: bizim taraf henüz repo2'yi
+# etkinleştirmemiştir — bize "hazırız" deyin, biz açtıktan sonra tekrarlayın.
+```
+
+### 5. Yedek zamanlaması (sizin cron'unuz)
+
+Bizim yerel yedeklerimiz **Pazar 01:xx full / Pzt-Cmt 01:xx diff** (xx = küme+sunucu özetinden sabit dakika, ölçek kuralı). Ağ/IO
+çakışmaması için sizinkini FARKLI saate koyun (öneri: 03:00):
+
+```bash
+# örnek cron (kullanıcı: pgbackrest süreç kullanıcınız)
+0 3 * * 0   pgbackrest --stanza={{ pgbackrest_stanza }} --type=full backup
+0 3 * * 1-6 pgbackrest --stanza={{ pgbackrest_stanza }} --type=diff backup
+0 7 * * *   pgbackrest --stanza={{ pgbackrest_stanza }} check
+```
+
+## Devreye alma SIRASI (önemli)
+
+1. Siz 1-4 adımlarını tamamlayıp bize **"hazır"** dersiniz.
+2. Biz tarafımızda `pgbackrest_repo2_enabled: true` yapıp otomasyonu
+   koşarız → düğümlerimiz WAL'ı size de itmeye başlar (async — sizin
+   sunucu geçici erişilemezse kümemiz ETKİLENMEZ, kuyruk sizin dönüşünüzde
+   boşalır; yerel repo'ya arşiv kesintisiz sürer).
+3. Siz `check` + ilk `full backup` alırsınız; iki taraf `info` çıktısını
+   karşılaştırır.
+
+## İşletme notları
+
+- **Restore önceliği bizde yereldir** (repo1); sizin kopyanız felaket
+  senaryosu içindir (bizim runbook'ta `--repo=2` ile dönüş adımı var).
+- Sertifika ömrü: {{ tls_cert_validity_days }} gün — yenileme zamanı
+  gelince yeni paket üretilir.
+- Bu entegrasyonu KAPATMAK bizim tarafta tek bayraktır
+  (`pgbackrest_repo2_enabled: false`) — sizin tarafta stanza durur,
+  isterseniz `stanza-delete --repo=<N> --force` ile temizlersiniz.
+- Sorun/iletişim: küme sahibi ekip. Özel anahtar (`.key`) yalnız güvenli
+  kanalla iletilir; e-postaya EKLENMEZ.

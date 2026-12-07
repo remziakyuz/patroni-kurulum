@@ -1,0 +1,67 @@
+#!/bin/bash
+# =====================================================================
+#  etcd-defrag.sh — haftalık sağlık-korumalı defrag
+#  {{ ansible_managed | default('Ansible tarafından yönetilir') }}
+#
+#  Güvenlik kuralları:
+#   1. TÜM endpoint'ler healthy değilse çalışmaz (quorum koruması).
+#   2. Yerel üye RAFT LİDERİ ise atlar (defrag üyeyi bloke
+#      eder; liderde koşarsa küme yazamaz, Patroni lease yenileyemez).
+#   3. Yalnız YEREL endpoint defrag edilir — timer saatleri düğüm-sıralı
+#      olduğundan aynı anda iki üye defrag olmaz.
+#   4. Log hijyeni: normal koşuda tek satır; hata durumunda ayrıntı.
+# =====================================================================
+set -u
+LOGT="etcd-defrag"
+ENDPOINTS="{{ etcd_client_endpoints }}"
+LOCAL_EP="{{ etcd_scheme }}://{{ node_cluster_ip }}:2379"
+TLS_FLAGS="{{ etcdctl_tls_flags }}"
+
+# 1) Küme sağlığı — tüm endpoint'ler healthy olmalı
+if ! etcdctl --endpoints="$ENDPOINTS" $TLS_FLAGS endpoint health \
+     --write-out=json 2>/dev/null | grep -q '"health":true'; then
+  logger -t "$LOGT" "ATLANDI: endpoint health alınamadı — defrag yapılmadı"
+  exit 0
+fi
+# Not: çıktı tek satır JSON — sayaç için grep -o | wc -l (grep -c satır sayar)
+UNHEALTHY=$(etcdctl --endpoints="$ENDPOINTS" $TLS_FLAGS endpoint health \
+  --write-out=json 2>/dev/null | grep -o '"health":false' | wc -l || true)
+if [ "${UNHEALTHY:-0}" -gt 0 ]; then
+  logger -t "$LOGT" "ATLANDI: $UNHEALTHY endpoint sağlıksız — defrag yapılmadı"
+  exit 0
+fi
+
+# 1b) Lider koruması: yerel üye raft lideri ise defrag ATLANIR — defrag
+# işlem boyunca üyeyi bloke eder; lider bloke olursa küme yazamaz.
+# JSON'da boolean alan yok: lider, header.member_id == leader id demektir.
+# Alanlar okunamazsa koruma sessizce devre dışı kalır (eski davranış).
+_STATUS=$(etcdctl --endpoints="$LOCAL_EP" $TLS_FLAGS endpoint status \
+  --write-out=json 2>/dev/null)
+_MEMBER_ID=$(echo "$_STATUS" | grep -o '"member_id":"\{0,1\}[0-9]*' | head -1 | tr -dc '0-9')
+_LEADER_ID=$(echo "$_STATUS" | grep -o '"leader":"\{0,1\}[0-9]*' | head -1 | tr -dc '0-9')
+if [ -n "$_MEMBER_ID" ] && [ -n "$_LEADER_ID" ] && [ "$_MEMBER_ID" = "$_LEADER_ID" ]; then
+  logger -t "$LOGT" "ATLANDI: yerel üye raft lideri — defrag bir sonraki sıralı koşuya kaldı"
+  exit 0
+fi
+
+# 2) Defrag öncesi/sonrası boyut (kanıt)
+BEFORE=$(etcdctl --endpoints="$LOCAL_EP" $TLS_FLAGS endpoint status \
+  --write-out=json 2>/dev/null | grep -o '"dbSize":[0-9]*' | cut -d: -f2)
+
+if ! OUT=$(etcdctl --endpoints="$LOCAL_EP" $TLS_FLAGS defrag \
+     --command-timeout=60s 2>&1); then
+  logger -t "$LOGT" "HATA: defrag başarısız — $OUT"
+  exit 1
+fi
+
+AFTER=$(etcdctl --endpoints="$LOCAL_EP" $TLS_FLAGS endpoint status \
+  --write-out=json 2>/dev/null | grep -o '"dbSize":[0-9]*' | cut -d: -f2)
+logger -t "$LOGT" "OK: yerel endpoint defrag tamam (dbSize ${BEFORE:-?} -> ${AFTER:-?} bayt)"
+
+# 3) NOSPACE alarmı varsa (defrag sonrası) disarm dene ve raporla
+ALARMS=$(etcdctl --endpoints="$ENDPOINTS" $TLS_FLAGS alarm list 2>/dev/null)
+if echo "$ALARMS" | grep -q NOSPACE; then
+  etcdctl --endpoints="$ENDPOINTS" $TLS_FLAGS alarm disarm >/dev/null 2>&1
+  logger -t "$LOGT" "UYARI: NOSPACE alarmı vardı — disarm denendi, kontrol edin: $ALARMS"
+fi
+exit 0

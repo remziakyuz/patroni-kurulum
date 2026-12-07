@@ -1,0 +1,330 @@
+scope: {{ patroni_scope }}
+namespace: /service/
+name: {{ node_name }}
+
+# Heartbeat tekilleştirme: her loop_wait'te tekrarlanan
+# "no action. I am ..., a secondary, and following a leader" satırı yalnızca
+# İÇERİK DEĞİŞTİĞİNDE yazılır (Patroni >= 4.0). Promote/demote/failover gibi
+# durum değişiklikleri farklı mesaj ürettiğinden her zaman loglanır —
+# infra_health'in journal tabanlı failover tespiti etkilenmez.
+log:
+  level: {{ patroni_log_level }}
+  deduplicate_heartbeat_logs: {{ patroni_log_dedup_heartbeat | bool | lower }}
+
+restapi:
+  listen: {{ node_public_ip }}:8008
+  connect_address: {{ node_public_ip }}:8008
+{% if patroni_restapi_auth_enabled | bool %}
+  # Mutasyon endpoint'leri (switchover/restart/reload/config
+  # POST-PATCH-DELETE) Basic auth ister; GET sağlık endpoint'leri auth'suz
+  # kalır → HAProxy health-check ve lag-guard etkilenmez. patronictl bu
+  # kimlik bilgisini aynı dosyadan otomatik okur.
+  authentication:
+    username: {{ patroni_restapi_user }}
+    password: {{ patroni_restapi_password }}
+{% endif %}
+{% if infra_tls_enabled | bool %}
+  # HTTPS + mTLS. verify_client: optional → sağlık (GET /patroni, /health)
+  # sertifikasız çalışır (HAProxy health-check); mutasyon (switchover/restart)
+  # için istemci sertifikası zorunludur.
+  cafile: {{ tls_dir_patroni }}/ca.crt
+  certfile: {{ tls_dir_patroni }}/server.crt
+  keyfile: {{ tls_dir_patroni }}/server.key
+  verify_client: optional
+{% endif %}
+
+etcd3:
+{% if infra_tls_enabled | bool %}
+  protocol: https
+  cacert: {{ tls_dir_patroni }}/ca.crt
+  cert: {{ tls_dir_patroni }}/server.crt
+  key: {{ tls_dir_patroni }}/server.key
+{% endif %}
+  hosts:
+{% for n in nodes %}
+    - {{ n.cluster_ip }}:2379
+{% endfor %}
+{% if infra_tls_enabled | bool %}
+
+# patronictl (bu düğümdeki 'patronictl list' dahil) HTTPS REST'e bağlanırken
+# sunucu sertifikasını CA ile doğrular ve istemci sertifikası sunar
+# (verify_client: optional altında mutasyon komutları da çalışsın).
+ctl:
+  insecure: false
+  cacert: {{ tls_dir_patroni }}/ca.crt
+  certfile: {{ tls_dir_patroni }}/server.crt
+  keyfile: {{ tls_dir_patroni }}/server.key
+{% endif %}
+
+bootstrap:
+  dcs:
+    # ttl ≥ loop_wait + 2×retry_timeout (20/5/5 → 20 ≥ 15 ✓; kesinti ≤5 sn
+    # hedefi, gerekçe/bedel: vars.yml BÖLÜM "Patroni DCS zamanlama")
+    ttl: {{ patroni_ttl }}
+    loop_wait: {{ patroni_loop_wait }}
+    retry_timeout: {{ patroni_retry_timeout }}
+    maximum_lag_on_failover: {{ patroni_maximum_lag_on_failover }}
+    # false=async | quorum/true=RPO-0 (yazma gecikmesi artar) — vars.yml
+    synchronous_mode: {{ patroni_synchronous_mode }}
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        # ── Bağlantı ──────────────────────────────────────────────────
+        max_connections: {{ pg_max_connections }}
+        superuser_reserved_connections: {{ pg_superuser_reserved_connections }}
+
+        # ── Bellek ────────────────────────────────────────────────────
+        shared_buffers: {{ pg_shared_buffers }}
+        huge_pages: {{ pg_huge_pages }}
+        temp_buffers: {{ pg_temp_buffers }}
+        work_mem: {{ pg_work_mem }}
+        maintenance_work_mem: {{ pg_maintenance_work_mem }}
+        effective_cache_size: {{ pg_effective_cache_size }}
+        shared_preload_libraries: {{ pg_shared_preload_libraries }}{{ ',pgaudit' if (pg_pgaudit_enabled | bool) else '' }}
+
+        # ── WAL ve Checkpoint ─────────────────────────────────────────
+        wal_level: {{ pg_wal_level }}
+        wal_buffers: {{ pg_wal_buffers }}
+        wal_compression: {{ pg_wal_compression }}
+        wal_log_hints: "{{ pg_wal_log_hints }}"
+        wal_keep_size: {{ pg_wal_keep_size }}
+        min_wal_size: {{ pg_min_wal_size }}
+        max_wal_size: {{ pg_max_wal_size }}
+        # KRİTİK: slot WAL tavanı — sınırsız (-1) bırakılırsa düşen bir
+        # replica'nın slot'u WAL diskini doldurup PRIMARY'yi durdurur.
+        max_slot_wal_keep_size: {{ pg_max_slot_wal_keep_size }}
+        checkpoint_timeout: {{ pg_checkpoint_timeout }}
+        checkpoint_completion_target: {{ pg_checkpoint_completion_target }}
+        checkpoint_warning: {{ pg_checkpoint_warning }}
+        track_wal_io_timing: "{{ pg_track_wal_io_timing }}"
+
+        # ── Replikasyon ───────────────────────────────────────────────
+        max_wal_senders: {{ pg_max_wal_senders }}
+        max_replication_slots: {{ pg_max_replication_slots }}
+        hot_standby: "{{ pg_hot_standby }}"
+        hot_standby_feedback: "{{ pg_hot_standby_feedback }}"
+        wal_receiver_status_interval: {{ pg_wal_receiver_status_interval }}
+        max_standby_streaming_delay: {{ pg_max_standby_streaming_delay }}
+        recovery_prefetch: "{{ pg_recovery_prefetch }}"
+
+        # ── Sorgu Planlayıcı ──────────────────────────────────────────
+        random_page_cost: {{ pg_random_page_cost }}
+        effective_io_concurrency: {{ pg_effective_io_concurrency }}
+        maintenance_io_concurrency: {{ pg_maintenance_io_concurrency }}
+        default_statistics_target: {{ pg_default_statistics_target }}
+        enable_partitionwise_join: "{{ pg_enable_partitionwise_join }}"
+        enable_partitionwise_aggregate: "{{ pg_enable_partitionwise_aggregate }}"
+
+        # ── Paralel Sorgu ─────────────────────────────────────────────
+        max_worker_processes: {{ pg_max_worker_processes }}
+        max_parallel_workers: {{ pg_max_parallel_workers }}
+        max_parallel_workers_per_gather: {{ pg_max_parallel_workers_per_gather }}
+        max_parallel_maintenance_workers: {{ pg_max_parallel_maintenance_workers }}
+
+        # ── JIT ───────────────────────────────────────────────────────
+        jit: "{{ pg_jit }}"
+        jit_above_cost: {{ pg_jit_above_cost }}
+        jit_inline_above_cost: {{ pg_jit_inline_above_cost }}
+        jit_optimize_above_cost: {{ pg_jit_optimize_above_cost }}
+
+        # ── WAL Arşivleme — pgBackRest (backup grubu tanımlıysa) ─────
+{% if backup_enabled | bool %}
+        # PITR temeli: her WAL segmenti repo host'a itilir (kip/sıkıştırma
+        # pgbackrest client.conf'ta — doğrudan + zst-1; commit
+        # hiçbir kipte arşivi beklemez, arşivleyici süreç ayrıdır).
+        # archive_timeout: RPO tavanı. restore_command: replika/PITR geri alımı.
+        archive_mode: "on"
+        archive_command: pgbackrest --stanza={{ pgbackrest_stanza }} archive-push %p
+        archive_timeout: {{ pgbackrest_archive_timeout }}
+        restore_command: pgbackrest --stanza={{ pgbackrest_stanza }} archive-get %f "%p"
+{% else %}
+        # Yedekleme yapılandırılmadı (inventory'de backup grubu yok) —
+        # PITR YOK. Bkz. docs/tr/yedekleme-pgbackrest-plani.md
+        archive_mode: "off"
+{% endif %}
+
+        # ── PostgreSQL 18 Yeni Parametreler ──────────────────────────
+        # io_uring: Linux async I/O (RHEL 9 / kernel 5.14+ desteklenir)
+        io_method: {{ pg_io_method }}
+        # WAL özetleme: pgBackRest kendi blok-artımlısını kullanır → off kalır
+        summarize_wal: "{{ pg_summarize_wal }}"
+        allow_alter_system: "{{ pg_allow_alter_system }}"
+
+        # ── Autovacuum ────────────────────────────────────────────────
+        autovacuum: "{{ pg_autovacuum }}"
+        autovacuum_max_workers: {{ pg_autovacuum_max_workers }}
+        autovacuum_vacuum_cost_delay: {{ pg_autovacuum_vacuum_cost_delay }}
+        autovacuum_vacuum_cost_limit: {{ pg_autovacuum_vacuum_cost_limit }}
+        autovacuum_vacuum_scale_factor: {{ pg_autovacuum_vacuum_scale_factor }}
+        autovacuum_analyze_scale_factor: {{ pg_autovacuum_analyze_scale_factor }}
+        autovacuum_vacuum_insert_scale_factor: {{ pg_autovacuum_vacuum_insert_scale_factor }}
+        autovacuum_vacuum_threshold: {{ pg_autovacuum_vacuum_threshold }}
+        autovacuum_analyze_threshold: {{ pg_autovacuum_analyze_threshold }}
+        vacuum_cost_page_hit: {{ pg_vacuum_cost_page_hit }}
+        vacuum_cost_page_miss: {{ pg_vacuum_cost_page_miss }}
+        vacuum_cost_page_dirty: {{ pg_vacuum_cost_page_dirty }}
+
+        # ── Loglama ───────────────────────────────────────────────────
+        # Log dizini PGDATA'DAN AYRI ({{ pg_log_dir }}) — pgaudit + PG
+        # logları buraya; canlıda ayrı LV. logging_collector on + boyut
+        # tavanı log FS taşmasını önler. (log_directory reload ile uygulanır)
+        logging_collector: "on"
+        log_directory: "{{ pg_log_dir }}"
+        log_filename: "postgresql-%Y-%m-%d.log"
+        log_rotation_age: 1440
+        log_rotation_size: {{ pg_log_rotation_size }}
+        log_min_duration_statement: {{ pg_log_min_duration_statement }}
+        log_checkpoints: "{{ pg_log_checkpoints }}"
+        log_connections: "{{ pg_log_connections }}"
+        log_disconnections: "{{ pg_log_disconnections }}"
+        log_lock_waits: "{{ pg_log_lock_waits }}"
+        log_temp_files: {{ pg_log_temp_files }}
+        log_autovacuum_min_duration: {{ pg_log_autovacuum_min_duration }}
+        log_line_prefix: {{ pg_log_line_prefix }}
+        log_timezone: {{ pg_log_timezone }}
+        # DDL denetim izi (none|ddl|mod|all — vars.yml)
+        log_statement: {{ pg_log_statement }}
+{% if pg_pgaudit_enabled | bool %}
+        # pgaudit denetim izi (KVKK). Çıktı PG log
+        # altyapısına (yukarıdaki log_directory) gider; AUDIT satırları
+        # log_line_prefix ile ayırt edilir.
+        pgaudit.log: "{{ pg_pgaudit_log }}"
+{% endif %}
+
+        # ── Güvenlik ──────────────────────────────────────────────────
+        password_encryption: {{ pg_password_encryption }}
+{% if infra_tls_enabled | bool %}
+        # TLS açık (infra_ssl_tls: enable) — sunucu sertifikası + CA.
+        # İstemci mTLS pg_hba'daki 'clientcert' ile katmanlanır (replikasyon).
+        ssl: "on"
+        ssl_cert_file: {{ tls_dir_patroni }}/server.crt
+        ssl_key_file: {{ tls_dir_patroni }}/server.key
+        ssl_ca_file: {{ tls_dir_patroni }}/ca.crt
+        ssl_min_protocol_version: "TLSv1.2"
+        ssl_ciphers: "HIGH:!aNULL:!MD5"
+        ssl_prefer_server_ciphers: "on"
+{% else %}
+        ssl: "off"
+{% endif %}
+
+        # ── İzleme ────────────────────────────────────────────────────
+        track_io_timing: "{{ pg_track_io_timing }}"
+        track_functions: {{ pg_track_functions }}
+        track_activity_query_size: {{ pg_track_activity_query_size }}
+        pg_stat_statements.max: {{ pg_pg_stat_statements_max }}
+        pg_stat_statements.track: {{ pg_pg_stat_statements_track }}
+
+  initdb:
+    - encoding: UTF8
+    - data-checksums
+    - locale: C.UTF-8
+{% if separate_wal | bool %}
+    - waldir: /var/lib/pgwal
+{% endif %}
+
+postgresql:
+  listen: "{{ node_cluster_ip }},{{ node_public_ip }}:5432"
+  connect_address: "{{ node_cluster_ip }}:5432"
+  data_dir: /var/lib/pgsql/{{ postgres_version }}/data
+  bin_dir: /usr/pgsql-{{ postgres_version }}/bin
+  pgpass: /var/lib/pgsql/.pgpass
+  # KRİTİK: pg_hba BURADA
+  # (postgresql.pg_hba) tanımlanır — Patroni pg_hba.conf'u TAMAMEN bu
+  # listeden üretir. Eski konum (bootstrap.pg_hba) initdb'nin ürettiği
+  # varsayılan dosyaya EKLENİYORDU; dosyanın başındaki initdb 'trust'
+  # kuralları ilk-eşleşme kazandığından local/loopback bağlantılar parolasız
+  # kalıyordu. Bu blok reload (SIGHUP) ile uygulanır; restart gerekmez.
+  pg_hba:
+{% set _hba = 'hostssl' if (infra_tls_enabled | bool) else 'host' %}
+{% set _cc = (' clientcert=' ~ tls_pg_client_verify) if (infra_tls_enabled | bool) else '' %}
+{% if infra_tls_enabled | bool %}
+    # loopback (127.0.0.1/::1) daima 'host' — yerel/güvenli; SSL zorunlu değil.
+    # Uzak (cluster/public) bağlantılar TLS açıkken 'hostssl' olur.
+    # Replikasyon (cluster) ayrıca istemci sertifikası doğrular (mTLS).
+{% endif %}
+    # pcp_monitor: PCP postgresql PMDA (socket + parola) — peer'den ÖNCE
+    - local   all             {{ pcp_monitor_user }}                scram-sha-256
+    - local   all             all                                   peer
+    - local   replication     all                                   peer
+    - host    replication     {{ repl_user }}  127.0.0.1/32        scram-sha-256
+    - {{ "%-4s" | format(_hba) }}    replication     {{ repl_user }}  {{ networks.cluster.subnet }}/{{ networks.cluster.prefix }}  scram-sha-256{{ _cc }}
+    - host    all             all              127.0.0.1/32         scram-sha-256
+    - host    all             all              ::1/128              scram-sha-256
+{% if ipa_auth_enabled | default(false) | bool %}
+{% set _ipa_cidrs = ipa_auth_pg_source_cidrs | default([networks.public.subnet ~ '/' ~ networks.public.prefix]) %}
+{% set _ipa_type = ipa_auth_pg_hba_type | default('hostssl' if (infra_tls_enabled | bool) else 'host') %}
+{% set _ipa_role = ipa_auth_umbrella_role | default('ipa_login') %}
+{% set _ipa_pam = ipa_auth_pam_service_pg | default('postgresql-ipa') %}
+    # IPA/IdM girişleri (pam→SSSD) — scram catch-all'lardan ÖNCE gelmeli.
+    # Eskiden 09-ipa-auth pg_hba.conf'a blockinfile yazıyordu;
+    # Patroni pg_hba'yı BU listeden yeniden ürettiğinden
+    # o blok her patroni.yml yenilemesinde siliniyordu → kural artık BURADA.
+{% for cidr in _ipa_cidrs %}
+    - {{ "%-4s" | format(_ipa_type) }}    all             +{{ _ipa_role }}       {{ cidr }}     pam pamservice={{ _ipa_pam }}
+{% endfor %}
+{% endif %}
+    - {{ "%-4s" | format(_hba) }}    all             all              {{ networks.cluster.subnet }}/{{ networks.cluster.prefix }}   scram-sha-256
+    - {{ "%-4s" | format(_hba) }}    all             all              {{ networks.public.subnet }}/{{ networks.public.prefix }}     scram-sha-256
+  authentication:
+    replication:
+      username: {{ repl_user }}
+      password: {{ repl_password }}
+{% if infra_tls_enabled | bool %}
+      # Replikasyon mTLS: replica→primary bağlantısı istemci sertifikası sunar
+      # (pg_hba 'clientcert={{ tls_pg_client_verify }}' zorunluluğunu karşılar).
+      # sslmode AYRI değişken: verify-full, liderin küme IP'sini
+      # sertifika SAN'ında arar → replika yalnız GERÇEK lidere bağlanır.
+      sslmode: {{ tls_pg_repl_sslmode | default(tls_pg_client_verify) }}
+      sslrootcert: {{ tls_dir_patroni }}/ca.crt
+      sslcert: {{ tls_dir_patroni }}/server.crt
+      sslkey: {{ tls_dir_patroni }}/server.key
+{% endif %}
+    superuser:
+      username: postgres
+      password: {{ super_password }}
+  parameters:
+    unix_socket_directories: /var/run/postgresql,/tmp
+{% if backup_enabled | bool %}
+  # Replika (yeniden) kurulumu ÖNCE repodan (pgbackrest --delta restore):
+  # primary'ye basebackup yükü binmez; repo erişilemezse basebackup'a düşer.
+  create_replica_methods:
+    - pgbackrest
+    - basebackup
+  pgbackrest:
+    # repo2 (merkezi) etkinken restore için repo belirtmek zorunludur
+    # ([K9] Multiple Repositories); reinit YEREL repodan (repo1 — hızlı).
+    # Felakette merkezi repodan dönüş: elle --repo=2 (runbook).
+    command: /usr/bin/pgbackrest --stanza={{ pgbackrest_stanza }} --delta{{ ' --repo=1' if (pgbackrest_repo2_enabled | default(false) | bool) else '' }} restore
+    keep_data: true
+    no_leader: true
+    no_params: true
+{% if separate_wal | bool %}
+  basebackup:
+    waldir: /var/lib/pgwal
+    max-rate: "200M"
+    checkpoint: fast
+{% endif %}
+{% elif separate_wal | bool %}
+  create_replica_methods:
+    - basebackup
+  basebackup:
+    waldir: /var/lib/pgwal
+    max-rate: "200M"
+    checkpoint: fast
+{% endif %}
+
+# mode değişkendir: 'automatic' cihaz yoksa/yazılamıyorsa
+# SESSİZCE watchdog'suz çalışır (erişilebilirlik tercihi; PAT-06 kontrolü
+# izler). Sert split-brain garantisi isteyen ortam vars.yml'den 'required'
+# verir — o zaman watchdog alınamazsa Patroni lider olmayı reddeder.
+watchdog:
+  mode: {{ patroni_watchdog_mode | default('automatic') }}
+  device: /dev/watchdog
+  safety_margin: 5
+
+tags:
+  nofailover: false
+  noloadbalance: false
+  clonefrom: false
+  nosync: false

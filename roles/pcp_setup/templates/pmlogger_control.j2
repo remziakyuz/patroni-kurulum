@@ -1,0 +1,15 @@
+# =====================================================================
+#  /etc/pcp/pmlogger/control.d/local
+#  PCP primary logger girdisi — pmlogger.service tarafından kullanılır.
+#
+#  "y" → PRIMARY logger; pmlogger.service --only-primary ile başlatılır.
+#        Bu girdi OLMADAN pmlogger_check hiçbir şey başlatmaz ve
+#        systemd Type=notify servisi READY=1 alamaz → "protocol" hatası.
+#  PCP_ARCHIVE_DIR → /var/log/pcp/pmlogger (pcp.conf'tan genişletilir).
+#  LOCALHOSTNAME   → pmlogger_check tarafından gerçek hostname ile değiştirilir.
+#
+#  Satır sonunda backslash KULLANILMAMALI: PCP Perl parser'ı desteklemez.
+# =====================================================================
+$version=1.1
+
+LOCALHOSTNAME y n PCP_ARCHIVE_DIR/LOCALHOSTNAME -r -T 24h10m -s {{ pcp_archive_max_size }} -c /etc/pcp/pmlogger/config.patroni-ha

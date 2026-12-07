@@ -1,0 +1,126 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  Audit Loglama (auditd)
+#
+#  İzlenen olaylar:
+#    - Kullanıcı oluşturma/silme/değiştirme (/etc/passwd, /etc/shadow)
+#    - Yetki yükseltme (su, sudo, newgrp)
+#    - Ağ yapılandırma değişikliği
+#    - Cron değişikliği
+#    - Kernel modülü yükleme (rootkit belirtisi)
+#    - Kritik ikili dosyaları çalıştırma (useradd, usermod vb.)
+#    - Patroni/etcd/HAProxy yapılandırma dosyaları değişikliği
+#    - Başarısız sistem çağrıları (izin hatası)
+#    - Fork bomb belirtisi: aynı kullanıcıdan aşırı fork() çağrısı
+# =====================================================================
+
+- name: audit paketi kur
+  ansible.builtin.package:
+    name: audit
+    state: present
+  when: sec_audit_enabled
+
+- name: auditd başlat ve etkinleştir
+  ansible.builtin.service:
+    name: auditd
+    state: started
+    enabled: true
+  when: sec_audit_enabled
+
+- name: auditd yapılandırmasını güncelle
+  ansible.builtin.lineinfile:
+    path: /etc/audit/auditd.conf
+    regexp: "^{{ item.key }}\\s*="
+    line: "{{ item.key }} = {{ item.value }}"
+  loop:
+    - { key: "max_log_file",         value: "{{ sec_audit_max_log_file }}" }
+    - { key: "num_logs",             value: "{{ sec_audit_num_logs }}" }
+    - { key: "max_log_file_action",  value: "{{ sec_audit_max_log_file_action }}" }
+    - { key: "space_left",           value: "{{ sec_audit_space_left }}" }
+    - { key: "space_left_action",    value: "{{ sec_audit_space_left_action }}" }
+    - { key: "admin_space_left",     value: "{{ sec_audit_admin_space_left }}" }
+    - { key: "admin_space_left_action", value: "{{ sec_audit_admin_space_left_action }}" }
+    - { key: "disk_full_action",     value: "{{ sec_audit_disk_full_action }}" }
+    - { key: "disk_error_action",    value: "{{ sec_audit_disk_error_action }}" }
+    - { key: "log_format",           value: "ENRICHED" }
+    - { key: "log_group",            value: "root" }
+  notify: restart auditd
+  when: sec_audit_enabled
+
+- name: Audit kuralları dizini
+  ansible.builtin.file:
+    path: /etc/audit/rules.d
+    state: directory
+    mode: "0750"
+  when: sec_audit_enabled
+
+# 00b sıfır kurulumda dışlama kurallarını erken dosyayla
+# yükler. Aynı kurallar aşağıda 80-ha-security.rules içinde yazıldığı için erken
+# dosya ÖNCE kaldırılır: iki dosya birlikte kalırsa augenrules yüklemesi
+# "Rule exists" hatasıyla o satırda durur, sonraki kurallar yüklenmez (sınandı:
+# audit 3.1.5). Dosyanın olmadığı (kurulu) kümede
+# değişiklik üretmez. Dışlama kapalıysa (sec_audit_selinux_depo_dislama=false)
+# da kaldırılır: kuralın sahibi artık bu dosyadır.
+- name: Erken dışlama dosyasını kaldır (kurallar 80-ha-security.rules içinde)
+  ansible.builtin.file:
+    path: "{{ sec_audit_erken_dislama_dosyasi }}"
+    state: absent
+  notify: reload auditd rules
+  register: _sec_audit_erken
+  when: sec_audit_enabled
+
+- name: Güvenlik audit kuralları
+  ansible.builtin.template:
+    src: audit.rules.j2
+    dest: /etc/audit/rules.d/80-ha-security.rules
+    owner: root
+    group: root
+    mode: "0640"
+  notify: reload auditd rules
+  register: _sec_audit_kural
+  when: sec_audit_enabled
+
+# Kurallar kilitliyse (enabled 2, PCI/CIS imajı '-e 2')
+# augenrules yükleyemez; değişiklik ancak yeniden başlatmada devreye girer.
+# İşaret /run altında (açılışta silinir); reboot_check.yml bunu canlı durum
+# uyuşmazlığı sayar ve 03 sıralı yeniden başlatmayı yapar (politika auto).
+- name: Audit kilit durumu (enabled 2 = kurallar yeniden başlatmaya dek değişmez)
+  ansible.builtin.shell: |
+    set -o pipefail
+    auditctl -s | awk '$1 == "enabled" {print $2}'
+  register: _sec_audit_kilit
+  changed_when: false
+  failed_when: false
+  check_mode: false   # salt okunur yoklama
+  when: sec_audit_enabled
+
+- name: Audit kuralları kilitli ve değişti - yeniden başlatma işareti
+  ansible.builtin.copy:
+    dest: "{{ sec_audit_reboot_marker }}"
+    content: "audit kural dosyaları değişti; audit kilitli (enabled 2)\n"
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - sec_audit_enabled
+    - (_sec_audit_kural is changed) or (_sec_audit_erken is changed)
+    - (_sec_audit_kilit.stdout | default('') | trim) == '2'
+
+- name: Audit kurallarını hemen yükle (augenrules)
+  ansible.builtin.command: augenrules --load
+  changed_when: false
+  when: sec_audit_enabled
+  failed_when: false
+
+- name: Yüklenen audit kurallarını göster
+  ansible.builtin.command: auditctl -l
+  register: _audit_rules
+  changed_when: false
+  when: sec_audit_enabled
+
+- name: Kural sayısını raporla
+  ansible.builtin.debug:
+    msg: "Yüklü audit kuralı sayısı: {{ _audit_rules.stdout_lines | length }}"
+  when: sec_audit_enabled

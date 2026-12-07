@@ -1,0 +1,107 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  tls handler'ları — SERTİFİKA DEĞİŞİNCE SERVİSE YÜKLET
+#
+#  NEDEN: sertifika dosyası değiştiğinde servisler onu KENDİLİĞİNDEN
+#  okumaz. Örnek: diskte 73159BAF… (08:07'de
+#  yazıldı), PostgreSQL ise 2E190AD3… sunuyordu (07:37'de başlarken
+#  yüklediği sertifika). İkisi de aynı CA'dan olduğu için sorun
+#  görünmüyordu — ama GERÇEK bir yenilemede yeni sertifika hiç devreye
+#  girmez, eskisi süresi dolana kadar sunulmaya devam ederdi.
+#
+#  Yöntem: yalnız ONLINE RELOAD. Bağlantı düşürmez, failover üretmez.
+#    PostgreSQL : pg_reload_conf() → ssl_cert_file/key yeniden okunur
+#    HAProxy    : systemctl reload (SIGUSR1 zarif)
+#    PgBouncer  : systemctl reload (SIGHUP)
+#    etcd       : GEREKMEZ — dosyayı bağlantı başına okur (ölçümle doğrulandı)
+#    Patroni REST: systemctl reload patroni (SIGHUP), sonucu doğrulanır
+# =====================================================================
+
+- name: postgresql sertifikayi yeniden yukle
+  ansible.builtin.shell: |
+    set -o pipefail
+    systemctl is-active --quiet patroni || exit 0
+    sudo -u postgres psql -tAc "SELECT pg_reload_conf()" 2>&1 | tail -1
+  args:
+    executable: /bin/bash
+  changed_when: true
+  failed_when: false
+  # Yalnız PG düğümlerinde (LB'de PostgreSQL yok — changed gürültüsü üretmesin)
+  when: inventory_hostname in (groups['patroni'] | default([]))
+  listen: tls sertifika degisti
+
+# Reload SONUCU doğrulanır: yeni worker sertifikayı yükleyemezse
+# master eski worker (ESKİ sertifika) ile sürer ve systemd "Reloaded" der.
+# Eski görev failed_when: false ile bunu hiç görmüyordu. HAProxy çalışmıyorsa
+# atlanır; çalışıyorsa "Loading success." görülmeden koşu başarılı sayılmaz.
+- name: haproxy sertifikayi yeniden yukle
+  ansible.builtin.shell: |
+    set -o pipefail
+    systemctl is-active --quiet haproxy || { echo "HAPROXY_YOK"; exit 0; }
+    # İmleç: boş günlükte (sıfır kurulum) -n 0 imleç basmaz → zaman damgası.
+    C=$(journalctl -u haproxy -n 1 --show-cursor --no-pager 2>/dev/null | sed -n 's/^-- cursor: //p')
+    T0=$(date +%s)
+    systemctl reload haproxy || { echo "RELOAD_FAILED systemctl"; exit 1; }
+    for i in $(seq 1 40); do
+      if [ -n "$C" ]; then G=$(journalctl -u haproxy --after-cursor "$C" --no-pager 2>/dev/null)
+      else G=$(journalctl -u haproxy --since "@$T0" --no-pager 2>/dev/null); fi
+      if echo "$G" | grep -qE 'Failed to load worker|Some protocols failed|Loading failure'; then
+        echo "RELOAD_FAILED"; echo "$G" | grep -E 'ALERT|WARNING' | tail -4; exit 1
+      fi
+      echo "$G" | grep -q 'Loading success' && { echo "RELOAD_OK"; exit 0; }
+      sleep 0.5
+    done
+    echo "RELOAD_BELIRSIZ"; exit 1
+  args:
+    executable: /bin/bash
+  changed_when: true
+  listen: tls sertifika degisti
+
+- name: pgbouncer sertifikayi yeniden yukle
+  ansible.builtin.shell: |
+    for b in pgbouncer pgbouncer-ro; do
+      systemctl is-active --quiet "$b" && systemctl reload "$b"
+    done
+    exit 0
+  args:
+    executable: /bin/bash
+  changed_when: true
+  failed_when: false
+  listen: tls sertifika degisti
+
+# Patroni REST: "systemctl reload patroni" (SIGHUP) sureci yeniden baslatmadan
+# REST sertifikasini yeniden yukler. Test kumesinde olculdu (2026-12-08):
+# yeni sertifika 4-5 sn sonra sunuldu, surec kimligi degismedi, PostgreSQL
+# yeniden baslamadi, liderde yazma kesilmedi. "patronictl restart" REST
+# sertifikasini YUKLEMEZ (yalniz PostgreSQL'i yeniden baslatir).
+# Sonuc dogrulanir: REST kapisinin sundugu sertifika diskteki ile ayni
+# olmadan kosu basarili sayilmaz. Yuk: dugum basina bir reload ve en cok
+# 30 kisa TLS el sikismasi.
+- name: patroni REST sertifikasini yeniden yukle
+  ansible.builtin.shell: |
+    set -o pipefail
+    systemctl is-active --quiet patroni || { echo "PATRONI_YOK"; exit 0; }
+    fp() { openssl x509 -noout -fingerprint -sha256 2>/dev/null; }
+    D=$(fp < {{ tls_dir_patroni }}/server.crt)
+    [ -n "$D" ] || { echo "RELOAD_FAILED diskteki sertifika okunamadi"; exit 1; }
+    # REST kapisi su an TLS sunmuyorsa (kurulum henuz tamamlanmamis) bu adim
+    # atlanir.
+    S=$(timeout 3 openssl s_client -connect {{ node_public_ip }}:{{ patroni_rest_port }} </dev/null 2>/dev/null | fp)
+    [ -n "$S" ] || { echo "ATLANDI: REST kapisi TLS sunmuyor"; exit 0; }
+    [ "$S" = "$D" ] && { echo "ZATEN_GUNCEL"; exit 0; }
+    systemctl reload patroni || { echo "RELOAD_FAILED systemctl"; exit 1; }
+    for i in $(seq 1 30); do
+      S=$(timeout 3 openssl s_client -connect {{ node_public_ip }}:{{ patroni_rest_port }} </dev/null 2>/dev/null | fp)
+      [ "$S" = "$D" ] && { echo "RELOAD_OK"; exit 0; }
+      sleep 1
+    done
+    echo "RELOAD_BELIRSIZ: REST kapisi 30 sn icinde yeni sertifikayi sunmadi"
+    exit 1
+  args:
+    executable: /bin/bash
+  register: _tls_rest_reload
+  changed_when: "'RELOAD_OK' in _tls_rest_reload.stdout"
+  when: inventory_hostname in (groups['patroni'] | default([]))
+  listen: tls sertifika degisti

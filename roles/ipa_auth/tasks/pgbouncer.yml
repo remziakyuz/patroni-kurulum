@@ -1,0 +1,61 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  ipa_auth — PgBouncer tarafı (haproxy/LB grubu)
+#    1) auth_hba_file (IPA=ldap, yerel admin=scram)
+#    2) pgbouncer.ini + pgbouncer-ro.ini → auth_type=hba
+#    3) reload (SIGHUP — bağlantı düşmez)
+#
+#  NEDEN LDAP: PgBouncer HBA 'pam' metodunu desteklemez
+#  (pgbouncer 1.25.2: "unsupported method: buf=pam").
+#  HBA 'ldap' ile FreeIPA LDAP'ına StartTLS simple bind yapılır — parola
+#  yine yalnızca IdM'de; PgBouncer→PG hop'u pg_hba 'pam' ile doğrulanır.
+#
+#  pgbouncer.ini pgbouncer rolünün ŞABLONUYLA üretilir. beri
+#  şablon, HBA dosyası varsa auth_type=hba + auth_hba_file'ı KENDİSİ yazar
+#  (bu görevin ini_file biçimiyle birebir) — 02-haproxy'nin tekrar koşusu
+#  IPA girişini artık geri almaz; bu görev ilk devreye almada yazar.
+# =====================================================================
+
+# --- 1) PgBouncer HBA (IPA=ldap, yerel=scram) -------------------------
+- name: "ipa_auth: PgBouncer HBA dosyası"
+  ansible.builtin.template:
+    src: pgbouncer_hba.conf.j2
+    dest: "{{ ipa_auth_pgbouncer_hba_file }}"
+    owner: root
+    group: pgbouncer
+    mode: "0640"
+  notify:
+    - reload pgbouncer
+    - reload pgbouncer-ro
+
+# --- 2) ini dosyalarını hba moduna al --------------------------------
+# auth_type=hba → auth_hba_file'daki kurallar uygulanır; userlist.txt
+# (auth_file) yerel scram kullanıcıları için KORUNUR.
+- name: "ipa_auth: pgbouncer ini → auth_type=hba (+ auth_hba_file)"
+  community.general.ini_file:
+    path: "{{ item.0 }}"
+    section: pgbouncer
+    option: "{{ item.1.key }}"
+    value: "{{ item.1.val }}"
+    create: false
+    no_extra_spaces: true
+  loop: "{{ ipa_auth_pgbouncer_inis | product(_auth_opts) | list }}"
+  loop_control:
+    label: "{{ item.0 }} [{{ item.1.key }}={{ item.1.val }}]"
+  vars:
+    _auth_opts:
+      - { key: "auth_type", val: "hba" }
+      - { key: "auth_hba_file", val: "{{ ipa_auth_pgbouncer_hba_file }}" }
+  notify:
+    - reload pgbouncer
+    - reload pgbouncer-ro
+
+# --- 3) Eski tasarım artığını temizle ---------------------------------
+# İlk tasarım /etc/pam.d/pgbouncer dağıtıyordu (double-PAM); HBA pam
+# desteklemediğinden LDAP'a geçildi — dosya kullanılmıyor, kaldırılır.
+- name: "ipa_auth: kullanılmayan PgBouncer PAM servisini kaldır"
+  ansible.builtin.file:
+    path: /etc/pam.d/pgbouncer
+    state: absent

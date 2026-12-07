@@ -1,0 +1,12 @@
+module my-sssdbe 1.0;
+
+require {
+    type sssd_t;
+    class cap_userns sys_ptrace;
+}
+
+# SSSD (System Security Services Daemon) kullanıcı namespace içinde
+# sys_ptrace capability kullanmaya çalışır. Bu, SSSD'nin alt-proses
+# hata ayıklama/izleme mekanizmasından kaynaklanır.
+# cap_userns = user namespace içindeki capability sınıfı.
+allow sssd_t self:cap_userns sys_ptrace;

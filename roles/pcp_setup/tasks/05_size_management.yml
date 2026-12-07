@@ -1,0 +1,128 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# Disk-duyarlı log döndürme: pmlogger_daily boyut/doluluk kontrolü yapmaz.
+# pcp-size-manager.sh + systemd timer (RHEL 9/10) veya cron (RHEL 8) ile sağlanır.
+#   • /var/log/pcp ayrı LV ise  → %{{ pcp_lv_usage_high_pct }} doluluk eşiği
+#   • ayrı LV değilse           → {{ pcp_fallback_max_size_gb }}GB toplam boyut sınırı
+
+# ── Çalışma dakikası — sunucuya özgü SABİT ───────────────
+# Eski: OnCalendar=hourly + RandomizedDelaySec=5min → her saat başı TÜM
+# sunucular aynı 5 dk'lık zaman diliminde (400-2000 VM'de saatte bir toplu iş).
+# Yeni: md5(kısa ad + "-boyut") özetinden sabit dakika, 60 dakikaya yayılmış
+# (dakikada ortalama sunucu: 400 VM 6,7; 1000 VM 16,7; 1400 VM 23,3; 2000 VM 33,3;
+# her biri 25-30 ms yerel iş). Persistent=false:
+# kaçan saat açılışta telafi edilmez. Timer [Unit]'te Requires=<servis>
+# YOK: Requires= timer başlarken servisi de hemen başlatıyordu —
+# yama/yeniden başlatma dalgasında tüm sunucular açılışta aynı anda koşardı.
+# Kurulum koşusunun "İlk boyut kontrolü" görevi play'in tüm hostlarında
+# eşzamanlı koşar (forks kadar); ölçülen maliyet 25-30 ms/sunucu (yerel
+# df/du/find; ortak depolamaya yükü ihmal edilebilir).
+# Ölçüm (lab, journal başlangıç→bitiş): koşu başına 25-30 ms;
+# df + du -sb + iki düzey find, ~50 dosya.
+- name: pcp-size-manager dakikasını belirle
+  ansible.builtin.set_fact:
+    # oz("AD-<is>") deseni - PCP işlerinden bağımsız özet.
+    # Dakika değişirse zamanlayıcı bir kez hemen koşabilir; iş 25-30 ms
+    # sürdüğü için kapı konmadı (etkisi düşük).
+    _pcp_sm_dk: "{{ ((_pcp_ad ~ '-boyut') | hash('md5'))[:8] | int(base=16) % 60 }}"
+
+# ── Temizlik scripti ─────────────────────────────────────────────────
+- name: PCP log boyutu yönetim scripti oluştur
+  ansible.builtin.template:
+    src: pcp-size-manager.sh.j2
+    dest: "{{ pcp_cleanup_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+
+# ── RHEL 9/10: systemd timer ─────────────────────────────────────────
+- name: pcp-size-manager systemd service dosyası oluştur
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/pcp-size-manager.service
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=PCP Pmlogger Log Boyutu Yöneticisi
+      Documentation=man:pmlogger(1)
+      After=pmlogger.service
+
+      [Service]
+      Type=oneshot
+      ExecStart={{ pcp_cleanup_script }}
+      StandardOutput=journal
+      StandardError=journal
+
+      [Install]
+      WantedBy=multi-user.target
+  register: _pcp_svc_unit
+  when: _pcp_os_major | int >= 9
+
+- name: pcp-size-manager systemd timer dosyası oluştur
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/pcp-size-manager.timer
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=PCP Pmlogger Log Boyutu Yöneticisi — Saatlik
+
+      [Timer]
+      # Sunucuya özgü sabit dakika (md5 kısa ad) — RandomizedDelaySec YOK
+      OnCalendar=*-*-* *:{{ '%02d' | format(_pcp_sm_dk | int) }}:00
+      Persistent=false
+
+      [Install]
+      WantedBy=timers.target
+  register: _pcp_timer_unit
+  when: _pcp_os_major | int >= 9
+
+- name: systemd daemon-reload
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when:
+    - _pcp_os_major | int >= 9
+    - (_pcp_svc_unit is changed) or (_pcp_timer_unit is changed)
+
+- name: pcp-size-manager.timer'ı etkinleştir ve başlat (RHEL 9+)
+  ansible.builtin.systemd:
+    name: pcp-size-manager.timer
+    enabled: true
+    state: started
+  when: _pcp_os_major | int >= 9
+  ignore_errors: true
+
+# ── RHEL 8: cron job ─────────────────────────────────────────────────
+- name: PCP boyutu yönetimi cron job'u ekle (RHEL 8)
+  ansible.builtin.cron:
+    name: pcp-size-manager
+    minute: "{{ _pcp_sm_dk }}"
+    hour:   "*"
+    job:    "{{ pcp_cleanup_script }} >/dev/null 2>&1"
+    user:   root
+  when: _pcp_os_major | int == 8
+
+# ── pmlogger_daily systemd timer'ını doğrula ─────────────────────────
+# pcp-zeroconf paketi bu timer'ı kurar; varsa doğrula
+- name: pmlogger_daily timer durumu
+  ansible.builtin.shell: |
+    set -o pipefail
+    systemctl list-timers --all 2>/dev/null \
+      | grep -E "pmlogger_daily|pmlogger_check" \
+      || echo "timers not found (cron kullanılıyor)"
+  register: _pml_timer_status
+  changed_when: false
+
+- name: pmlogger timer durumu
+  ansible.builtin.debug:
+    msg: "{{ _pml_timer_status.stdout_lines }}"
+
+# ── İlk temizlik çalıştır (mevcut log boyutunu normalize et) ─────────
+- name: İlk boyut kontrolü çalıştır
+  ansible.builtin.command: "{{ pcp_cleanup_script }}"
+  register: _initial_cleanup
+  changed_when: false
+  ignore_errors: true
+
+- name: İlk boyut kontrolü sonucu
+  ansible.builtin.debug:
+    msg: "{{ _initial_cleanup.stdout_lines | default(['no output']) }}"

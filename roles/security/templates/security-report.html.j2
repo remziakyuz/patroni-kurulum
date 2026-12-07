@@ -1,0 +1,873 @@
+{# =====================================================================
+   Güvenlik Sertleştirme HTML Raporu
+   Üretildi: 03-security.yml — AŞAMA 5
+   ===================================================================== #}
+{# ── Yardımcı makrolar ────────────────────────────────────────────── #}
+{%- macro svc_badge(state) -%}
+{%- if state == 'running' -%}<span class="badge ok">&#10003; Çalışıyor</span>
+{%- elif state == 'failed' -%}<span class="badge fail">&#10007; Hata</span>
+{%- elif state == 'stopped' -%}<span class="badge warn">&#9632; Durdu</span>
+{%- elif state == 'kurulu-degil' -%}<span class="badge na">— Kurulu Değil</span>
+{%- else -%}<span class="badge warn">{{ state }}</span>
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro svc_diff(pre, post) -%}
+{%- if pre == post and post == 'running' -%}<span class="badge ok">&#10003; Korundu</span>
+{%- elif pre != 'running' and post == 'running' -%}<span class="badge ok">&#8593; Başladı</span>
+{%- elif pre == 'running' and post == 'failed' -%}<span class="badge fail">&#10007; Hata</span>
+{%- elif pre == 'running' and post != 'running' -%}<span class="badge fail">&#8595; Durdu</span>
+{%- elif post == 'kurulu-degil' -%}<span class="badge na">— Yok</span>
+{%- else -%}<span class="badge warn">{{ post }}</span>
+{%- endif -%}
+{%- endmacro -%}
+
+{%- set ns = namespace(
+    total=0, rebooted=0, svc_ok=0, svc_fail=0,
+    hosts=[]
+) -%}
+{%- for host in groups['all'] if host != 'localhost' -%}
+  {%- set _ = ns.hosts.append(host) -%}
+  {%- set ns.total = ns.total + 1 -%}
+  {%- if hostvars[host]._reboot is defined and hostvars[host]._reboot.rebooted -%}
+    {%- set ns.rebooted = ns.rebooted + 1 -%}
+  {%- endif -%}
+  {%- set post_svcs = hostvars[host]._post.services | default({}) -%}
+  {%- for svc, state in post_svcs.items() if state not in ['kurulu-degil'] -%}
+    {%- if state == 'running' -%}{%- set ns.svc_ok = ns.svc_ok + 1 -%}
+    {%- elif state in ['failed','stopped'] -%}{%- set ns.svc_fail = ns.svc_fail + 1 -%}
+    {%- endif -%}
+  {%- endfor -%}
+{%- endfor -%}
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Güvenlik Sertleştirme Raporu — {{ ansible_date_time.date }}</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Segoe UI',Arial,sans-serif;font-size:14px;background:#f0f2f5;color:#222}
+a{color:#3a7bd5;text-decoration:none}
+
+/* ── Header ── */
+header{background:linear-gradient(135deg,#1a2940 0%,#0d4f8c 100%);color:#fff;padding:28px 40px;display:flex;align-items:center;justify-content:space-between}
+header h1{font-size:22px;font-weight:600;letter-spacing:.4px}
+header h1 span{display:block;font-size:12px;font-weight:400;opacity:.75;margin-top:4px}
+.header-meta{text-align:right;font-size:12px;opacity:.8;line-height:1.7}
+
+/* ── Layout ── */
+.container{max-width:1200px;margin:0 auto;padding:28px 20px}
+.section{background:#fff;border-radius:8px;box-shadow:0 1px 4px rgba(0,0,0,.08);margin-bottom:24px;overflow:hidden}
+.section-header{background:#f7f9fc;border-bottom:2px solid #e2e8f0;padding:14px 20px;display:flex;align-items:center;gap:10px}
+.section-header h2{font-size:15px;font-weight:600;color:#1a2940}
+.section-icon{font-size:18px}
+.section-body{padding:20px}
+
+/* ── Dashboard kartları ── */
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:24px}
+.card{background:#fff;border-radius:8px;padding:20px;box-shadow:0 1px 4px rgba(0,0,0,.08);text-align:center;border-top:4px solid #ddd}
+.card.blue{border-top-color:#3a7bd5}.card.green{border-top-color:#28a745}.card.red{border-top-color:#dc3545}.card.yellow{border-top-color:#ffc107}
+.card-val{font-size:36px;font-weight:700;line-height:1.1}
+.card.blue .card-val{color:#3a7bd5}.card.green .card-val{color:#28a745}.card.red .card-val{color:#dc3545}.card.yellow .card-val{color:#e6a800}
+.card-label{font-size:12px;color:#666;margin-top:6px;font-weight:500}
+
+/* ── Tablolar ── */
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{background:#1a2940;color:#fff;padding:9px 12px;text-align:left;font-weight:500;font-size:12px;letter-spacing:.3px}
+td{padding:9px 12px;border-bottom:1px solid #eef0f3;vertical-align:middle}
+tr:last-child td{border-bottom:none}
+tr:nth-child(even) td{background:#fafbfc}
+tr:hover td{background:#f0f4ff}
+
+/* ── Rozetler ── */
+.badge{display:inline-block;padding:3px 9px;border-radius:12px;font-size:11px;font-weight:600}
+.badge.ok{background:#d4edda;color:#155724}
+.badge.fail{background:#f8d7da;color:#721c24}
+.badge.warn{background:#fff3cd;color:#856404}
+.badge.na{background:#e9ecef;color:#6c757d}
+.badge.info{background:#d1ecf1;color:#0c5460}
+.badge.sec{background:#e2d9f3;color:#4a1d96}
+
+/* ── Host bölümleri ── */
+.host-section{margin-bottom:16px;border-radius:8px;overflow:hidden;box-shadow:0 1px 4px rgba(0,0,0,.08)}
+.host-header{background:#1a2940;color:#fff;padding:12px 20px;display:flex;align-items:center;justify-content:space-between;cursor:pointer}
+.host-header h3{font-size:14px;font-weight:600}
+.host-meta{font-size:11px;opacity:.75}
+.host-body{background:#fff;padding:0}
+
+/* ── Güvenlik katmanı tablosu ── */
+.layer-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.layer-box{background:#f7f9fc;border:1px solid #e2e8f0;border-radius:6px;padding:14px}
+.layer-box h4{font-size:12px;font-weight:700;color:#1a2940;margin-bottom:10px;text-transform:uppercase;letter-spacing:.5px;border-bottom:1px solid #dde;padding-bottom:6px}
+.kv-row{display:flex;justify-content:space-between;align-items:center;padding:4px 0;font-size:12px;border-bottom:1px solid #eee}
+.kv-row:last-child{border-bottom:none}
+.kv-key{color:#555;flex:1}
+.kv-val{font-weight:600;color:#1a2940;text-align:right}
+.kv-before{color:#888;font-size:11px;text-decoration:line-through;margin-right:8px}
+.kv-after{font-weight:700;color:#155724}
+.kv-arrow{color:#28a745;margin:0 4px}
+
+/* ── İyileştirme tablosu ── */
+.improve-table td:nth-child(3){color:#888;text-decoration:line-through;font-size:12px}
+.improve-table td:nth-child(4){font-weight:700;color:#155724}
+.improve-table td:nth-child(5){font-size:12px;color:#555}
+
+/* ── Footer ── */
+footer{text-align:center;color:#999;font-size:11px;padding:16px;margin-top:8px}
+
+/* ── Log blokları ── */
+pre.log-block{background:#1a1a2e;color:#e0e0e0;padding:14px;border-radius:6px;font-size:11px;line-height:1.5;overflow-x:auto;white-space:pre-wrap;word-break:break-all;max-height:300px;overflow-y:auto}
+pre.log-block.avc{border-left:4px solid #dc3545}
+pre.log-block.journal{border-left:4px solid #ffc107}
+.avc-ok{color:#28a745;font-style:italic}
+</style>
+</head>
+<body>
+
+<!-- ── HEADER ─────────────────────────────────────────────────────── -->
+<header>
+  <div>
+    <h1>Güvenlik Sertleştirme Raporu
+      <span>Patroni HA Kümesi — Kapsamlı Güvenlik Analizi</span>
+    </h1>
+  </div>
+  <div class="header-meta">
+    <div><strong>Tarih:</strong> {{ ansible_date_time.date }}</div>
+    <div><strong>Saat:</strong> {{ ansible_date_time.time }} ({{ ansible_date_time.tz }})</div>
+    <div><strong>Playbook:</strong> 03-security.yml</div>
+    <div><strong>Toplam Sunucu:</strong> {{ ns.total }}</div>
+  </div>
+</header>
+
+<div class="container">
+
+<!-- ── DASHBOARD KARTLARI ─────────────────────────────────────────── -->
+<div class="cards">
+  <div class="card blue">
+    <div class="card-val">{{ ns.total }}</div>
+    <div class="card-label">Toplam Sunucu</div>
+  </div>
+  <div class="card green">
+    <div class="card-val">{{ ns.rebooted }}</div>
+    <div class="card-label">Yeniden Başlatılan</div>
+  </div>
+  <div class="card green">
+    <div class="card-val">{{ ns.svc_ok }}</div>
+    <div class="card-label">Çalışan Servis</div>
+  </div>
+  <div class="card {% if ns.svc_fail > 0 %}red{% else %}green{% endif %}">
+    <div class="card-val">{{ ns.svc_fail }}</div>
+    <div class="card-label">Hatalı Servis</div>
+  </div>
+</div>
+
+<!-- ── ÖZET TABLOSU ───────────────────────────────────────────────── -->
+<div class="section">
+  <div class="section-header">
+    <span class="section-icon">&#128203;</span>
+    <h2>Yönetici Özeti — Sunucu Bazlı Durum</h2>
+  </div>
+  <div class="section-body" style="padding:0">
+    <table>
+      <thead>
+        <tr>
+          <th>Sunucu</th>
+          <th>İşletim Sistemi</th>
+          <th>Bellek</th>
+          <th>Güvenlik</th>
+          <th>Reboot</th>
+          <th>Reboot Süresi</th>
+          <th>Servis Durumu</th>
+          <th>Genel</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for host in ns.hosts %}
+        {%- set hv = hostvars[host] -%}
+        {%- set reboot_ok = hv._reboot.success | default(false) -%}
+        {%- set pre_svcs = hv._pre.services | default({}) -%}
+        {%- set post_svcs = hv._post.services | default({}) -%}
+        {%- set svc_issues = post_svcs.values() | select('in', ['failed','stopped']) | list | length -%}
+        <tr>
+          <td><strong>{{ host }}</strong><br><span style="font-size:11px;color:#888">{{ hv._pre.hostname_fqdn | default(host) }}</span></td>
+          <td>{{ hv._pre.os | default('?') }}<br><span style="font-size:11px;color:#888">Kernel: {{ hv._pre.kernel | default('?') }}</span></td>
+          <td>{{ hv._pre.memory_mb | default('?') }} MB<br><span style="font-size:11px;color:#888">{{ hv._pre.cpu_count | default('?') }} vCPU</span></td>
+          <td><span class="badge sec">&#128274; Uygulandı</span></td>
+          <td>
+            {% if hv._reboot is defined and hv._reboot.rebooted %}
+              {% if reboot_ok %}<span class="badge ok">&#10003; Başarılı</span>
+              {% else %}<span class="badge fail">&#10007; Hata</span>{% endif %}
+            {% elif hv._reboot is defined and hv._reboot.applied_services is defined %}
+              <span class="badge info">&#8635; Rolling restart: {{ hv._reboot.applied_services | join(', ') }}</span>
+            {% elif hv._reboot is defined and hv._reboot.skipped | default(false) %}
+              <span class="badge na">— Atlandı (değişiklik yok)</span>
+            {% else %}
+              <span class="badge na">— localhost</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if hv._reboot is defined and hv._reboot.rebooted %}
+              {{ hv._reboot.elapsed_sec | default('?') }}s
+            {% else %}—{% endif %}
+          </td>
+          <td>
+            {% if svc_issues == 0 %}<span class="badge ok">&#10003; Tümü Çalışıyor</span>
+            {% else %}<span class="badge fail">&#10007; {{ svc_issues }} Hata</span>{% endif %}
+          </td>
+          <td>
+            {% if reboot_ok and svc_issues == 0 %}<span class="badge ok">&#10003; Başarılı</span>
+            {% elif not reboot_ok and hv._reboot is defined %}<span class="badge fail">&#10007; Reboot Hatası</span>
+            {% elif svc_issues > 0 %}<span class="badge fail">&#10007; Servis Hatası</span>
+            {% else %}<span class="badge info">&#8505; Tamam</span>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<!-- ── UYGULANAN GÜVENLİK KATMANLARI ─────────────────────────────── -->
+<div class="section">
+  <div class="section-header">
+    <span class="section-icon">&#128274;</span>
+    <h2>Uygulanan Güvenlik Yapılandırmaları</h2>
+  </div>
+  <div class="section-body">
+
+    <!-- PAM LİMİTLERİ -->
+    <h3 style="font-size:13px;font-weight:700;color:#1a2940;margin:0 0 12px;padding-bottom:6px;border-bottom:2px solid #e2e8f0">
+      &#128200; PAM Kaynak Limitleri — Önceki / Sonraki Karşılaştırması
+    </h3>
+    <table class="improve-table" style="margin-bottom:24px">
+      <thead>
+        <tr>
+          <th>Kullanıcı / Grup</th>
+          <th>Kaynak</th>
+          <th>Önceki Değer</th>
+          <th>Yeni Değer</th>
+          <th>Koruma Amacı</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>*</strong> (tüm kullanıcılar)</td><td>nproc (soft)</td><td>sınırsız</td><td>{{ pam_nproc_default_soft }}</td><td>Normal çalışma için yeterli; aşılınca uyarı</td></tr>
+        <tr><td><strong>*</strong> (tüm kullanıcılar)</td><td>nproc (hard)</td><td>sınırsız</td><td>{{ pam_nproc_default_hard }}</td><td>Fork bomb {{ pam_nproc_default_hard }} proseste duvara çarpar</td></tr>
+        <tr><td><strong>*</strong></td><td>nofile (soft)</td><td>1024</td><td>{{ pam_nofile_default_soft }}</td><td>Shell araçları için yeterli</td></tr>
+        <tr><td><strong>*</strong></td><td>nofile (hard)</td><td>4096–524288</td><td>{{ pam_nofile_default_hard }}</td><td>Dosya tanımlayıcı tükenmesi engeli</td></tr>
+        <tr><td><strong>UID &ge; {{ pam_fsize_min_uid }}</strong> (yalnız normal kullanıcılar)</td><td>fsize (soft)</td><td>sınırsız</td><td>{{ (pam_fsize_soft_kb / 1024) | int }} MB</td><td>Rapor/log dosyası için yeterli; root + sistem/servis hesapları (postgres, etcd, ...) kapsam DIŞI — yedekleme/arşiv/transfer etkilenmez</td></tr>
+        <tr><td><strong>UID &ge; {{ pam_fsize_min_uid }}</strong> (yalnız normal kullanıcılar)</td><td>fsize (hard)</td><td>sınırsız</td><td>{{ (pam_fsize_hard_kb / 1024) | int }} MB</td><td>Disk dolumu engeli</td></tr>
+        <tr><td><strong>root, postgres, etcd, haproxy, pgbouncer, keepalived{% for u in pam_fsize_exempt_users %}, {{ u }}{% endfor %}</strong></td><td>fsize</td><td>—</td><td>sınırsız (açık muafiyet)</td><td>pg_basebackup/pg_dump, WAL arşivi, etcd snapshot, büyük dosya transferi kesintisiz (savunma derinliği: isimli girdi wildcard'ı ezer)</td></tr>
+        <tr><td><strong>*</strong></td><td>core</td><td>sınırsız</td><td>{{ pam_core_hard }}</td><td>Core dump yasak (gizli veri sızıntısı)</td></tr>
+        <tr><td><strong>root</strong></td><td>nproc</td><td>sınırsız</td><td>{{ pam_nproc_root_hard }}</td><td>Yönetim araçları (Ansible, dnf) kırılmasın</td></tr>
+        <tr><td><strong>root</strong></td><td>nofile</td><td>4096</td><td>{{ pam_nofile_root_hard }}</td><td>Ansible/ssh root oturumları; 4096 yoğun yönetimde "Too many open files" üretiyordu</td></tr>
+        <tr><td><strong>postgres</strong></td><td>nproc (hard)</td><td>sınırsız</td><td>{{ pam_nproc_postgres_hard }}</td><td>max_connections + autovacuum + walsender</td></tr>
+        <tr><td><strong>postgres</strong></td><td>nofile (hard)</td><td>sınırsız</td><td>{{ pam_nofile_postgres_hard }}</td><td>Her bağlantı 1 FD; yüksek bağlantı için</td></tr>
+        <tr><td><strong>haproxy</strong></td><td>nofile (hard)</td><td>sınırsız</td><td>{{ pam_nofile_haproxy_hard }}</td><td>Her TCP bağlantısı 1 FD; yüksek trafik</td></tr>
+      </tbody>
+    </table>
+
+    <!-- SYSTEMD USER SLICE -->
+    <h3 style="font-size:13px;font-weight:700;color:#1a2940;margin:0 0 12px;padding-bottom:6px;border-bottom:2px solid #e2e8f0">
+      &#128101; Systemd User Slice İzolasyonu (Fork Bomb Koruması — Katman 2)
+    </h3>
+    <table style="margin-bottom:24px">
+      <thead>
+        <tr><th>Slice</th><th>TasksMax</th><th>MemoryMax</th><th>Açıklama</th></tr>
+      </thead>
+      <tbody>
+        {# user_slice_* resource_limits rolünün defaults'ında tanımlıdır; bu şablon
+           security rolünde render edildiğinden default() ile aynı değerler kullanılır.
+           Envanterden ezilirse (global var) buradaki değer de otomatik güncellenir. #}
+        <tr><td><code>user.slice</code></td><td>{{ user_slice_tasks_max | default(32768) }}</td><td>cgroup hiyerarşisinden</td><td>Tüm kullanıcılar için toplam güvenlik ağı</td></tr>
+        <tr><td><code>user-0.slice</code> (root)</td><td><strong>infinity</strong></td><td><strong>infinity</strong></td><td>Root her zaman SSH ile girebilir; fork bomb'dan etkilenmez</td></tr>
+        <tr><td><code>user-UID.slice</code> (normal)</td><td>{{ user_slice_user_tasks_max | default(256) }}</td><td>{{ user_slice_user_memory_max | default('1G (otomatik)', true) }}</td><td>PAM nproc hard ({{ pam_nproc_default_hard }}) ile hizalı; kullanıcı başına cgroup izolasyonu</td></tr>
+      </tbody>
+    </table>
+
+    <!-- SYSCTL -->
+    <h3 style="font-size:13px;font-weight:700;color:#1a2940;margin:0 0 12px;padding-bottom:6px;border-bottom:2px solid #e2e8f0">
+      &#9881; Kernel / Sysctl Güvenlik Parametreleri
+    </h3>
+    <table style="margin-bottom:24px">
+      <thead>
+        <tr><th>Parametre</th><th>Değer</th><th>Koruma</th><th>Saldırı Vektörü</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>kernel.randomize_va_space</code></td><td><span class="badge ok">2 (Tam)</span></td><td>ASLR — bellek adresi rastgeleleştirme</td><td>Buffer overflow, ROP saldırıları</td></tr>
+        <tr><td><code>kernel.kptr_restrict</code></td><td><span class="badge ok">1</span></td><td>Kernel pointer gizleme</td><td>Kernel exploit geliştirme</td></tr>
+        <tr><td><code>kernel.dmesg_restrict</code></td><td><span class="badge ok">1</span></td><td>dmesg normal kullanıcıya kapalı</td><td>Sistem bilgisi sızdırma</td></tr>
+        <tr><td><code>kernel.yama.ptrace_scope</code></td><td><span class="badge ok">1</span></td><td>ptrace yalnızca child prosesine</td><td>Proses enjeksiyonu</td></tr>
+        <tr><td><code>fs.suid_dumpable</code></td><td><span class="badge ok">0</span></td><td>SUID binary core dump yasak</td><td>SUID binary exploit → core dump analizi</td></tr>
+        <tr><td><code>net.ipv4.tcp_syncookies</code></td><td><span class="badge ok">1</span></td><td>SYN flood koruması</td><td>TCP SYN flood (servis reddi)</td></tr>
+        <tr><td><code>net.ipv4.conf.all.rp_filter</code></td><td><span class="badge warn">2 (loose)</span></td><td>IP spoofing koruması</td><td>Sahte kaynak IP — 2 NIC için loose zorunlu</td></tr>
+        <tr><td><code>net.ipv4.conf.all.accept_redirects</code></td><td><span class="badge ok">0</span></td><td>ICMP redirect reddi</td><td>Man-in-the-Middle (MITM)</td></tr>
+        <tr><td><code>net.ipv4.icmp_echo_ignore_broadcasts</code></td><td><span class="badge ok">1</span></td><td>Broadcast ping reddi</td><td>ICMP amplification DDoS</td></tr>
+        <tr><td><code>net.ipv4.tcp_rfc1337</code></td><td><span class="badge ok">1</span></td><td>TIME_WAIT assassination koruması</td><td>TCP session hijacking</td></tr>
+        <tr><td><code>fs.protected_hardlinks</code></td><td><span class="badge ok">1</span></td><td>Hardlink saldırısı koruması</td><td>Yetki yükseltme via hardlink</td></tr>
+        <tr><td><code>fs.protected_symlinks</code></td><td><span class="badge ok">1</span></td><td>Symlink saldırısı koruması</td><td>Race condition (TOCTOU)</td></tr>
+        <tr><td><code>vm.overcommit_memory</code></td><td><span class="badge ok">2 (Sıkı Mod)</span></td><td>Strict overcommit — CommitLimit üzerinde malloc() ENOMEM döner</td><td>CommitLimit aşıldığında tahsis reddedilir; OOM Killer yerine uygulama başlatılamaz</td></tr>
+        <tr><td><code>vm.overcommit_ratio</code></td><td><span class="badge ok">{{ sysctl_overcommit_ratio }}</span></td><td>CommitLimit = swap + RAM × {{ sysctl_overcommit_ratio }}%</td><td>Strict modda (overcommit_memory=2) CommitLimit hesabında kullanılır; swap=0 → CommitLimit = RAM'in {{ sysctl_overcommit_ratio }}%'i</td></tr>
+      </tbody>
+    </table>
+
+    <!-- SYSTEMD SERVİS SERTLEŞTİRME -->
+    <h3 style="font-size:13px;font-weight:700;color:#1a2940;margin:0 0 12px;padding-bottom:6px;border-bottom:2px solid #e2e8f0">
+      &#128736; Systemd Servis İzolasyonu (Drop-in Dosyaları)
+    </h3>
+    <table style="margin-bottom:24px">
+      <thead>
+        <tr><th>Servis</th><th>ProtectSystem</th><th>NoNewPrivileges</th><th>PrivateTmp</th><th>CapabilityBoundingSet</th><th>MemoryDenyWX</th><th>Özel Durum</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>etcd</strong></td>
+          <td><span class="badge sec">strict</span></td>
+          <td><span class="badge ok">true</span></td>
+          <td><span class="badge ok">true</span></td>
+          <td><span class="badge ok">boş (tümü kaldırıldı)</span></td>
+          <td><span class="badge ok">true</span></td>
+          <td>En kısıtlı; yalnızca /var/lib/etcd yazar</td>
+        </tr>
+        <tr>
+          <td><strong>patroni</strong></td>
+          <td><span class="badge warn">full</span></td>
+          <td><span class="badge ok">true</span></td>
+          <td><span class="badge ok">true</span></td>
+          <td><span class="badge ok">boş</span></td>
+          <td><span class="badge warn">false</span></td>
+          <td>Python JIT için WX gerekli; watchdog için PrivateDevices=false</td>
+        </tr>
+        <tr>
+          <td><strong>haproxy</strong></td>
+          <td><span class="badge warn">full</span></td>
+          <td><span class="badge ok">true</span></td>
+          <td><span class="badge ok">true</span></td>
+          <td><span class="badge warn">SYS_CHROOT SETUID SETGID</span></td>
+          <td><span class="badge ok">true</span></td>
+          <td>chroot için SYS_CHROOT; privilege drop için SETUID/SETGID; NET_BIND_SERVICE gerekmez (port ≥1024)</td>
+        </tr>
+        <tr>
+          <td><strong>keepalived</strong></td>
+          <td><span class="badge warn">full</span></td>
+          <td><span class="badge ok">true</span></td>
+          <td><span class="badge ok">true</span></td>
+          <td><span class="badge warn">NET_ADMIN NET_RAW NET_BROADCAST SETGID SETUID</span></td>
+          <td><span class="badge ok">true</span></td>
+          <td>VIP yönetimi: NET_*; AF_NETLINK (rtnetlink); vrrp_script child setgroups için SETGID/SETUID; ProtectKernelTunables=false</td>
+        </tr>
+        <tr>
+          <td><strong>pgbouncer</strong></td>
+          <td><span class="badge warn">full</span></td>
+          <td><span class="badge ok">true</span></td>
+          <td><span class="badge ok">true</span></td>
+          <td><span class="badge ok">boş</span></td>
+          <td><span class="badge ok">true</span></td>
+          <td>/run/pgbouncer SELinux bağlamı için full</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <!-- DOSYA SİSTEMİ -->
+    <h3 style="font-size:13px;font-weight:700;color:#1a2940;margin:0 0 12px;padding-bottom:6px;border-bottom:2px solid #e2e8f0">
+      &#128194; Dosya Sistemi Sertleştirme
+    </h3>
+    <table style="margin-bottom:24px">
+      <thead>
+        <tr><th>Hedef</th><th>Yapılandırma</th><th>Koruma Amacı</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>/tmp</td><td><code>tmpfs noexec,nosuid,nodev,size=512M</code></td><td>Çalıştırılabilir kod bırakma, SUID bit, aygıt dosyası, disk dolumu engeli</td></tr>
+        <tr><td>/dev/shm</td><td><code>noexec,nosuid,nodev</code></td><td>Paylaşımlı bellekte shellcode çalıştırma engeli</td></tr>
+        <tr><td>/proc</td><td><code>hidepid=2,gid=wheel</code></td><td>Kullanıcılar birbirinin proses detaylarını göremez</td></tr>
+        <tr><td>Core dump</td><td><code>kernel.core_pattern=|/bin/false</code> + systemd Storage=none</td><td>Bellek dökümü disk&amp;güvenlik riski; iki katman engel</td></tr>
+        <tr><td>umask</td><td><code>027</code> (/etc/profile.d/)</td><td>Yeni dosyalar others grubu tarafından okunamaz</td></tr>
+      </tbody>
+    </table>
+
+    <!-- SSH -->
+    <h3 style="font-size:13px;font-weight:700;color:#1a2940;margin:0 0 12px;padding-bottom:6px;border-bottom:2px solid #e2e8f0">
+      &#128272; SSH Sertleştirme
+    </h3>
+    <table style="margin-bottom:24px">
+      <thead>
+        <tr><th>Parametre</th><th>Değer</th><th>Gerekçe</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>PasswordAuthentication</td><td><span class="badge ok">no</span></td><td>Brute-force ile parola kırma imkansız</td></tr>
+        <tr><td>PermitRootLogin</td><td><span class="badge warn">without-password</span></td><td>Ansible key auth gerektirir; parola girişi kapalı</td></tr>
+        <tr><td>MaxAuthTries</td><td>3</td><td>3 başarısız denemede bağlantı kesilir (varsayılan 6)</td></tr>
+        <tr><td>LoginGraceTime</td><td>30s</td><td>30 saniyede giriş yapılmazsa kes (varsayılan 120s)</td></tr>
+        <tr><td>MaxStartups</td><td>10:30:20</td><td>Bağlantı flood: 10'dan sonra %30, 20'den sonra %100 ret</td></tr>
+        <tr><td>ClientAliveInterval</td><td>300s</td><td>5 dakika inaktivite → oturum kesilir</td></tr>
+        <tr><td>X11/TCP/AgentForwarding</td><td><span class="badge ok">no</span></td><td>Tünel saldırısı, anahtar zinciri takibi engeli</td></tr>
+        <tr><td>KexAlgorithms</td><td>curve25519, DH-group16/18-sha512</td><td>1024-bit DH (Logjam) kaldırıldı</td></tr>
+        <tr><td>Ciphers</td><td>chacha20-poly1305, aes-gcm</td><td>CBC modu (BEAST, Lucky13) kaldırıldı</td></tr>
+        <tr><td>MACs</td><td>-etm varyantları</td><td>Encrypt-then-MAC; padding oracle saldırıları imkansız</td></tr>
+        <tr><td>SSH Hız Sınırı (firewalld)</td><td>6 bağlantı/dakika</td><td>Brute-force araçları dakikada 100+ dener; engellendi</td></tr>
+      </tbody>
+    </table>
+
+    <!-- AUDİT -->
+    <h3 style="font-size:13px;font-weight:700;color:#1a2940;margin:0 0 12px;padding-bottom:6px;border-bottom:2px solid #e2e8f0">
+      &#128221; Audit Loglama (auditd)
+    </h3>
+    <table>
+      <thead>
+        <tr><th>Kural Kategorisi</th><th>Anahtar</th><th>Ne İzleniyor</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Kimlik Yönetimi</td><td><code>identity</code></td><td>/etc/passwd, /etc/shadow, /etc/group, /etc/gshadow değişimleri</td></tr>
+        <tr><td>Yetki Yükseltme</td><td><code>privilege_escalation</code></td><td>sudo, su, newgrp, chsh çalıştırma</td></tr>
+        <tr><td>Kullanıcı Yönetimi</td><td><code>user_management</code></td><td>useradd, userdel, usermod, groupadd, groupdel</td></tr>
+        <tr><td>Kernel Modülü</td><td><code>kernel_modules</code></td><td>insmod, rmmod, modprobe (rootkit belirtisi)</td></tr>
+        <tr><td>Fork Aktivitesi</td><td><code>fork_activity</code></td><td>başarısız fork/clone/vfork/clone3 (nproc sınırı, EAGAIN) - UID>=1000 kullanıcılarda süreç patlaması tespiti</td></tr>
+        <tr><td>SSH Yapılandırması</td><td><code>ssh_config</code></td><td>/etc/ssh/sshd_config ve sshd_config.d/ değişimleri</td></tr>
+        <tr><td>Ağ Yapılandırması</td><td><code>network_config</code></td><td>sethostname, setdomainname, /etc/hosts</td></tr>
+        <tr><td>Servis Yapılandırmaları</td><td><code>patroni_config, etcd_config, haproxy_config</code></td><td>Kurulu servisin config dizini (servis bazlı koşullu)</td></tr>
+        <tr><td>Systemd Değişikliği</td><td><code>systemd_config</code></td><td>/etc/systemd/system/ ve /usr/lib/systemd/system/</td></tr>
+        <tr><td>Erişim Reddi</td><td><code>access_denied</code></td><td>EPERM/EACCES — kırılma girişimi tespiti</td></tr>
+      </tbody>
+    </table>
+
+  </div>
+</div>
+
+<!-- ── REBOOT SONUÇLARI ───────────────────────────────────────────── -->
+<div class="section">
+  <div class="section-header">
+    <span class="section-icon">&#128260;</span>
+    <h2>Yeniden Başlatma Sonuçları</h2>
+  </div>
+  <div class="section-body" style="padding:0">
+    <table>
+      <thead>
+        <tr><th>Sunucu</th><th>Reboot</th><th>Süre</th><th>Önceki Kernel</th><th>Sonraki Kernel</th><th>Durum</th></tr>
+      </thead>
+      <tbody>
+        {% for host in ns.hosts %}
+        {%- set hv = hostvars[host] -%}
+        <tr>
+          <td><strong>{{ host }}</strong></td>
+          <td>
+            {% if hv._reboot is defined and hv._reboot.rebooted %}
+              {% if hv._reboot.success %}<span class="badge ok">&#10003; Başarılı</span>
+              {% else %}<span class="badge fail">&#10007; Başarısız</span>{% endif %}
+            {% elif hv._reboot is defined and hv._reboot.applied_services is defined %}
+              <span class="badge info">&#8635; Rolling restart</span>
+            {% elif hv._reboot is defined and hv._reboot.skipped | default(false) %}
+              <span class="badge na">— Atlandı (değişiklik yok)</span>
+            {% else %}<span class="badge na">— Reboot yok (localhost)</span>{% endif %}
+          </td>
+          <td>
+            {% if hv._reboot is defined and hv._reboot.rebooted %}
+              <strong>{{ hv._reboot.elapsed_sec | default('?') }}</strong> saniye
+            {% else %}—{% endif %}
+          </td>
+          <td><code>{{ hv._pre.kernel | default('?') }}</code></td>
+          <td><code>{{ hostvars[host].ansible_kernel | default(hv._pre.kernel) | default('?') }}</code></td>
+          <td>
+            {% if hv._reboot is defined and hv._reboot.success %}<span class="badge ok">&#10003; OK</span>
+            {% elif hv._reboot is defined %}<span class="badge fail">&#10007; HATA</span>
+            {% else %}<span class="badge na">—</span>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<!-- ── SERVİS DURUMU KARŞILAŞTIRMASI ─────────────────────────────── -->
+<div class="section">
+  <div class="section-header">
+    <span class="section-icon">&#128202;</span>
+    <h2>Servis Durumu — Reboot Öncesi / Sonrası Karşılaştırması</h2>
+  </div>
+  <div class="section-body" style="padding:0">
+    <table>
+      <thead>
+        <tr>
+          <th>Sunucu</th>
+          <th>etcd</th>
+          <th>patroni</th>
+          <th>haproxy</th>
+          <th>keepalived</th>
+          <th>pgbouncer</th>
+          <th>auditd</th>
+          <th>firewalld</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for host in ns.hosts %}
+        {%- set hv = hostvars[host] -%}
+        {%- set pre = hv._pre.services | default({}) -%}
+        {%- set post = hv._post.services | default({}) -%}
+        <tr>
+          <td>
+            <strong>{{ host }}</strong><br>
+            <span style="font-size:10px;color:#888">
+              Önceki → Sonraki
+            </span>
+          </td>
+          {% for svc in ['etcd','patroni','haproxy','keepalived','pgbouncer','auditd','firewalld'] %}
+          <td>
+            {{ svc_badge(pre.get(svc, 'kurulu-degil')) }}<br>
+            <span style="font-size:10px;color:#666">&#8595;</span><br>
+            {{ svc_diff(pre.get(svc,'kurulu-degil'), post.get(svc,'kurulu-degil')) }}
+          </td>
+          {% endfor %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<!-- ── DOSYA BÜTÜNLÜĞÜ (AIDE) + KURULUM ANI GÜNCELLEMESİ ── -->
+<div class="section">
+  <div class="section-header">
+    <span class="section-icon">&#128737;</span>
+    <h2>Dosya bütünlüğü (AIDE) ve kurulum anı OS güncellemesi</h2>
+  </div>
+  <div class="section-body">
+    <p style="font-size:12px;color:#555">AIDE her gün 03:30–03:45 arasında düşük öncelikle çalışır; yalnız fark bulunca
+    <code>journalctl -t aide-check</code> kaydı düşer ve <code>aidecheck.service</code> başarısız görünür.
+    Veri dizinleri (PGDATA, WAL, pgBackRest deposu, etcd, PCP arşivi, journal) kapsam dışıdır.
+    Taban çizgisi kurulum sonunda (13) ve her yama sonunda (19) otomatik güncellenir.</p>
+    <table>
+      <thead><tr><th>Sunucu</th><th>AIDE</th><th>Veritabanı</th><th>Günlük kontrol</th><th>Sonraki kontrol</th><th>Kapsam dışı</th><th>Kurulum anı güncelleme</th></tr></thead>
+      <tbody>
+        {% for host in ns.hosts %}
+        {%- set a = dict((hostvars[host]._post.aide | default('aide=?')).split('|') | select('search', '=') | map('split', '=', 1) | list) -%}
+        {%- set og = hostvars[host]._post.os_guncelleme | default('kayit-yok') -%}
+        <tr>
+          <td><strong>{{ host }}</strong></td>
+          <td>{{ a.get('aide', '?') }}</td>
+          <td>{{ a.get('db', '?') }}</td>
+          <td>{{ a.get('timer', '?') }}</td>
+          <td>{{ a.get('sonraki', '?') }}</td>
+          <td>{{ a.get('haric', '?') }} dizin</td>
+          <td style="font-size:11px">{% if og is string and og == 'kayit-yok' %}kayıt yok (çalışan kümede kurulum anı güncellemesi yapılmaz — 19-kontrollu-yama){% else %}{%- set j = og if og is mapping else (og | from_json) -%}{{ j.guncellenen_paket_sayisi }} paket · {{ j.cekirdek_once }} → {{ j.cekirdek_sonra }} · reboot {{ 'evet' if (j.yeniden_baslatildi | string | lower) == 'true' else 'hayır' }} · kalan güvenlik yaması {{ j.kalan_guvenlik_yamasi }} · {{ j.tarih }}{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<!-- ── SUNUCU BAZLI DOĞRULAMA DEĞERLERİ ───────────────────────────── -->
+<div class="section">
+  <div class="section-header">
+    <span class="section-icon">&#128270;</span>
+    <h2>Sunucu Bazlı Doğrulama Değerleri</h2>
+  </div>
+  <div class="section-body">
+    {% for host in ns.hosts %}
+    {%- set hv = hostvars[host] -%}
+    <div class="host-section">
+      <div class="host-header">
+        <h3>&#128421; {{ host }}</h3>
+        <div class="host-meta">{{ hv._pre.os | default('?') }} | {{ hv._pre.memory_mb | default('?') }} MB RAM | {{ hv._pre.cpu_count | default('?') }} vCPU</div>
+      </div>
+      <div class="host-body">
+        <div class="layer-grid" style="padding:16px">
+
+          <!-- Sysctl -->
+          <div class="layer-box">
+            <h4>&#9881; Sysctl Değerleri (Doğrulandı)</h4>
+            {% if hv._post.sysctl is defined %}
+            {% for line in hv._post.sysctl.split('\n') if line.strip() %}
+            {%- set parts = line.split('=') -%}
+            {%- if parts | length == 2 -%}
+            <div class="kv-row">
+              <span class="kv-key"><code>{{ parts[0] }}</code></span>
+              <span class="kv-val">{{ parts[1] }}</span>
+            </div>
+            {%- endif -%}
+            {% endfor %}
+            {% else %}
+            <span class="badge na">Veri yok</span>
+            {% endif %}
+          </div>
+
+          <!-- /tmp ve /proc -->
+          <div class="layer-box">
+            <h4>&#128194; Dosya Sistemi ve Slice</h4>
+            <div class="kv-row">
+              <span class="kv-key">/tmp seçenekleri</span>
+              <span class="kv-val" style="font-size:11px;word-break:break-all">
+                {% if hv._post.tmp_opts is defined %}{{ hv._post.tmp_opts }}{% else %}?{% endif %}
+              </span>
+            </div>
+            {% if hv._post.slice is defined %}
+            {% for line in hv._post.slice.split('\n') if line.strip() %}
+            {%- set parts = line.split('=') -%}
+            {%- if parts | length == 2 -%}
+            <div class="kv-row">
+              <span class="kv-key"><code>{{ parts[0] | replace('_',' ') }}</code></span>
+              <span class="kv-val">{{ parts[1] }}</span>
+            </div>
+            {%- endif -%}
+            {% endfor %}
+            {% endif %}
+            <div class="kv-row">
+              <span class="kv-key">Audit kural sayısı</span>
+              <span class="kv-val">{{ hv._post.audit_rules | default('?') }}</span>
+            </div>
+          </div>
+
+          <!-- Drop-in dosyaları -->
+          <div class="layer-box">
+            <h4>&#128736; Systemd Drop-in Dosyaları</h4>
+            {% if hv._post.dropins is defined and hv._post.dropins | length > 0 %}
+            {% for f in hv._post.dropins %}
+            <div class="kv-row">
+              <span class="kv-key" style="font-size:11px"><code>{{ f | replace('/etc/systemd/system/','') }}</code></span>
+              <span class="badge ok" style="font-size:10px">&#10003;</span>
+            </div>
+            {% endfor %}
+            {% else %}
+            <span class="badge na">Drop-in yok</span>
+            {% endif %}
+            {% if hv._post.semodule_list is defined and (hv._post.semodule_list | select('match', '^my-') | list | length) > 0 %}
+            <div style="margin-top:8px;padding-top:8px;border-top:1px solid #dde">
+              <div style="font-size:10px;font-weight:700;color:#4a1d96;margin-bottom:4px;text-transform:uppercase;letter-spacing:.5px">SELinux Yerel Modüller</div>
+              {% for mod in hv._post.semodule_list | select('match', '^my-') %}
+              <div class="kv-row">
+                <span class="kv-key" style="font-size:11px"><code>{{ mod }}</code></span>
+                <span class="badge sec" style="font-size:10px">&#10003;</span>
+              </div>
+              {% endfor %}
+            </div>
+            {% endif %}
+          </div>
+
+          <!-- Servis detayı -->
+          <div class="layer-box">
+            <h4>&#9654; Servis Durumları (Reboot Sonrası)</h4>
+            {% if hv._post.svc_detail is defined %}
+            {% for line in hv._post.svc_detail.split('\n') if line.strip() %}
+            {%- set parts = line.split('=') -%}
+            {%- if parts | length == 2 -%}
+            <div class="kv-row">
+              <span class="kv-key"><code>{{ parts[0] }}</code></span>
+              {{ svc_badge(parts[1]) }}
+            </div>
+            {%- endif -%}
+            {% endfor %}
+            {% else %}
+            <span class="badge na">Veri yok</span>
+            {% endif %}
+          </div>
+
+        </div>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+</div>
+
+<!-- ── OOM KORUMA DURUMU ──────────────────────────────────────────── -->
+<div class="section">
+  <div class="section-header">
+    <span class="section-icon">&#128737;</span>
+    <h2>OOM Killer Koruması — Servis Öncelik Tablosu</h2>
+  </div>
+  <div class="section-body" style="padding:0">
+    <table>
+      <thead>
+        <tr><th>Servis / Kullanıcı</th><th>OOMScoreAdjust</th><th>MemorySwapMax</th><th>Bellek Baskısında Davranış</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>etcd, patroni, haproxy, keepalived, pgbouncer, sshd</strong></td><td><span class="badge ok">-1000</span></td><td>0</td><td>OOM Killer tarafından <strong>asla seçilmez</strong></td></tr>
+        <tr><td>Normal kullanıcı SSH oturumu</td><td><span class="badge warn">+500</span></td><td>—</td><td>Bellek baskısında <strong>önce hedef alınır</strong> (servisler korunur)</td></tr>
+        <tr><td>root SSH oturumu</td><td>0 (varsayılan)</td><td>—</td><td>Orta öncelik</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<!-- ── SELinux AVC TANI ────────────────────────────────────────────── -->
+{%- set ns_avc = namespace(has_avc=false) -%}
+{%- for host in ns.hosts -%}
+  {%- set hv = hostvars[host] -%}
+  {%- if hv._post.avc_log is defined and hv._post.avc_log | length > 5 -%}
+    {%- set ns_avc.has_avc = true -%}
+  {%- endif -%}
+{%- endfor -%}
+{% if ns_avc.has_avc or true %}
+<div class="section">
+  <div class="section-header">
+    <span class="section-icon">&#128270;</span>
+    <h2>SELinux AVC Tanı — Reboot Sonrası Denetim Kayıtları</h2>
+  </div>
+  <div class="section-body">
+    {% for host in ns.hosts %}
+    {%- set hv = hostvars[host] -%}
+    {%- set has_avc = hv._post.avc_log is defined and hv._post.avc_log | length > 10 -%}
+    {%- set has_journal = hv._post.journal_log is defined and hv._post.journal_log | length > 10 -%}
+    {% if has_avc or has_journal %}
+    <h3 style="font-size:13px;font-weight:700;color:#1a2940;margin:0 0 8px;padding-bottom:4px;border-bottom:2px solid #e2e8f0">
+      &#128421; {{ host }}
+    </h3>
+    {% if has_avc %}
+    <p style="font-size:12px;color:#555;margin-bottom:6px"><strong>ausearch -m avc -ts boot</strong> çıktısı (son 100 satır):</p>
+    <pre class="log-block avc">{{ hv._post.avc_log | default('') | e }}</pre>
+    {% else %}
+    <p class="avc-ok" style="font-size:12px;margin-bottom:4px">&#10003; AVC denial kaydı bulunamadı (ausearch boş döndü)</p>
+    {% endif %}
+    {% if has_journal %}
+    <p style="font-size:12px;color:#555;margin:10px 0 6px"><strong>journalctl</strong> (haproxy/keepalived, son 20 satır):</p>
+    <pre class="log-block journal">{{ hv._post.journal_log | default('') | e }}</pre>
+    {% endif %}
+    <div style="margin-bottom:16px"></div>
+    {% endif %}
+    {% endfor %}
+    {% if not ns_avc.has_avc %}
+    <p style="color:#155724;font-size:13px">&#10003; Hiçbir host'ta AVC denial tespit edilmedi — SELinux politikası geçerli.</p>
+    {% endif %}
+  </div>
+</div>
+{% endif %}
+
+<!-- ── DÜZELTMELER VE İYİLEŞTİRMELER ────────────────────────────── -->
+<div class="section">
+  <div class="section-header">
+    <span class="section-icon">&#128295;</span>
+    <h2>Uygulama Sürecinde Tespit Edilen ve Giderilen Sorunlar</h2>
+  </div>
+  <div class="section-body" style="padding:0">
+    <table>
+      <thead>
+        <tr><th>#</th><th>Sorun</th><th>Etkilenen Servis</th><th>Kök Neden</th><th>Çözüm</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>1</td>
+          <td>auditd restart başarısız</td>
+          <td>auditd</td>
+          <td>RHEL 9: <code>auditd.service</code> içinde <code>RefuseManualStart=yes</code></td>
+          <td>Ansible handler <code>service auditd restart</code> (SysV compat) kullanır</td>
+        </tr>
+        <tr>
+          <td>2</td>
+          <td>Fork bomb sonrası root SSH kesildi</td>
+          <td>user.slice</td>
+          <td><code>user.slice TasksMax=512</code> tüm kullanıcılar arasında paylaşılıyordu</td>
+          <td><code>user-0.slice TasksMax=infinity</code> + <code>user.slice=32768</code> + per-user slice</td>
+        </tr>
+        <tr>
+          <td>3</td>
+          <td>OOMScoreAdjust bilinmiyor</td>
+          <td>Tüm servisler</td>
+          <td>Yanlış anahtar adı: <code>OOMScoreAdjust</code> (systemd 252 bilmiyor)</td>
+          <td><code>OOMScoreAdjust</code> olarak düzeltildi</td>
+        </tr>
+        <tr>
+          <td>4</td>
+          <td>etcd başlamıyor (status=226/NAMESPACE)</td>
+          <td>etcd</td>
+          <td><code>ReadWritePaths</code> içinde olmayan <code>/run/etcd</code> ve <code>/backup</code></td>
+          <td><code>ReadWritePaths=/var/lib/etcd</code> — yalnızca var olan dizin</td>
+        </tr>
+        <tr>
+          <td>5</td>
+          <td>Audit kuralları HAProxy'de hata</td>
+          <td>auditd</td>
+          <td>Patroni/etcd/PG yolları HAProxy node'larında yok; inode çözülemiyor</td>
+          <td><code>ansible_facts.services</code> ile koşullu bloklar; servis yoksa kural eklenmez</td>
+        </tr>
+        <tr>
+          <td>6</td>
+          <td>haproxy/keepalived reboot sonrası başlamıyor</td>
+          <td>haproxy, keepalived</td>
+          <td>
+            (a) <code>NoNewPrivileges=true</code> → SELinux <code>nnp_transition</code> gerekiyor<br>
+            (b) <code>/run/haproxy</code> reboot sonrası yok — paket tmpfiles.d sağlamıyor, haproxy.service RuntimeDirectory içermiyor
+          </td>
+          <td>
+            (a) <code>my-haproxy.te</code> + <code>my-keepalived.te</code> SELinux modülleri<br>
+            (b) <code>RuntimeDirectory=haproxy</code> drop-in'e eklendi + <code>/etc/tmpfiles.d/haproxy-run.conf</code>
+          </td>
+        </tr>
+        <tr>
+          <td>7</td>
+          <td>Servis karşılaştırma tablosu <code>stopped</code> gösterirken detay <code>failed</code> gösteriyordu</td>
+          <td>Rapor</td>
+          <td><code>ansible.builtin.service_facts</code> bazı durumlarda <code>failed</code>→<code>stopped</code> dönüştürüyor (zamanlama farkı)</td>
+          <td>Hem AŞAMA 1 hem AŞAMA 4 artık özel shell ile durum toplama yapıyor; <code>running</code>/<code>failed</code>/<code>stopped</code>/<code>kurulu-degil</code> normalize edildi</td>
+        </tr>
+        <tr>
+          <td>8</td>
+          <td>haproxy: <code>Cannot chroot(/var/lib/haproxy)</code></td>
+          <td>haproxy</td>
+          <td>
+            <code>CapabilityBoundingSet=</code> (boş) tüm Linux capability'leri kaldırır;<br>
+            <code>chroot()</code> syscall için <code>CAP_SYS_CHROOT</code>, privilege drop için <code>CAP_SETUID/SETGID</code> gereklidir
+          </td>
+          <td><code>CapabilityBoundingSet=CAP_SYS_CHROOT CAP_SETUID CAP_SETGID</code> — yalnızca gerekli 3 capability tutuldu</td>
+        </tr>
+        <tr>
+          <td>9</td>
+          <td>keepalived: <code>Cannot open netlink socket (Address family not supported)</code></td>
+          <td>keepalived</td>
+          <td>
+            <code>RestrictAddressFamilies</code>'da <code>AF_NETLINK</code> eksikti;<br>
+            keepalived VRRP rtnetlink soketini VIP ekle/kaldır ve arayüz durumu izleme için kullanır.<br>
+            Netlink olmadan arayüz keşfi de başarısız olur → <em>interface not found</em> cascade hatası
+          </td>
+          <td><code>RestrictAddressFamilies</code>'a <code>AF_NETLINK</code> eklendi</td>
+        </tr>
+        <tr>
+          <td>10</td>
+          <td>keepalived: <code>Couldn't setgroups: 0 (Operation not permitted)</code></td>
+          <td>keepalived</td>
+          <td>
+            <code>vrrp_script</code> child process her çalıştığında <code>setgroups()</code> çağırır;<br>
+            <code>CAP_SETGID</code> (ve <code>CAP_SETUID</code>) <code>CapabilityBoundingSet</code>'te yoktu
+          </td>
+          <td><code>CapabilityBoundingSet</code>'e <code>CAP_SETGID CAP_SETUID</code> eklendi</td>
+        </tr>
+        <tr>
+          <td>11</td>
+          <td>haproxy: <code>sendmsg() failed in logger #1: No such file or directory</code></td>
+          <td>haproxy</td>
+          <td>
+            <code>haproxy.cfg</code>: <code>log /dev/log</code> — chroot(<code>/var/lib/haproxy</code>) sonrası<br>
+            <code>/var/lib/haproxy/dev/log</code> aranır; bu socket mevcut değildi
+          </td>
+          <td>
+            <code>/var/lib/haproxy/dev/</code> dizini oluşturuldu (<code>setype: var_log_t</code>);<br>
+            <code>/etc/rsyslog.d/haproxy-chroot.conf</code>: <code>$AddUnixListenSocket /var/lib/haproxy/dev/log</code>
+          </td>
+        </tr>
+        <tr>
+          <td>12</td>
+          <td>haproxy node reboot süresi 22s → 103s arttı</td>
+          <td>LB düğümleri (boot)</td>
+          <td>
+            <code>/var/lib/haproxy/dev/</code> dizini <code>haproxy_var_lib_t</code> SELinux tipindeydi;<br>
+            <code>rsyslogd_t</code> bu tipte socket <code>bind()</code> yapamaz → rsyslog boot'ta ~80s bloklandı;<br>
+            rsyslog'a bağımlı servisler de gecikmeli başladı
+          </td>
+          <td>
+            <code>setype: var_log_t</code> + <code>sefcontext</code> + <code>restorecon</code> ile kalıcı SELinux tipi düzeltildi;<br>
+            rsyslog artık socket'i oluşturabilir, boot gecikmesi ortadan kalkar
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+</div><!-- /container -->
+
+<footer>
+  Güvenlik Sertleştirme Raporu — Üretildi: {{ ansible_date_time.iso8601 }} |
+  Ansible {{ ansible_version.full | default('?') }} |
+  03-security.yml
+</footer>
+
+</body>
+</html>

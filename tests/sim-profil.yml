@@ -1,0 +1,75 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# Tek profil simülasyonu: auto_tune rol task'larını sahte fact'lerle çalıştır
+# ve invaryantları assert et. auto-tune-simulasyon.yml tarafından include edilir.
+
+- name: "[{{ prof.name }}] PostgreSQL hesaplamaları (roles/auto_tune/tasks/patroni.yml)"
+  ansible.builtin.include_role:
+    name: auto_tune
+    tasks_from: patroni
+  vars:
+    ansible_memtotal_mb: "{{ prof.ram }}"
+    ansible_processor_vcpus: "{{ prof.cpu }}"
+    ansible_mounts:
+      - { mount: "/var/lib/pgwal", size_total: "{{ prof.wal_fs | int * 1048576 }}" }
+    separate_wal: true
+    pg_max_connections: "{{ prof.conns }}"
+    pg_max_slot_wal_keep_size: "8072MB"   # yalnız fs-bulunamadı fallback dalı için
+
+- name: "[{{ prof.name }}] HAProxy/PgBouncer hesaplamaları (roles/auto_tune/tasks/haproxy.yml)"
+  ansible.builtin.include_role:
+    name: auto_tune
+    tasks_from: haproxy
+  vars:
+    ansible_memtotal_mb: "{{ prof.ram }}"
+    ansible_processor_vcpus: "{{ prof.cpu }}"
+    pg_max_connections: "{{ prof.conns }}"
+    pg_superuser_reserved_connections: 5
+
+- name: "[{{ prof.name }}] Hesaplanan değerler"
+  ansible.builtin.debug:
+    msg: >-
+      sb={{ _at_sb_mb }}MB ecs={{ _at_ecs_mb }}MB wm={{ _at_work_mem_mb }}MB
+      max_wal={{ _at_max_wal_mb }}MB wal_keep={{ _at_wal_keep_mb }}MB
+      slot={{ _at_slot_wal_mb | default('fs-yok') }}MB wal_fs={{ _at_wal_fs_mb }}MB
+      hugepages={{ _at_hugepages }} (={{ _at_hugepages | int * 2 }}MB)
+      | haproxy: nbthread={{ _at_nbthread }} maxconn={{ _at_maxconn }}
+      | pgbouncer: cc={{ _at_pgb_max_cc }} pool={{ _at_pgb_pool }}
+      reserve={{ _at_pgb_reserve }} instances={{ _at_pgb_instances }}
+
+- name: "[{{ prof.name }}] İNVARYANT KONTROLLERİ"
+  ansible.builtin.assert:
+    quiet: true
+    fail_msg: >-
+      [{{ prof.name }}] İNVARYANT İHLALİ —
+      max_wal={{ _at_max_wal_mb }} wal_keep={{ _at_wal_keep_mb }}
+      slot={{ _at_slot_wal_mb | default(-1) }} wal_fs={{ prof.wal_fs }}
+      sb={{ _at_sb_mb }} wm={{ _at_work_mem_mb }}
+      pgb_toplam={{ _at_pgb_instances | int * (_at_pgb_pool | int + _at_pgb_reserve | int) }}
+    that:
+      # I1: WAL diski asla taşamaz (max_wal + wal_keep + 3GB rezerv ≤ fs)
+      - (_at_max_wal_mb | int) + (_at_wal_keep_mb | int) + 3072 <= (prof.wal_fs | int)
+      # I2: slot tavanı tanımlı ve ≥ 2048 (negatif imkânsız)
+      - (_at_slot_wal_mb | int) >= 2048
+      # I3: shared_buffers tavan içinde; hugepage rezervi RAM'in yarısından az
+      # (rol defaults'u include_role kapsamı dışında görünmez → default() ile
+      #  aynı değerler; tavan değişirse buradaki fallback'i de güncelle)
+      - (_at_sb_mb | int) <= (auto_tune_shared_buffers_max_mb | default(65536) | int)
+      - (_at_hugepages | int * 2) < (prof.ram | int // 2) + (prof.ram | int // 4)
+      # I4: work_mem clamp içinde
+      - (_at_work_mem_mb | int) >= (auto_tune_work_mem_min_mb | default(4) | int)
+      - (_at_work_mem_mb | int) <= (auto_tune_work_mem_max_mb | default(256) | int)
+      # I5: pgbouncer toplam tavanı superuser-dışı slotları aşamaz
+      - (_at_pgb_instances | int) * ((_at_pgb_pool | int) + (_at_pgb_reserve | int))
+        <= (prof.conns | int) - 5
+      # I6: kritik değerler pozitif
+      - (_at_max_wal_mb | int) > 0
+      - (_at_wal_keep_mb | int) > 0
+      - (_at_pgb_pool | int) > 0
+      - (_at_mmwm_mb | int) > 0
+      - (_at_wal_buffers_mb | int) > 0
+
+- name: "[{{ prof.name }}] GEÇTİ ✓"
+  ansible.builtin.debug:
+    msg: "{{ prof.name }}: tüm invaryantlar sağlandı."

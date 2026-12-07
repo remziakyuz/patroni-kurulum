@@ -1,0 +1,264 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  journald — kalıcı depolama + boyut tavanı + rate limit
+#
+#  RHEL 9 varsayılanı Storage=auto: /var/log/journal YOKSA loglar
+#  /run/log/journal'da (tmpfs) tutulur → REBOOT'TA KAYBOLUR. HA kümede
+#  failover sonrası kök neden analizi için kalıcı log ZORUNLUDUR.
+#  SystemMaxUse + KeepFree tavanları disk taşmasını imkânsız kılar.
+#
+#  v1.1 — kanıt penceresi ve tavan hesabı:
+#   • KANIT PENCERESİ kararı: /var/log/journal AYRI bir dosya sisteminde
+#     (kendi LV'si) ise saklama ZAMAN değil BOYUT tabanlıdır — journald
+#     alanın %{{ logging_journald_dedicated_pct }}'ini kullanabilir ve
+#     MaxRetentionSec YAZILMAZDI. v1.2:
+#     saklama EN AZ {{ logging_journald_min_retention_days }} gün (ölçümle doğrulanır, sığmazsa
+#     koşu düşer), alan yetiyorsa {{ logging_journald_max_retention_days }} gün — üst sınır her iki
+#     kipte yazılır; MaxFileSec=1day ile her gün ayrı dosya.
+#   • systemd 252 (RHEL 9) SystemMaxUse/KeepFree için YÜZDE DEĞERİ KABUL
+#     ETMEZ (günlük iletisi: "Failed to parse size value, ignoring: 85%") —
+#     yüzde burada MiB'e çevrilerek yazılır.
+#   • DÜZELTME: logging_journald_keep_free '1G%' yazılmıştı; journald
+#     satırı ayrıştıramayıp SESSİZCE yok sayıyordu (günlük iletisi:
+#     "50-patroni-kurulum.conf:9: Failed to parse size value, ignoring:
+#     1G%") → KeepFree koruması fiilen YOKTU.
+# =====================================================================
+
+- name: /var/log/journal dizini (kalıcı depolama)
+  ansible.builtin.file:
+    path: /var/log/journal
+    state: directory
+    owner: root
+    group: systemd-journal
+    mode: "2755"
+
+# tmpfiles kuralı ACL'leri (systemd-journal grubuna okuma) tamamlar
+- name: journal dizini tmpfiles kurallarını uygula
+  ansible.builtin.command: systemd-tmpfiles --create --prefix /var/log/journal
+  changed_when: false
+
+# ── Journal alanı tespiti ve tavan hesabı ────────────────────────────
+# `findmnt --target` /var/log/journal dizinini TAŞIYAN mount noktasını
+# verir. Dört olasılık vardır ve politika buna göre değişir:
+#
+#   /var/log/journal  → ADANMIŞ LV   : alan yalnız journal'ındır
+#                                       → %{{ logging_journald_dedicated_pct }} kullan,
+#                                         %{{ logging_journald_keep_free_pct }} boş bırak,
+#                                         (zaman üst sınırı da yazılır — v1.2)
+#   /var/log          → log LV       : alan diğer loglarla PAYLAŞIMLI
+#   /var              → var LV       : alan tüm /var ile PAYLAŞIMLI
+#   /                 → root         : alan TÜM sistemle PAYLAŞIMLI
+#
+# Paylaşımlı üç durumda journal "misafir"dir: dosya sisteminin
+# %{{ logging_journald_shared_pct }}'ini geçmez (üstüne
+# {{ logging_journald_shared_max_mb }} MiB mutlak tavan) ve
+# %{{ logging_journald_shared_keep_free_pct }} boş alan bırakır — bu,
+# systemd'nin kendi varsayılan politikasıyla (MaxUse %10 / KeepFree %15)
+# aynı ŞEKİLDİR, yalnız tavan bizim değerimizdir. Ayrıca
+# MaxRetentionSec={{ logging_journald_max_retention }} zaman sınırı uygulanır.
+#
+# NEDEN sabit değer DEĞİL: önceki sürüm
+# paylaşımlı durumda dosya sistemi boyutuna BAKMADAN sabit 2G yazıyordu.
+# İşletim sistemini bizim kurmadığımız bir ortamda /var ya da / küçük
+# olabilir (ör. 8 GiB root); 2G'lik tavan PGDATA/denetim loglarıyla aynı
+# alanı paylaşan sunucuda haksız pay demektir. Artık tavan alanın
+# yüzdesinden türetilir ve KeepFree her durumda taşmayı engeller.
+- name: "journal alanı tespiti ve tavan hesabı"
+  ansible.builtin.shell: |
+    set -o pipefail
+    HEDEF=$(findmnt -no TARGET --target /var/log/journal 2>/dev/null | head -1)
+    BAYT=$(findmnt -bno SIZE   --target /var/log/journal 2>/dev/null | head -1)
+    BOS=$(findmnt  -bno AVAIL  --target /var/log/journal 2>/dev/null | head -1)
+    KAYNAK=$(findmnt -no SOURCE --target /var/log/journal 2>/dev/null | head -1)
+    BAYT=${BAYT:-0}; BOS=${BOS:-0}
+    MB=$(( BAYT / 1048576 ))
+    BOS_MB=$(( BOS / 1048576 ))
+    if [ "$HEDEF" = "/var/log/journal" ]; then
+      ADANMIS=evet
+      MAX=$(( MB * {{ logging_journald_dedicated_pct | int }} / 100 ))
+      KEEP=$(( MB * {{ logging_journald_keep_free_pct | int }} / 100 ))
+      KIP="adanmis LV (%{{ logging_journald_dedicated_pct }} pay) + {{ logging_journald_max_retention }}"
+    else
+      ADANMIS=hayir
+      MAX=$(( MB * {{ logging_journald_shared_pct | int }} / 100 ))
+      TAVAN={{ logging_journald_shared_max_mb | int }}
+      [ "$MAX" -gt "$TAVAN" ] && MAX=$TAVAN
+      KEEP=$(( MB * {{ logging_journald_shared_keep_free_pct | int }} / 100 ))
+      KIP="PAYLASIMLI alan ($HEDEF): %{{ logging_journald_shared_pct }} pay / %{{ logging_journald_shared_keep_free_pct }} bos + {{ logging_journald_max_retention }}"
+    fi
+    ALT={{ logging_journald_min_mb | int }}
+    [ "$MAX"  -lt "$ALT" ] && MAX=$ALT
+    [ "$KEEP" -lt "$ALT" ] && KEEP=$ALT
+    echo "hedef=${HEDEF:-bilinmiyor}|kaynak=${KAYNAK:-bilinmiyor}|fs_mb=${MB}|bos_mb=${BOS_MB}|adanmis=${ADANMIS}|max_mb=${MAX}|keep_mb=${KEEP}|kip=${KIP}"
+  register: _journal_fs
+  changed_when: false
+  check_mode: false
+
+- name: "journal alan kararı"
+  ansible.builtin.set_fact:
+    _journal_alan: >-
+      {{ dict(_journal_fs.stdout | trim | split('|')
+              | map('split', '=', 1) | list) }}
+
+- name: "journal tavanları"
+  ansible.builtin.set_fact:
+    _journal_adanmis: "{{ _journal_alan.adanmis == 'evet' }}"
+    _journal_fs_kaynak: "{{ _journal_alan.kaynak }}"
+    _journal_fs_bayt: "{{ (_journal_alan.fs_mb | int) * 1048576 }}"
+    _journal_max_use: "{{ _journal_alan.max_mb }}M"
+    _journal_keep_free: "{{ _journal_alan.keep_mb }}M"
+    _journal_kip: "{{ _journal_alan.kip }}"
+    # HER İKİ kipte zaman üst sınırı (28 gün) yazılır; alt
+    # sınır (8 gün) aşağıdaki kapasite ölçümüyle doğrulanır.
+    _journal_retention_satiri: "MaxRetentionSec={{ logging_journald_max_retention }}"
+
+# Küçük/paylaşımlı alanda kanıt penceresi hedefin altında kalabilir —
+# olay incelemesi için pencere GÜN mertebesinde olmalıdır.
+- name: "SORUN — journal alanı kanıt penceresi için küçük"
+  ansible.builtin.debug:
+    msg: >-
+      SORUN: journal alanı {{ _journal_alan.hedef }}
+      ({{ _journal_alan.kaynak }}, {{ _journal_alan.fs_mb }} MiB toplam,
+      {{ _journal_alan.bos_mb }} MiB boş) → journald tavanı yalnız
+      {{ _journal_alan.max_mb }} MiB olabiliyor. Olay incelemesi için
+      kanıt penceresi kısa kalabilir (hedef
+      {{ logging_journald_max_retention }}). Öneri: /var/log/journal için
+      ayrı LV ayırın ya da merkezi log toplama kurun. Koşum
+      DURDURULMAZ — pencere her koşumda ölçülür ve raporlanır.
+  when: (_journal_alan.max_mb | int) < (logging_journald_uyari_mb | int)
+
+- name: "Bilgi — journal alanı paylaşımlı"
+  ansible.builtin.debug:
+    msg: >-
+      BİLGİ: /var/log/journal ayrı LV DEĞİL; alan {{ _journal_alan.hedef }}
+      ile paylaşılıyor ({{ _journal_alan.fs_mb }} MiB toplam /
+      {{ _journal_alan.bos_mb }} MiB boş). Politika:
+      SystemMaxUse={{ _journal_alan.max_mb }}M
+      (%{{ logging_journald_shared_pct }}, tavan {{ logging_journald_shared_max_mb }}M),
+      SystemKeepFree={{ _journal_alan.keep_mb }}M
+      (%{{ logging_journald_shared_keep_free_pct }}),
+      MaxRetentionSec={{ logging_journald_max_retention }}.
+  when: not (_journal_adanmis | bool)
+
+- name: journald drop-in dizini
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# Sıkıştırma: yerleşik zstd nesne sıkıştırması (Compress=yes) yeterlidir.
+# Kapanmış günlük dosyaları ayrıca sıkıştırılmaz:
+# journalctl sıkıştırılmış dosyayı okuyamaz (olay incelemesi anında okur).
+- name: journald yapılandırması (50-patroni-kurulum.conf)
+  ansible.builtin.copy:
+    dest: /etc/systemd/journald.conf.d/50-patroni-kurulum.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # patroni-kurulum log yönetimi — ansible tarafından yönetilir
+      # Değişiklik: group_vars/all/vars.yml → logging_journald_* değişkenleri
+      [Journal]
+      # Kalıcı depolama: reboot/failover sonrası kök neden analizi için zorunlu
+      Storage={{ logging_journald_storage }}
+      Compress=yes
+      # Disk tavanları — log kaynaklı disk dolması imkânsız.
+      # Alan: {{ _journal_alan.hedef }} ({{ _journal_alan.kaynak }}) —
+      #       {{ _journal_alan.fs_mb }} MiB toplam
+      # NOT: buraya BOŞ ALAN gibi DEĞİŞKEN bir ölçüm yazılmaz.
+      # Yazılırsa dosya her koşuda değişir ve
+      # handler systemd-journald'ı YENİDEN BAŞLATIR. Anlık ölçümlerin
+      # yeri yapılandırma dosyası değil sağlık raporudur.
+      # Kip : {{ _journal_kip }}
+      SystemMaxUse={{ _journal_max_use | trim }}
+      SystemKeepFree={{ _journal_keep_free | trim }}
+      # Saklama: en az {{ logging_journald_min_retention_days }} gün (ölçümle doğrulanır),
+      # alan yetiyorsa {{ logging_journald_max_retention_days }} gün. Her gün ayrı dosya.
+      {{ _journal_retention_satiri | trim }}
+      MaxFileSec={{ logging_journald_max_file_sec }}
+      # Rate limit: pencere başına mesaj. Çok agresif limit = SESSİZ log
+      # kaybı; patroni heartbeat + PG stderr + pgbouncer yoğun üretir.
+      RateLimitIntervalSec={{ logging_journald_rate_interval_sec }}s
+      RateLimitBurst={{ logging_journald_rate_burst }}
+      # rsyslog RHEL 9'da journal'dan imjournal ile okur; ayrıca socket
+      # forward gereksiz (çift işleme önlenir — RHEL varsayılanıyla aynı)
+      ForwardToSyslog=no
+  notify:
+    - restart systemd-journald
+    - flush journal to persistent storage
+
+- name: journald handler'larını işlet (doğrulamadan önce)
+  ansible.builtin.meta: flush_handlers
+
+- name: journald disk kullanımı
+  ansible.builtin.command: journalctl --disk-usage
+  register: _journal_usage
+  changed_when: false
+
+# Kanıt penceresi ÖLÇÜMÜ: journal'daki en eski kayıt ne kadar geriye
+# gidiyor? (Olay incelemesi için pencere gün mertebesinde
+# olmalı; bir sahada patroni.log 4-5 günde siliniyordu.)
+- name: "journald kanıt penceresi (en eski kayıt)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    ILK=$(journalctl --no-pager -o short-iso 2>/dev/null | grep -m1 '^[0-9]' | cut -c1-19)
+    if [ -z "$ILK" ]; then echo "pencere=bilinmiyor"; exit 0; fi
+    SN=$(( $(date +%s) - $(date -d "${ILK}" +%s 2>/dev/null || echo 0) ))
+    echo "pencere=$(( SN / 86400 )) gün (en eski: ${ILK})"
+  register: _journal_pencere
+  changed_when: false
+  check_mode: false
+
+# SAKLAMA ALT SINIRI: tavan boyuttan türer; günlük büyüme
+# × en az gün tavana sığmazsa journald eski kayıtları sessizce siler ve
+# pencere 8 günün altına iner. Ölçüm: kullanılan alan / kapsanan gün.
+# Kapsanan süre 3 günden azsa hız GÜVENİLMEZ → yalnız bilgi (neden:
+# kurulum anının log fırtınası + dosya ön-ayırması ilk günlerde hızı
+# şişirir; sıfır kurulumun ertesi günü sahte "8 güne yetmiyor" üretirdi).
+- name: "journald saklama kapasitesi (salt okunur ölçüm)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    # grep -m1 erken çıkınca journalctl SIGPIPE alır; pipefail altında '|| echo 0'
+    # değere ikinci satır ekler — yalnız ilk sayı alınır.
+    ILK=$(journalctl --no-pager -o short-unix 2>/dev/null | grep -m1 -oE '^[0-9]+'); ILK=${ILK:-0}
+    SN=$(( $(date +%s) - ${ILK:-0} ))
+    KUL=$(du -sm /var/log/journal 2>/dev/null | cut -f1)
+    if [ "${ILK:-0}" -eq 0 ] || [ "$SN" -lt 259200 ]; then
+      echo "olculemedi|kapsam_sn=${SN}|kullanilan_mb=${KUL:-0}"; exit 0
+    fi
+    HIZ=$(( KUL * 86400 / SN )); [ "$HIZ" -lt 1 ] && HIZ=1
+    echo "olculdu|hiz_mb_gun=${HIZ}|kapasite_gun=$(( {{ _journal_alan.max_mb | int }} / HIZ ))|kullanilan_mb=${KUL}"
+  register: _journal_kapasite
+  changed_when: false
+  check_mode: false
+
+- name: "journald saklama alt sınırı ({{ logging_journald_min_retention_days }} gün) karşılanıyor mu? (fail-loud)"
+  ansible.builtin.assert:
+    that:
+      - (_journal_kapasite.stdout.split('|')[2] | regex_replace('^kapasite_gun=', '') | int) >= (logging_journald_min_retention_days | int)
+    fail_msg: >-
+      journald alanı {{ logging_journald_min_retention_days }} günlük saklamaya YETMİYOR:
+      {{ _journal_kapasite.stdout }} (tavan {{ _journal_alan.max_mb }} MiB, {{ _journal_alan.hedef }}).
+      Çözüm: /var/log/journal için ayrı/büyük LV ya da rate-limit/gürültü kaynağı incelemesi.
+    success_msg: >-
+      journald saklama: tavan {{ _journal_alan.max_mb }} MiB ile tahminen ~{{ _journal_kapasite.stdout.split('|')[2]
+      | regex_replace('^kapasite_gun=', '') }} gün sığar; tahmini etkin saklama
+      {{ [(_journal_kapasite.stdout.split('|')[2] | regex_replace('^kapasite_gun=', '') | int),
+          logging_journald_max_retention_days | int] | min }} gün
+  when: _journal_kapasite.stdout.startswith('olculdu')
+
+- name: journald durumu
+  ansible.builtin.debug:
+    msg:
+      - "{{ _journal_usage.stdout }}"
+      - >-
+        Alan: {{ _journal_alan.hedef }} ({{ _journal_alan.kaynak }})
+        {{ _journal_alan.fs_mb }} MiB toplam / {{ _journal_alan.bos_mb }} MiB boş
+      - >-
+        Tavan: SystemMaxUse={{ _journal_max_use }} |
+        KeepFree={{ _journal_keep_free }} | {{ _journal_kip }}
+      - "{{ _journal_pencere.stdout | default('') }}"

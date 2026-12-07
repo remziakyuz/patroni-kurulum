@@ -1,0 +1,133 @@
+% Kurulum Sonu Raporu — PostgreSQL Yüksek Erişilebilirlik Kümesi
+% {{ teslim_kurum | default('Akyuz Labs') }} · Küme: {{ patroni_scope | default('pg-cluster') }}
+% {{ ansible_date_time.date }} {{ ansible_date_time.time[:5] }}
+
+## 1. Özet
+
+| Alan | Değer |
+|---|---|
+| Proje sürümü | {{ proje_surum | default('—') }} |
+| Küme adı (scope) | {{ patroni_scope | default('pg-cluster') }} |
+| Ortam | {{ teslim_ortam | default('test') }} |
+| Rapor tarihi | {{ ansible_date_time.date }} {{ ansible_date_time.time[:5] }} |
+| Düğüm sayısı | {{ (groups['patroni'] | default([])) | length }} veritabanı · {{ (groups['haproxy'] | default([])) | length }} yük dengeleyici · {{ (groups['backup'] | default([])) | length }} yedekleme |
+| Sanal IP (VIP) | {{ haproxy_vip | default('—') }} |
+| TLS | {{ 'etkin (dört katman)' if (infra_ssl_tls | default('enable')) == 'enable' else 'kapalı' }} |
+
+## 2. Küme durumu
+
+{% if _kume | length > 0 %}
+| Üye | Adres | Rol | Durum | TL | Gecikme |
+|---|---|---|---|---|---|
+{% for u in _kume %}
+| {{ u.Member }} | {{ u.Host }} | {{ u.Role }} | {{ u.State }} | {{ u.TL | default('—') }} | {{ u['Lag in MB'] | default(0) }} |
+{% endfor %}
+
+Lider: **{{ (_kume | selectattr('Role', 'equalto', 'Leader') | map(attribute='Member') | first) | default('—') }}**
+{% else %}
+Küme durumu okunamadı (lider düğüme erişilemedi).
+{% endif %}
+
+## 3. Sistem envanteri
+
+| Düğüm | Grup | IP | İşletim sistemi |
+|---|---|---|---|
+{% for h in (groups['patroni'] | default([])) + (groups['haproxy'] | default([])) + (groups['backup'] | default([])) %}
+| {{ h }} | {{ hostvars[h].group_names | default([]) | reject('equalto', 'ungrouped') | join(', ') }} | {{ hostvars[h].ansible_default_ipv4.address | default(hostvars[h].ansible_host | default('—')) }} | {{ hostvars[h].ansible_distribution | default('—') }} {{ hostvars[h].ansible_distribution_version | default('') }} |
+{% endfor %}
+
+## 4. Kurulan yazılım sürümleri (as-built)
+
+Sabitlenen seriler ve fiilen kurulan sürümler:
+
+{% if _manifest_veri is defined and _manifest_veri.dugumler is defined %}
+| Bileşen | Beyan edilen seri | Kurulan sürüm |
+|---|---|---|
+{% for bilesen, deger in _manifest_ozet.items() %}
+| {{ bilesen }} | {{ deger.seri }} | {{ deger.surum }} |
+{% endfor %}
+
+Seri sapması: **{{ _manifest_sapma | int }}** {{ '— temiz' if (_manifest_sapma | int) == 0 else '— ayrıntı: reports/stack-*.json' }}
+{% else %}
+As-built manifest okunamadı; `ansible-playbook playbooks/13-stack-manifest.yml` ile üretilir.
+{% endif %}
+
+## 5. Küme koruması — gözcü (watchdog) ve fencing
+
+Lider düğüm takılır ya da yarı ölü kalırsa kümeyi **bu katman** korur:
+Patroni lideri gözcüyü besleyemezse gözcü düğümü yeniden başlatır, böylece
+iki lider (split-brain) oluşamaz. Kesinti bedeli ttl kadardır; koruma
+bunun karşılığıdır.
+
+{% if _gozcu_satirlari | default([]) | length > 0 %}
+| Düğüm | Rol | Gözcü cihazı | Sürücü | Kip | Gözcü zaman aşımı | PID1 donanım gözcüsü |
+|---|---|---|---|---|---|---|
+{% for satir in _gozcu_satirlari %}
+{%   set g = dict(satir.split('|') | map('split', '=') | map('map', 'trim')) %}
+| {{ g.dugum.split('.')[0] }} | {{ g.rol }} | {{ g.cihaz }} | {{ g.surucu }} | {{ g.kip }} | {{ (g.ttl | int) - (g.marj | int) }} sn (ttl {{ g.ttl }} − marj {{ g.marj }}) | {{ 'kapalı' if g.pid1 in ['0', ''] else g.pid1 }} |
+{% endfor %}
+
+**Panik sysctl katmanı** (`vm.panic_on_oom / kernel.hung_task_panic /
+kernel.softlockup_panic / kernel.panic`):
+{% for satir in _gozcu_satirlari %}
+{%   set g = dict(satir.split('|') | map('split', '=') | map('map', 'trim')) %}
+- {{ g.dugum.split('.')[0] }}: `{{ g.panik }}`
+{% endfor %}
+
+**Okuma kılavuzu**
+
+- **Kip `automatic`**: gözcü cihazı varsa kullanılır, yoksa lider yine de
+  olunur (erişilebilirlik önceliği). `required` seçilirse gözcü
+  alınamadığında düğüm **lider olmaz** (sert koruma).
+- **Gözcü yalnız LİDERDE** açıktır; yedeklerde beslenecek bir şey yoktur.
+- **Sürücü `Software Watchdog` (softdog)**: sanal ortamda donanım gözcüsü
+  yoktur. softdog çekirdek zamanlayıcısıyla çalışır; Patroni süreci
+  takıldığında düğümü yeniden başlatır. Çekirdeğin tümüyle kilitlendiği
+  durumlar için donanım gözcüsü (iTCO/iLO/IPMI) gerekir —
+  fiziksel ortamda `self_fencing_hw_watchdog_enabled: true` yapılır.
+- **PID1 donanım gözcüsü `kapalı`** ise bu ortamda donanım gözcüsü
+  bulunmadığı içindir; panik sysctl katmanı yine de etkindir ve yarı ölü
+  düğümü (OOM / hung task / softlockup) yeniden başlatır.
+{% else %}
+Gözcü verisi okunamadı.
+{% endif %}
+
+## 5b. Dosya bütünlüğü (AIDE) ve kurulum anı OS güncellemesi
+
+AIDE her gün 03:30–03:45 arasında düşük öncelikle çalışır; fark bulunca `journalctl -t aide-check` kaydı düşer.
+Veri dizinleri (PGDATA, WAL, pgBackRest deposu, etcd, PCP, journal) kapsam dışıdır; taban çizgisi
+kurulum sonunda ve her yama sonunda otomatik güncellenir.
+
+| Düğüm | AIDE | Veritabanı | Günlük kontrol | Son kontrol | Kurulum anı güncelleme |
+|---|---|---|---|---|---|
+{% for r in _aide_os.results | default([]) %}
+{%- set a = dict((r.stdout_lines | default(['']) | first).split('|') | select('search', '=') | map('split', '=', 1) | list) -%}
+{%- set og = ((r.stdout_lines | default(['', 'os=kayit-yok']))[1] | default('os=kayit-yok')) | regex_replace('^os=', '') -%}
+| {{ r.item }} | {{ a.get('aide', '?') }} | {{ a.get('db', '?') }} | {{ a.get('timer', '?') }} | {{ a.get('son', '?') }} | {% if og is string and og == 'kayit-yok' %}kayıt yok (çalışan kümede yapılmaz — 19-kontrollu-yama){% else %}{% set j = og if og is mapping else (og | from_json) %}{{ j.guncellenen_paket_sayisi }} paket, {{ j.cekirdek_once }} → {{ j.cekirdek_sonra }}, reboot {{ 'evet' if (j.yeniden_baslatildi | string | lower) == 'true' else 'hayır' }}, kalan yama {{ j.kalan_guvenlik_yamasi }}{% endif %} |
+{% endfor %}
+
+## 6. Kurulum sonrası sağlık kontrolleri
+
+{% if _saglik | length > 0 %}
+```
+{{ _saglik }}
+```
+{% else %}
+Sağlık raporu bulunamadı; `ansible-playbook playbooks/06-health-report.yml` ile üretilir.
+{% endif %}
+
+## 7. Üretilen raporlar
+
+Tüm raporların kalıcı kopyası **{{ _ilk_dugum }}** düğümünde
+`/var/log/patroni-kurulum/` altındadır (HTML sürümleri korunur):
+
+```
+{{ _dosyalar }}
+```
+
+## 8. Notlar
+
+- Bu belge otomatik üretilmiştir (`playbooks/16-teslim-belgeleri.yml`); kaynak
+  veriler kurulum sırasında üretilen raporlardan ve canlı sistemden alınmıştır.
+- HTML raporlar ekranda inceleme, bu ODT belge paylaşım ve baskı içindir;
+  ikisi de aynı veriden gelir.

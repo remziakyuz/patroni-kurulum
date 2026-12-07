@@ -1,0 +1,74 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  ortak/aide-onay-isareti.yml - AIDE onaylı değişiklik işareti
+#
+#  Sorun: taban yalnız 13 (kurulum sonu), 19 (yama) ve 23 (elle) ile
+#  güncelleniyordu. Tek başına koşulan her playbook (03 --tags, 04, bekçi
+#  ayarı vb.) /etc ya da /usr altını değiştirince ertesi gece aidecheck
+#  meşru değişikliği alarm olarak raporluyor, birim kalıcı kırmızı
+#  kalıyordu; gerçek bir fark bu gürültüde kaybolurdu.
+#
+#  Çözüm: sistemi değiştiren her playbook SON play olarak bunu içe alır:
+#
+#    - name: AIDE onaylı değişiklik işareti
+#      import_playbook: ortak/aide-onay-isareti.yml
+#      vars:
+#        aide_onay_hedef: patroni          # playbook'un değiştirdiği sunucular
+#        aide_onay_kaynak: 01-patroni
+#
+#  İlk play olarak ortak/aide-onay-baslangic.yml de içe alınır (aralığın başı).
+#  Sunucuda /var/lib/aide/onayli-degisiklik (0600) dosyasına bir satır
+#  ekler: "<başlangıç> <bitiş> <kaynak> <ISO zaman>". Gece aidecheck
+#  (aide-kontrol.sh, security rolü) işareti görünce --check yerine --update
+#  koşar ve yeni tabanı YALNIZ şu koşullarda kabul eder: önceki geceden
+#  çözülmemiş fark yok; değişen yolların hepsi beklenen yollarda; var olan
+#  her değişen dosyanın ctime'ı bir koşunun [başlangıç-10 sn, bitiş]
+#  aralığında (10 sn saat payı). Kabul edilmezse alarm sürer. 13, 19 ve 23 tabanı
+#  kendileri günceller, işareti siler.
+#
+#  GÜVENLİK: işaret yalnız playbook koşusu SIRASINDA değişen dosyaları
+#  aklar (aynı aralıkta elle yapılan değişiklik de aklanır; aralık dışı
+#  ya da önceki gece alarm vermiş değişiklik aklanmaz). Kanıt: tam fark
+#  listesi 0600 kayıtta (gece-kabul-<zaman>.log, en yeni 30), özeti
+#  journal'da (aide-check). İşaret yalnız playbook'un hedef sunucularına
+#  yazılır (--limit de uygulanır). Saat payı 10 sn (denetleyici ile
+#  sunucu saati NTP ile eşit varsayılır).
+#
+#  YÜK: sunucu başına bir dosyaya tek satır yazar; TARAMA YAPMAZ. Tam okuma
+#  zaten koşan gece taramasında olur (ek okuma yok; yalnız yeni veritabanı
+#  yazımı, lab'da ~6 MB). 100/150 sunuculuk grupta ek süre: tek görev,
+#  fork sayısı kadar paralel, saniyeler düzeyinde (ölçülmedi).
+#
+#  Yakınsama: işaret bir zaman damgasıdır, yapılandırma durumu değildir;
+#  her koşuda yazılır ve "ikinci koşu changed=0" ölçüsüne girmez
+#  (changed_when: false).
+# =====================================================================
+- name: AIDE onaylı değişiklik işareti
+  # Desen ':' ile birleştirilir (virgüllü desene ':!localhost' eklenemez)
+  hosts: "{{ aide_onay_hedef | default('all') | replace(',', ':') }}:!localhost"
+  gather_facts: false
+  become: true
+  tags: [always]
+  tasks:
+    - name: Onaylı değişiklik işaretini yaz (gece taraması tabanı buna göre günceller)
+      ansible.builtin.shell: |
+        set -eo pipefail
+        [ -f /var/lib/aide/aide.db.gz ] || { echo "AIDE_YOK"; exit 0; }
+        I=/var/lib/aide/onayli-degisiklik
+        umask 077
+        # Biçim: <başlangıç> <bitiş> <kaynak> <ISO bitiş>. Başlangıç denetleyici saatidir
+        # (ortak/aide-onay-baslangic.yml); yoksa "-" yazılır ve gece betiği satırı yok sayar
+        # (kendiliğinden kabul YOK).
+        printf '%s %s %s %s\n' "{{ hostvars['localhost']['aide_onay_baslangic'] | default('-') }}" "$(date +%s)" "{{ aide_onay_kaynak | default('bilinmiyor') | regex_replace('[^A-Za-z0-9._-]', '_') }}" "$(date -Is)" >> "$I"
+        # dosya büyümesin: en yeni 50 kayıt
+        if [ "$(wc -l < "$I")" -gt 50 ]; then
+          tail -n 50 "$I" > "$I.yeni" && mv -f "$I.yeni" "$I"
+        fi
+        echo "YAZILDI"
+      changed_when: false
+      when:
+        - inventory_hostname != 'localhost'
+        - sec_aide_enabled | default(true) | bool
+        - not ansible_check_mode

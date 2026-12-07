@@ -1,0 +1,239 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  14-kesinti-olcumu.yml — istemci gözünden KESİNTİ ÖLÇÜMÜ
+#
+#  Aşağıdaki kesinti sınıfları burada otomatik
+#  ölçülür. Sonda VIP üzerinden her ~100 ms'de YENİ bağlantı açıp tek
+#  INSERT yapar; kesinti = ardışık iki başarılı yazma arasındaki en uzun
+#  pencere (uygulamanın yeniden bağlanma davranışının taklidi).
+#
+#  ÖLÇÜLEN SINIFLAR
+#    switchover : planlı geçiş (patronictl switchover)   → hedef ≤5 sn
+#    crash      : süreç çökmesi (postmaster kill -9)     → Patroni yerinde başlatır
+#    (düğüm kaybı: VM/güç kesintisi gerektirir → hipervizör tarafında
+#     ELLE yapılır; aynı sonda ile ölçülür. Tabanı ttl'dir (20 sn) ve
+#     bu sınıfta 3-5 sn hiçbir ayarla mümkün DEĞİLDİR — split-brain
+#     korumasının bedeli.)
+#
+#  Kullanım (ONAY ZORUNLU — kümeyi bilerek sarsar, bakım penceresinde koşun):
+#    ansible-playbook playbooks/14-kesinti-olcumu.yml -e kesinti_onay=EVET
+#    ... -e kesinti_onay=EVET -e kesinti_senaryo=switchover
+#    ... -e kesinti_onay=EVET -e kesinti_senaryo=reboot   (DÜĞÜM KAYBI)
+#    ... -e kesinti_onay=EVET -e kesinti_senaryo=hepsi    (üçü sırayla)
+#    ... -e kesinti_onay=EVET -e kesinti_sure=120
+#    ... -e kesinti_onay=EVET -e kesinti_senaryo=saat_geri   (SAAT TATBİKATI)
+#    ... -e kesinti_onay=EVET -e kesinti_senaryo=elle -e kesinti_sure=600   (ELLE OLAY)
+#
+#  elle: playbook HİÇBİR olay uygulamaz; yalnız sondayı kesinti_sure
+#  saniye koşturur. Olayı (ör. lider VM'nin hipervizörden güç kesilerek kapatılması)
+#  operatör o süre içinde elle uygular. Koşu başında güncel lider yazılır. Sonda
+#  bitince küme toparlanması BEKLENMEZ (kapatılan düğümü operatör açar). 'hepsi'ye
+#  dahil DEĞİLDİR. kesinti_sure en az 300 olmalıdır; raporun kalıcı kopyası sonda
+#  düğümüne yazılır. Sonda düğümü lider olmayan düğümdür; kapatılacak düğüm sonda
+#  düğümü OLMAMALIDIR (ölçüm kaybolur).
+#
+#  saat_geri: LİDERİN saati kesinti_saat_adim_sn (11)
+#  sn GERİ adımlanır (date -s). Patroni uykuyu duvar saatiyle hesaplar →
+#  iki gözcü beslemesi arası ≈ loop_wait + X + döngü; X ≳ 10 sn'de gözcü
+#  (15 sn) lideri SIFIRLAMASI beklenir. Ölçülen: yazma kesintisi + düğüm
+#  yeniden başladı mı (boot_id karşılaştırması). YALNIZ açıkça seçilir,
+#  'hepsi'ye dahil DEĞİLDİR; lab dışında koşulmaz (düğüm sıfırlanır).
+#
+#  Sonda düğümü: LİDER OLMAYAN bir patroni düğümü (otomatik seçilir;
+#  -e kesinti_sonda_host=... ile elle verilebilir)
+#  (senaryolar lider üzerinde uygulanır; sonda düğümü etkilenmez).
+#  Sonuç: reports/kesinti-<senaryo>-<damga>.txt + ilk patroni düğümünde
+#  kalıcı kopya (rapor_yayin).
+# =====================================================================
+
+- name: Kesinti ölçümü — ön koşullar
+  hosts: localhost
+  # 'connection: local' YAZILMAZ: play düzeyinde ayarlanırsa delegate_to'yu
+  # EZER ve düğüme gitmesi gereken görev controller'da çalışır (rc=127,
+  # "patronictl bulunamadı"). localhost zaten yerel bağlanır.
+  gather_facts: false
+  tags: [always]
+  tasks:
+    # SONDA DÜĞÜMÜ LİDER OLMAMALIDIR: 'reboot'
+    # senaryosunda lider yeniden başlatılır; sonda lider üzerindeyse ölçüm
+    # süreciyle birlikte gider ve sonuç ALINAMAZ (async iş dosyası da
+    # reboot ile kaybolur). Bu yüzden lider önce okunur, sonda ondan
+    # FARKLI bir düğüme kurulur.
+    - name: "Lider kim? (sonda düğümü seçimi için)"
+      ansible.builtin.shell: |
+        set -o pipefail
+        patronictl -c /etc/patroni/patroni.yml list -f tsv 2>/dev/null \
+          | awk -F'\t' 'NR>1 && tolower($4) ~ /leader/ {print $2}' | head -1
+      register: _lider_on
+      changed_when: false
+      delegate_to: "{{ (groups['patroni'] | sort)[0] }}"
+
+    - name: Sonda düğümünü seç (liderden farklı)
+      ansible.builtin.set_fact:
+        kesinti_sonda_secilen: >-
+          {{ kesinti_sonda_host
+             | default(((groups['patroni'] | sort)
+                        | reject('equalto', _lider_on.stdout | trim) | list
+                        | last) | default((groups['patroni'] | sort)[-1]), true) }}
+
+    # Dinamik grup: 'hosts:' alanı hostvars'a bakamaz (ayrıştırma anında
+    # tanımsızdır) — seçilen düğüm add_host ile bir gruba konur.
+    - name: Sonda düğümünü dinamik gruba ekle
+      ansible.builtin.add_host:
+        name: "{{ kesinti_sonda_secilen }}"
+        groups: kesinti_sonda
+      changed_when: false
+
+    - name: "Ön koşul: küme ve sonda düğümü"
+      ansible.builtin.assert:
+        that:
+          - kesinti_onay | default('') == 'EVET'
+          - (groups['patroni'] | default([])) | length >= 3
+          - kesinti_senaryo | default('ikisi') in ['switchover', 'crash', 'reboot', 'saat_geri', 'elle', 'hepsi', 'ikisi']
+          # elle: operatöre yeterli süre kalmalı (90 sn varsayılanla olay geç
+          # uygulanırsa sonda kesintiyi yarım görür ve değer yanlış küçük raporlanır).
+          - (kesinti_senaryo | default('ikisi')) != 'elle' or (kesinti_sure | default(90) | int) >= 300
+        fail_msg: >-
+          Bu playbook kümeyi BİLEREK sarsar (lider devri / lider çökertme) ve
+          kısa bir yazma kesintisi üretir; bakım zaman diliminde koşulmalıdır.
+          Onay için: -e kesinti_onay=EVET
+          Ayrıca en az 3 patroni düğümü gerekir ve kesinti_senaryo
+          switchover|crash|reboot|saat_geri|elle|hepsi|ikisi olmalıdır.
+          'elle' senaryosunda kesinti_sure en az 300 olmalıdır (-e kesinti_sure=600).
+        success_msg: >-
+          Senaryo: {{ kesinti_senaryo | default('ikisi') }} ·
+          sonda düğümü: {{ kesinti_sonda_secilen | default('(seciliyor)') }} ·
+          hedef: {{ haproxy_vip }}:{{ pgbouncer_write_port }}
+
+- name: Kesinti ölçümü — senaryolar
+  hosts: kesinti_sonda
+  gather_facts: false
+  become: false
+  tags: [always]
+  vars:
+    _senaryo: "{{ kesinti_senaryo | default('ikisi') }}"
+    _sure: "{{ kesinti_sure | default(90) | int }}"
+  tasks:
+    # Betik ve ham günlükleri eskiden /usr/local/sbin ve
+    # /usr/local/logs altına yazılıyordu (AIDE kapsamı); her tatbikat ertesi gece
+    # AIDE farkı üretiyordu. Artık /var/tmp altında BENZERSİZ adlı geçici
+    # dizin (mktemp -d; sabit ad T7 tuzağıdır) kullanılır: AIDE kapsamı dışında
+    # ('aide -p' ile denendi). Betik 'bash' ile çağrılır, bağlama seçeneği (noexec)
+    # engel olmaz. Ham günlükler aynı dizinde kalır; systemd-tmpfiles /var/tmp
+    # temizliğiyle (varsayılan 30 gün) silinir.
+    - name: Sonda için geçici dizin
+      ansible.builtin.tempfile:
+        state: directory
+        path: /var/tmp
+        prefix: kesinti-sonda-
+      check_mode: false
+      register: _sonda_dizin
+
+    - name: Sonda betiğinin yolu
+      ansible.builtin.set_fact:
+        _sonda_uzak: "{{ _sonda_dizin.path }}/kesinti-sonda.sh"
+
+    - name: Sonda betiğini sonda düğümüne kopyala
+      ansible.builtin.copy:
+        src: "{{ proje_kok }}/tools/kesinti-sonda.sh"
+        dest: "{{ _sonda_uzak }}"
+        mode: "0700"
+
+    - name: Küme durumunu oku (lider kim?)
+      ansible.builtin.shell: |
+        set -o pipefail
+        patronictl -c /etc/patroni/patroni.yml list -f tsv 2>/dev/null \
+          | awk -F'\t' 'NR>1 && tolower($4) ~ /leader/ {print $2}' | head -1
+      register: _lider
+      changed_when: false
+      delegate_to: "{{ (groups['patroni'] | sort)[0] }}"
+
+    - name: "Lider tespit edildi"
+      ansible.builtin.assert:
+        that: (_lider.stdout | trim) | length > 0
+        fail_msg: "Lider tespit edilemedi — küme sağlıklı değil, ölçüm anlamsız olur."
+        success_msg: "Lider: {{ _lider.stdout | trim }}"
+
+    # ── Senaryo döngüsü ───────────────────────────────────────────────
+    # Sonda arka planda başlar (async), ~15 sn sonra olay tetiklenir,
+    # sonda süresi dolunca özet okunur.
+    - name: Senaryoları koştur
+      ansible.builtin.include_tasks: tasks/14-kesinti-senaryo.yml
+      loop: >-
+        {{ ['switchover', 'crash'] if _senaryo == 'ikisi'
+           else (['switchover', 'crash', 'reboot'] if _senaryo == 'hepsi'
+                 else [_senaryo]) }}
+      loop_control:
+        loop_var: _olay
+
+- name: Kesinti ölçümü — rapor
+  hosts: localhost
+  # 'connection: local' YAZILMAZ: rapor_yayin rolü delegate_to ile düğüme
+  # gider; play düzeyindeki bu ayar delegasyonu EZER ve kopyalama
+  # controller'da denenir → "Permission denied: /var/log/patroni-kurulum"
+  # (rescue yuttuğu için sessizce rapor yayınlanmıyordu).
+  gather_facts: false
+  tags: [always]
+  vars:
+    _sonda_host: "{{ (groups['kesinti_sonda'] | default([]))[0] | default('?') }}"
+  tasks:
+    # RAPORLAMA KOŞUMU DÜŞÜRMEZ: ölçüm yapıldıysa değeri kaybetmeyelim,
+    # ama rapor yazımı hatası ölçümü geçersiz kılmaz.
+    - name: Ölçüm raporu (hata koşumu düşürmez)
+      block:
+        - name: Rapor zaman damgası
+          ansible.builtin.set_fact:
+            _k_ts: "{{ lookup('pipe', 'date \"+%Y-%m-%d-%H%M\"') }}"
+
+        - name: "Kesinti raporu: {{ proje_rapor_dizin }}/kesinti-{{ _k_ts }}.txt"
+          ansible.builtin.copy:
+            dest: "{{ proje_rapor_dizin }}/kesinti-{{ _k_ts }}.txt"
+            mode: "0644"
+            content: |
+              KESİNTİ ÖLÇÜMÜ — {{ lookup('pipe', 'date -Is') }}
+              Proje sürümü : {{ proje_surum }}
+              Hedef        : {{ haproxy_vip }}:{{ pgbouncer_write_port }} (VIP → HAProxy → PgBouncer)
+              Sonda düğümü : {{ _sonda_host }}
+              Sonda aralığı: ~100 ms, her ölçümde YENİ bağlantı + INSERT
+
+              {% for o in (hostvars[_sonda_host]._kesinti_ozet | default([])) %}
+              [{{ o.senaryo }}]
+                ölçüm : {{ o.ozet | default('okunamadı') }}
+                olay  : {{ o.olay_ciktisi | default('') | trim }}
+              {% endfor %}
+
+              BEKLENTİ (lab ölçümü; kendi ortamınızda ölçün)
+                planlı geçiş   : ≤5 sn hedefi
+                süreç çökmesi  : 2,6-7,5 sn (Patroni postgres'i yerinde başlatır)
+                düğüm kaybı    : ~ttl ({{ patroni_ttl }} sn) — bu sınıfta 3-5 sn
+                                 HİÇBİR ayarla mümkün değildir (split-brain
+                                 korumasının bedeli); ölçümü hipervizörden
+                                 güç kesilerek aynı sonda ile alınır.
+
+        - name: Raporu ilk patroni düğümüne yayınla
+          ansible.builtin.include_role:
+            name: rapor_yayin
+          vars:
+            rapor_yayin_dosyalar:
+              - "{{ proje_rapor_dizin }}/kesinti-{{ _k_ts }}.txt"
+            # elle: operatör çoğunlukla lideri kapatır ve sonda bittiğinde düğüm hala
+            # kapalıdır; varsayılan hedef (sıralı ilk patroni düğümü) o düğümse yayın erişilemezlikle
+            # düşerdi. elle'de kalıcı kopya SONDA düğümüne yazılır (açık kaldığı bilinen tek düğüm).
+            rapor_yayin_hedef: >-
+              {{ _sonda_host if (kesinti_senaryo | default('ikisi')) == 'elle'
+                 else ((groups['patroni'] | default([]) | sort)[0] | default('')) }}
+
+        - name: "Ölçüm tamamlandı"
+          ansible.builtin.debug:
+            msg:
+              - "Rapor : {{ proje_rapor_dizin }}/kesinti-{{ _k_ts }}.txt"
+              - "Kalıcı: {{ _sonda_host if (kesinti_senaryo | default('ikisi')) == 'elle' else (groups['patroni'] | default(['-']) | sort)[0] }}:/var/log/patroni-kurulum/"
+      rescue:
+        - name: "SORUN — ölçüm raporu yazılamadı (ölçüm geçerli)"
+          ansible.builtin.debug:
+            msg: >-
+              SORUN: kesinti raporu dosyaya yazılamadı; ölçüm değerleri
+              yukarıdaki görev çıktılarındadır. Ayrıntı:
+              {{ ansible_failed_result.msg | default('neden bilinmiyor') | truncate(160) }}

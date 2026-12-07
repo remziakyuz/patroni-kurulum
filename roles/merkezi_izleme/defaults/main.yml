@@ -1,0 +1,83 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  merkezi_izleme — yeni sistemin kurumsal izlemeye eklenmesi
+#
+#  Kurumda kullanılan: syslog (TCP) + PCP (merkezi pmlogger, Grafana /
+#  Prometheus için pmproxy). Adresler BOŞSA ilgili bölüm devre dışıdır
+#  (kurulum düşmez, uyarı basılır).
+# =====================================================================
+
+# ── Merkezi syslog (rsyslog omfwd) ────────────────────────────────────
+izleme_syslog_sunucu: ""              # IP/FQDN; boş = iletim yok
+# Merkez HAZIR bildirilene dek false: adres kayıtlı ama iletim kapalı.
+# Hazır olmayan merkeze iletim, rsyslog'un "action suspended" satırlarını
+# sürekli tekrarlamasına yol açar (log hijyeni kuralı) ve kuyruk dolar.
+izleme_syslog_hazir: false
+izleme_syslog_port: 514
+izleme_syslog_protokol: tcp           # kurum standardı: tcp
+# Merkez erişilemezken kayıp olmaz: disk destekli kuyruk (sınırlı).
+izleme_syslog_kuyruk_azami: "1g"
+
+# ── Merkezi PCP ──────────────────────────────────────────────────────
+# pmlogger çiftliği düğümlerin pmcd'sine (44321/tcp) bağlanıp çeker.
+izleme_pmlogger_kaynaklari: []        # ör. [10.10.0.60]
+# Grafana (grafana-pcp) / Prometheus (/metrics) pmproxy'yi (44322/tcp) okur.
+izleme_pmproxy_kaynaklari: []         # ör. [10.10.0.61]
+# DİKKAT: listeden ÇIKARILAN adresin firewall kuralı otomatik silinmez:
+#   firewall-cmd --permanent --remove-rich-rule='rule family="ipv4"
+#     source address="<ip>/32" port port="4432X" protocol="tcp" accept'
+#   firewall-cmd --reload
+
+# -- Grafana/Prometheus ----------------------------------
+# Patroni REST /metrics ucuna (8008) erişecek Prometheus kaynak adresleri.
+# Boşsa kural yazılmaz. pmproxy (44322) için izleme_pmproxy_kaynaklari.
+izleme_patroni_metrik_kaynaklari: []
+
+# Arşiv/yedek durumunu PCP metriği (mmv.ha.*) olarak yayınlayan küçük servis.
+# Yeni ajan ya da kapı açmaz; yük notu: şablon başlığı.
+izleme_metrik_yayinci_enabled: true
+izleme_metrik_yayinci_aralik_sn: 30
+
+# Yük dengeleyici düğümlerinde servis ve VIP durumu (mmv.ha.lb.*): haproxy, keepalived,
+# pgbouncer servisleri çalışıyor mu, VIP bu düğümde mi. Patroni'ye erişim HAProxy
+# üzerinden olduğu için bu katman ayrıca izlenir.
+# Yük: 30 sn'de bir birkaç sysfs/proc okuması, alt süreç yok (betik başlığı).
+izleme_lb_durum_enabled: true
+izleme_lb_servisler: "{{ (lb_slice_units | default(['haproxy', 'keepalived', 'pgbouncer', 'pgbouncer-ro']))
+                         + (['pg-replica-lag-guard'] if (haproxy_lag_guard_enabled | default(false) | bool) else []) }}"
+
+
+# PgBouncer iç havuz istatistikleri (mmv.ha.pgb.*): bekleyen istemci, en uzun bekleme,
+# havuz ve istemci doluluğu, işlem/sorgu sayaçları; yazma (6432) ve okuma (6433) örneği
+# ayrı ayrı. Küçük bir toplayıcı (pgb-durum-toplayici, pgbouncer kullanıcısı) yönetim
+# konsolunu yerel soketten PAROLASIZ ve salt okunur okur (yalnız SHOW komutları).
+# Yük: 30 sn'de bir örnek başına beş SHOW komutu; arka uca sorgu gitmez. PgBouncer tek iş
+# parçacıklıdır: komutlar sürerken istemci trafiği bekler.
+# ÖLÇÜM (lab, VIP sahibi yük dengeleyici 4 vCPU; pgbench -S 30 istemci
+# ~21.500 işlem/sn; ölçülüp kullanıma alındı, varsayılan AÇIK kalır):
+#   - Bir turun süresi havuz sayısıyla doğrusal büyür: 1 havuz 1,6 ms; 100 havuz 5,1 ms;
+#     500 havuz 20 ms (yük altında ortanca 24 ms, en çok 69 ms). Havuz başına ~0,04 ms.
+#   - 30 sn aralıkla istemci hızına etkisi ölçülemedi: toplayıcı kapalı 21.260 / 21.857,
+#     açık 21.764 işlem/sn (1 havuz); 500 havuzda kapalı 21.224, açık 21.120 (koşular
+#     arası oynama ~%3).
+#   - En kötü durum (ARALIKSIZ döngü; normalin binlerce katı): 1 havuzda saniyede 247 tur ile
+#     hız -%7, 500 havuzda saniyede 39 tur ile -%8; ortalama gecikme +0,1 ms.
+#   - Sonuç: bir istemci 30 sn'de bir en çok bir tur süresi kadar bekleyebilir (500 havuzda
+#     ~20 ms). 500'den çok havuzda ÖLÇÜLMEDİ (doğrusal tahmin: 2000 havuzda ~75 ms); öyle bir
+#     ortamda önce tek düğümde ölçün ya da kapatın.
+#   - Toplayıcının kendi belleği 5,4 MB.
+izleme_pgb_durum_enabled: true
+
+# Saat eşitlemesi ve sertifika bitişi (mmv.ha.sistem.*), TÜM sunucularda.
+# Saat durumu yayıncının içinde çekirdekten okunur (adjtimex, salt okuma; chronyc çağrılmaz).
+# Sertifika bitişini ha-sertifika-durum servisi okur: sertifika dizinleri (0750) yalnız
+# servis kullanıcılarına açık olduğu için yalnız okuma yetkisiyle (CAP_DAC_READ_SEARCH)
+# koşan ayrı küçük süreç; openssl çağrılmaz, alt süreç yok. Yük: betik başlıkları.
+izleme_sistem_durum_enabled: true
+izleme_sertifika_desenleri:
+  - "/etc/*/tls/*.crt"
+  # Ortak yedek sunucusu: küme başına /etc/pgbackrest/tls-<stanza>/
+  - "/etc/pgbackrest/tls-*/*.crt"
+izleme_sertifika_aralik_sn: 21600     # sertifika dosyaları kaç saniyede bir okunur (6 saat)

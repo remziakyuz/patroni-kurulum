@@ -1,0 +1,160 @@
+#!/bin/bash
+# =====================================================================
+#  pg-replica-lag-guard — geciken replikayı HAProxy okuma havuzundan al
+#  (Ansible tarafından yönetilir: roles/haproxy — elle düzenlemeyin)
+#
+#  Neden health-check ile değil:
+#    Patroni /replica?lag=... endpoint'i eşik aşımında 503 döndürür;
+#    HAProxy 503'te bağlantıyı RST ile kapatır → Patroni journal'ında
+#    sürekli Exception/ConnectionResetError gürültüsü (bilinen sorun,
+#    bkz. README.md "HAProxy Health Check"). /cluster endpoint'i ise
+#    her zaman HTTP 200 + tam JSON gövde döndürür → gürültüsüz.
+#
+#  Davranış:
+#    - Patroni /cluster'dan üye lag'leri okunur (ilk erişilebilen düğüm).
+#    - replay_lag > {{ haproxy_lag_guard_max_lag_mb }}MB olan replika
+#      pg_replicas backend'inde DRAIN edilir (mevcut bağlantılar sürer,
+#      yeni bağlantı gelmez). Yetişince READY'e döner.
+#    - En az {{ haproxy_lag_guard_min_ready }} replika READY tutulur
+#      (hepsi gecikmişse kullanılabilirlik korunur; 0 = katı tutarlılık).
+#    - Cluster verisi alınamazsa HİÇBİR ŞEY değiştirilmez (fail-safe).
+#    - Yalnızca durum DEĞİŞİMİNDE log yazar (journal gürültüsü yok).
+#
+#  ÇALIŞMA MODELİ (log hijyeni):
+#    SÜREKLİ DAEMON: {{ haproxy_lag_guard_interval_sec }}s döngü içeride.
+#    Eski model (systemd timer + oneshot) her tetikte 3 systemd INFO satırı
+#    üretiyordu (Starting/Finished/Deactivated ≈ günde 5700+ satır).
+#    Daemon bir kez başlar; NORMAL durumda hiç log üretmez, yalnızca
+#    durum değişiminde (DRAIN/READY/erişim-kaybı/erişim-dönüşü) yazar.
+# =====================================================================
+set -u
+
+LOCK=/run/pg-replica-lag-guard.lock
+exec 9>"$LOCK" || exit 0
+flock -n 9 || exit 0            # ikinci bir daemon kopyasini engelle
+
+SOCK=/run/haproxy/admin.sock
+BACKEND=pg_replicas
+MAX_LAG_BYTES=$(( {{ haproxy_lag_guard_max_lag_mb }} * 1024 * 1024 ))
+MIN_READY={{ haproxy_lag_guard_min_ready }}
+INTERVAL={{ haproxy_lag_guard_interval_sec }}
+TAG=pg-replica-lag-guard
+
+# Erisim-kaybi durumu yalnizca DEGISIMDE loglanir (tekrar eden UYARI yok)
+FETCH_FAILED=0
+
+trap 'exit 0' TERM INT
+
+check_once() {
+
+# HAProxy kapaliyken (bakim/rolling restart) soket yoktur. KRITIK: eski
+# komut 'socat stdio $SOCK' idi — ikinci adres tipsiz oldugundan socat
+# yolu GOPEN ile DUZ DOSYA olarak yaratiyordu; haproxy yeniden baslarken
+# "error when trying to preserve previous UNIX socket (Permission denied)"
+# ile dinleyiciyi baglayamiyordu.
+# UNIX-CONNECT + bu kontrol iki katmanli koruma saglar.
+if [ ! -S "$SOCK" ]; then
+  [ -e "$SOCK" ] && rm -f "$SOCK"   # onceki surumun biraktigi duz dosyayi temizle
+  return 0
+fi
+
+{% if infra_tls_enabled | bool %}
+CURL="curl -sf --max-time 3 --cacert {{ tls_dir_haproxy | default('/etc/haproxy/tls') }}/ca.crt"
+SCHEME=https
+{% else %}
+CURL="curl -sf --max-time 3"
+SCHEME=http
+{% endif %}
+
+# ── 1) Patroni /cluster — ilk yanıt veren düğümden ───────────────────
+json=""
+for ip in {% for n in patroni_nodes %}{{ n.ip }} {% endfor %}; do
+  json=$($CURL "$SCHEME://$ip:{{ patroni_rest_port }}/cluster" 2>/dev/null) && [ -n "$json" ] && break
+done
+if [ -z "$json" ]; then
+  if [ "$FETCH_FAILED" -eq 0 ]; then
+    logger -p daemon.warning -t "$TAG" "UYARI: hicbir Patroni dugumunden /cluster alinamadi — durum degistirilmedi (duzelene kadar tekrar loglanmaz)"
+    FETCH_FAILED=1
+  fi
+  return 0
+fi
+if [ "$FETCH_FAILED" -eq 1 ]; then
+  logger -t "$TAG" "Patroni /cluster erisimi geri geldi — lag denetimi devam ediyor"
+  FETCH_FAILED=0
+fi
+
+# ── 2) Üye lag analizi → "kısaad durum" satırları ────────────────────
+#  Çıktı: <haproxy_server_adı> <ok|lag|unknown>
+decisions=$(PG_CLUSTER_JSON="$json" python3 - "$MAX_LAG_BYTES" <<'PYEOF'
+import json, os, sys
+max_lag = int(sys.argv[1])
+data = json.loads(os.environ['PG_CLUSTER_JSON'])
+for m in data.get('members', []):
+    if m.get('role') not in ('replica', 'quorum_standby', 'sync_standby'):
+        continue                      # leader ve bilinmeyen roller atlanır
+    short = m.get('name', '').split('.')[0]
+    if not short:
+        continue
+    if m.get('state') != 'streaming':
+        print(short, 'unknown')       # karar verme: health-check düşürür —
+        continue                      # haproxy.cfg expect 'replication_state: streaming'
+    lag = m.get('replay_lag', m.get('lag'))
+    if not isinstance(lag, (int, float)):
+        print(short, 'unknown')
+        continue
+    print(short, 'ok' if lag <= max_lag else 'lag')
+PYEOF
+)
+[ -z "$decisions" ] && return 0
+
+# ── 3) min_ready güvencesi ───────────────────────────────────────────
+ok_count=$(grep -c ' ok$' <<<"$decisions" || true)
+force_ready=0
+if [ "$ok_count" -lt "$MIN_READY" ]; then
+  # yeterli sağlıklı replika yok → kullanılabilirlik için drain uygulanmaz
+  force_ready=1
+fi
+
+# ── 4) Mevcut admin state'leri oku (yalnız değişimde komut + log) ────
+#  show servers state: 4=srv_name, 7=srv_admin_state (0x08 = FDRAIN biti)
+# haproxy-cli: master CLI '@1' ile GÜNCEL worker (admin.sock'a
+# eski worker'lar da yanıt verir; drain yanlış worker'a gidiyordu).
+current=$(/usr/local/sbin/haproxy-cli show servers state 2>/dev/null \
+          | awk -v be="$BACKEND" '$2==be {print $4, $7}')
+
+while read -r name verdict; do
+  cur_admin=$(awk -v n="$name" '$1==n {print $2}' <<<"$current")
+  [ -z "$cur_admin" ] && continue          # backend'de böyle server yok
+  cur_drained=$(( (cur_admin & 8) != 0 ))
+
+  # unknown (streaming değil / lag okunamadı) → admin state'e DOKUNMA.
+  # Eski davranış READY'e geri alıyordu; bozuk replikayı havuza sokuyordu
+  # (sağlık kararı health-check'in işi).
+  [ "$verdict" = "unknown" ] && continue
+
+  want_drain=0
+  if [ "$verdict" = "lag" ] && [ "$force_ready" -eq 0 ]; then
+    want_drain=1
+  fi
+
+  if [ "$want_drain" -eq 1 ] && [ "$cur_drained" -eq 0 ]; then
+    /usr/local/sbin/haproxy-cli "set server $BACKEND/$name state drain" >/dev/null 2>&1
+    logger -t "$TAG" "DRAIN: $name replikasi lag esigini asti (> {{ haproxy_lag_guard_max_lag_mb }}MB) — okuma havuzundan cikarildi"
+  elif [ "$want_drain" -eq 0 ] && [ "$cur_drained" -eq 1 ]; then
+    /usr/local/sbin/haproxy-cli "set server $BACKEND/$name state ready" >/dev/null 2>&1
+    if [ "$force_ready" -eq 1 ] && [ "$verdict" = "lag" ]; then
+      logger -t "$TAG" "READY (min_ready): $name hala gecikmede ama havuzda $MIN_READY replika kalmali — geri alindi"
+    else
+      logger -t "$TAG" "READY: $name replikasi yetisti — okuma havuzuna geri alindi"
+    fi
+  fi
+done <<<"$decisions"
+
+  return 0
+}
+
+# ── Ana döngü — daemon modu ──────────────────────────────────────────
+while :; do
+  check_once
+  sleep "$INTERVAL"
+done

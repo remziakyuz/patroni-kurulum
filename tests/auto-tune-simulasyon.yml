@@ -1,0 +1,47 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  auto_tune FORMÜL SİMÜLASYONU — uç donanım profilleri
+#
+#  GERÇEK rol kodunu (roles/auto_tune) sahte donanım fact'leriyle
+#  çalıştırır ve ölçek invaryantlarını assert eder. Sunuculara BAĞLANMAZ,
+#  hiçbir şey değiştirmez — salt hesaplama doğrulaması.
+#
+#  Çalıştırma:
+#    ansible-playbook -i inventory/infra.yml tests/auto-tune-simulasyon.yml
+#
+#  İnvaryantlar (her profil için):
+#    I1: max_wal + wal_keep + 3072 rezerv ≤ WAL_fs  (pg_wal taşması imkânsız)
+#    I2: max_slot_wal_keep_size ≥ 2048 (negatif/sıfır asla)
+#    I3: shared_buffers ≤ tavan  ve  hugepages×2MB < RAM
+#    I4: work_mem clamp içinde
+#    I5: pgbouncer toplam tavanı (instances × (pool+reserve))
+#        ≤ pg_max_connections − superuser_reserved  (slot taşması imkânsız)
+#    I6: tüm türetilen değerler pozitif
+# =====================================================================
+- name: auto_tune formül simülasyonu — uç donanım profilleri
+  hosts: localhost
+  gather_facts: false
+  vars:
+    sim_profiles:
+      # Mevcut test ortamı (regresyon: davranış değişmemeli)
+      - { name: "test-8G-2c",          ram: 7681,    cpu: 2,  wal_fs: 15240,   conns: 200 }
+      # Hedef enterprise profili: 1TB RAM / 32 çekirdek / 512GB WAL NVMe
+      - { name: "enterprise-1T-32c",   ram: 1048576, cpu: 32, wal_fs: 524288,  conns: 500 }
+      # Daha büyük: 2TB / 64 çekirdek / 1TB WAL
+      - { name: "enterprise-2T-64c",   ram: 2097152, cpu: 64, wal_fs: 1048576, conns: 1000 }
+      # UÇ DURUM: dev RAM + KÜÇÜK WAL diski (eski formülün çökerttiği senaryo:
+      # RAM-bazlı max_wal=64GB > 20GB disk → pg_wal dolar → PANIC)
+      - { name: "edge-1T-kucukWAL",    ram: 1048576, cpu: 32, wal_fs: 20480,   conns: 500 }
+  tasks:
+    - name: Profilleri sırayla simüle et
+      ansible.builtin.include_tasks: sim-profil.yml
+      loop: "{{ sim_profiles }}"
+      loop_control:
+        loop_var: prof
+        label: "{{ prof.name }}"
+
+    - name: SONUÇ
+      ansible.builtin.debug:
+        msg: "TÜM PROFİLLER GEÇTİ — auto_tune formülleri ölçek invaryantlarını sağlıyor."

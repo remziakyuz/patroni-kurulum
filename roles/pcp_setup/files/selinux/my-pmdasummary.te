@@ -1,0 +1,9 @@
+module my-pmdasummary 1.2;
+
+require {
+    type pcp_pmie_exec_t;
+    type pcp_pmcd_t;
+    class file { execute execute_no_trans map open read };
+}
+
+allow pcp_pmcd_t pcp_pmie_exec_t:file { execute execute_no_trans map open read };

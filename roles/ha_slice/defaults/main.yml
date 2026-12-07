@@ -1,0 +1,124 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  ha_slice — Kritik HA yığını için cgroup bellek yalıtımı — v1.0
+#
+#  SORUN (laboratuvarda ölçüldü):
+#    Düğümlere habersiz kurulan izleme/güvenlik ajanları bellek tüketince
+#    vm.panic_on_oom=1 (self_fencing) yüzünden çekirdek seçici öldürme
+#    yapmaz, PANİK eder → ajan değil düğüm ölür. OOMScoreAdjust=-1000
+#    (resource_limits) yalnızca "kim öldürülür" sorusunu cevaplar; panik
+#    yolunda kimse öldürülmez.
+#
+#  ÇÖZÜM: OOM'u KISITLI (memcg) hale getirmek. Çekirdek panic_on_oom=1'de
+#    yalnız CONSTRAINT_NONE için panik eder; cgroup sınırından doğan OOM
+#    (CONSTRAINT_MEMCG) muaftır — sızan ajan kendi slice'ında ölür, düğüm
+#    ve veritabanı ayakta kalır (10.40.0.91'de çekirdek kaydıyla kanıtlı).
+#
+#  TASARIM (üç katman, iki slice):
+#    1. <ha_slice_name> (db.slice / lb.slice): kritik birimler BURAYA taşınır.
+#       MemoryMin (asla geri kazanılmaz) + MemoryLow (en son alınır),
+#       tavan YOK — amaç veritabanını/LB'yi korumak, sınırlamak değil.
+#    2. system.slice: MemoryHigh (kısma) + MemoryMax (sert duvar). Habersiz
+#       kurulan her ajan system.slice'a düşer → sınır birim adını bilmeden
+#       bugünkü ve gelecekteki tüm ajanları kapsar.
+#    3. user.slice: resource_limits/user_slices.yml zaten yönetir.
+#
+#  SIRA KURALI (en kritik): system.slice tavanı, kritik birimler oradan
+#    ÇIKMADAN uygulanmaz — aksi hâlde tavan anında aşılır ve çekirdek
+#    system.slice'taki en büyük süreci (PostgreSQL) öldürür. Rol bunu
+#    ayrı görev dosyaları (slice.yml → migrate_*.yml → cap.yml) ve cap.yml
+#    başındaki ControlGroup assert'iyle ZORLAR; playbook'lar da ayrı
+#    play'lerde çağırır (play sınırı = tüm düğümlerde tamamlanma garantisi).
+#
+#  Sıfırdan kurulumda taşıma gerekmez: slice.yml servisler başlamadan
+#  önce koşar, birimler ilk baştan <ha_slice_name> altında doğar.
+#  Mevcut kümede migrate_*.yml küme-bilinçli sırayla (standby'lar →
+#  switchover → eski lider; LB'de VIP'siz → VIP'li) yeniden başlatır.
+#
+#  Doğrulama her zaman ControlGroup ile yapılır, Slice ile DEĞİL:
+#  `systemctl show -p Slice` daemon-reload'dan hemen sonra yeni slice'ı
+#  söyler, oysa süreçler hâlâ eski cgroup'tadır (ölçümle doğrulandı).
+# =====================================================================
+
+ha_slice_enabled: true
+
+# Slice adı ve açıklaması — her play kendi değerini verir.
+#   Patroni düğümleri : db.slice  (etcd + patroni → PostgreSQL ağacı)
+#   HAProxy düğümleri : lb.slice  (haproxy + keepalived + pgbouncer + pgbouncer-ro)
+ha_slice_name: ""
+ha_slice_description: "HA kritik yığını"
+
+# Slice'a taşınacak birimler (.service eki OLMADAN). Play verir.
+ha_slice_units: []
+
+# ── Bellek koruması (<ha_slice_name>) ───────────────────────────────
+# Boş = RAM yüzdesinden otomatik (64M katına yuvarlanır). Açık değer
+# ("3G", "2048M") verilirse yüzde yok sayılır.
+#
+# Dayanak (16 GiB düğümde ölçüm):
+#   patroni.service bellek ZİRVESİ 3,12 GiB (shared_buffers hugepages'te
+#   olduğundan memory cgroup muhasebesine GİRMEZ; hugetlb ayrı denetleyici)
+#   → MemoryMin %20 (≈3,1G): bu kadarı asla geri kazanılmaz
+#   → MemoryLow %25 (≈3,9G): baskıda en son buradan alınır, önbelleğe yer bırakır
+# Farklı bellek profilinde memory.peak OKUYARAK yeniden türetin.
+ha_slice_memory_min: ""
+ha_slice_memory_low: ""
+ha_slice_memory_min_pct: 20
+ha_slice_memory_low_pct: 25
+
+# ── system.slice tavanı (asıl koruma) ───────────────────────────────
+# Dayanak: system.slice (patroni hariç) anon zirvesi ~259 MB, pmlogger
+# 643 MiB, pmcd 206 MiB; toplam ~1,0 GiB gözlendi.
+#   MemoryHigh %19 (≈3,0G): max ile EŞİT — aşağıya bakın
+#   MemoryMax  %19 (≈3,0G): sert duvar — aşan birim BURADA ölür
+#                            (CONSTRAINT_MEMCG → panic_on_oom devreye girmez)
+# Bütçe (16 GiB, hugepages 4,2G düşülünce ~11,4G normal RAM):
+#   db.low 4 + system.max 3 + user.slice max 3 ≈ 10G → ~1,4G pay + önbellek
+#   (MemoryLow yumuşak: önbellek gerektiğinde MemoryMin'e kadar geri kazanır)
+#
+# high NEDEN max'a eşit (6G sızıntı testi):
+#   Takas tavanı varken high < max bir "araf" yaratıyor: takas dolunca
+#   sızıntı high kısması altında ~1,1 MB/dk hızla süründü (high sayacı
+#   44,7M), duvara varması ~15 SAAT sürecekti ve bu süre boyunca
+#   system.slice'taki HER ŞEY (sshd dahil!) geri-kazanım baskısıyla
+#   yanıt veremez hâle geldi (SSH banner zaman aşımı; PostgreSQL
+#   db.slice'ta korunduğu için akışa devam etti). high == max ile
+#   sızıntı kısılmadan duvara çarpar ve memcg OOM ANINDA ateşlenir.
+#   Erken uyarı istenirse PSI (memory.pressure) izlenmeli, high değil.
+system_slice_cap_enabled: true
+system_slice_memory_high: ""
+system_slice_memory_max: ""
+system_slice_memory_high_pct: 19
+system_slice_memory_max_pct: 19
+
+# system.slice takas tavanı — test bulgusu: takas sınırsızken
+# 4G'lik sızıntı MemoryHigh kısmasıyla takasa süpürüldü ve MemoryMax duvarı
+# HİÇ devreye girmedi (high sayacı arttı, oom_kill 0). Sızan ajanın takası
+# doldurup IO'yu boğmaması ve duvarın gerçekten çalışması için takas da
+# sınırlanır (RAM+takas aşımı → memcg OOM → ajan ölür, düğüm kalır).
+system_slice_memory_swap_max: "1G"
+
+# ── Taşıma (mevcut kümeler) ─────────────────────────────────────────
+# false → yalnız dosyalar yazılır, çalışan birimlere DOKUNULMAZ; taşıma
+# operatörün bakım penceresine kalır. cap.yml yine de ControlGroup
+# assert'iyle korunur: taşınmamış birim varsa tavan UYGULANMAZ.
+ha_slice_migrate: true
+
+# Patroni lider düğümü taşınırken switchover yapılsın mı?
+# false → lider taşınmaz, "bekleyen" olarak raporlanır (bakım penceresi).
+ha_slice_leader_switchover: true
+
+# Taşıma sonrası küme sağlık beklemesi (patronictl list: streaming/running)
+ha_slice_wait_retries: 40
+ha_slice_wait_delay: 5
+
+# ── PostgreSQL arka uç OOM skoru (plan Aşama 6 — OPT-IN) ───────────
+# true → postmaster -1000 kalır (miras), arka uçlar PG_OOM_ADJUST_* ile 0'a
+# döner ("so that the OOM killer can still target them at need" — PG
+# belgesi). Plan kararı: iki haftalık memory.events gözlemi temiz geçmeden
+# AÇILMAZ. Açıldığında patroni restart ister (rolling, migrate ile aynı sıra).
+ha_slice_pg_oom_adjust_children: false
+
+patroni_config_path: /etc/patroni/patroni.yml

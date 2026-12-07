@@ -1,0 +1,58 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  fail2ban SSH brute-force koruması — opsiyonel
+#  (sec_fail2ban_enabled — vars.yml BÖLÜM D)
+#
+#  - EPEL deposundan kurulur (common rolü EPEL'i zaten etkinleştirir)
+#  - firewalld banaction ile çalışır (RHEL 9 varsayılanı)
+#  - Yönetim + cluster ağları sec_fail2ban_ignoreip ile muaf tutulur —
+#    Ansible/FreeIPA erişimi hiçbir koşulda banlanmaz
+# =====================================================================
+
+- name: fail2ban paketleri kur
+  ansible.builtin.dnf:
+    name:
+      - fail2ban
+      - fail2ban-firewalld
+      - python3-systemd     # backend=systemd zorunlu bağımlılığı (
+                            # zincirden gelmezse jail "Failed to initialize
+                            # any backend" ile başlamıyordu)
+    state: present
+  when: sec_fail2ban_enabled | bool
+
+- name: fail2ban sshd jail yapılandırması
+  ansible.builtin.copy:
+    dest: /etc/fail2ban/jail.d/10-sshd-ha.local
+    mode: "0644"
+    content: |
+      # Ansible tarafından yönetilir (security rolü)
+      [DEFAULT]
+      bantime  = {{ sec_fail2ban_bantime }}
+      findtime = {{ sec_fail2ban_findtime }}
+      maxretry = {{ sec_fail2ban_maxretry }}
+      ignoreip = {{ sec_fail2ban_ignoreip }}
+      backend  = systemd
+
+      [sshd]
+      enabled = true
+  register: _f2b_cfg
+  when: sec_fail2ban_enabled | bool
+
+- name: fail2ban servisini başlat ve etkinleştir
+  ansible.builtin.systemd:
+    name: fail2ban
+    enabled: true
+    state: "{{ 'restarted' if (_f2b_cfg is changed) else 'started' }}"
+  when: sec_fail2ban_enabled | bool
+
+- name: fail2ban kapalıysa durdur (yakınsama)
+  ansible.builtin.systemd:
+    name: fail2ban
+    enabled: false
+    state: stopped
+  failed_when: false
+  when:
+    - not (sec_fail2ban_enabled | bool)
+    - ansible_facts.services['fail2ban.service'] is defined

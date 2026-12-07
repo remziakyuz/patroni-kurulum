@@ -1,0 +1,97 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  pg_tune — PostgreSQL 18 OS Seviyesi Performans Optimizasyonu  — v1.0
+#
+#  1. sysctl       : vm.swappiness, dirty page, fs.aio-max-nr, somaxconn
+#  2. THP          : Transparent Huge Pages → never
+#  3. I/O Scheduler: virtio-blk/SSD için mq-deadline
+#  4. PAM Limits   : postgres kullanıcısı için nofile/nproc
+#  5. lz4 paketi   : wal_compression=lz4 için
+#  6. Huge pages   : shared_buffers'dan otomatik hesapla, nr_hugepages yaz
+# =====================================================================
+
+- name: lz4 paketi kur (wal_compression=lz4 için)
+  ansible.builtin.dnf:
+    name: lz4
+    state: present
+  when: pg_tune_lz4 | bool
+
+- name: PostgreSQL sysctl ayarları
+  ansible.builtin.template:
+    src: sysctl-postgresql.conf.j2
+    dest: "{{ pg_sysctl_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: apply sysctl
+  when: pg_tune_sysctl | bool
+
+- name: Sysctl hemen uygula
+  ansible.builtin.command: sysctl --system
+  changed_when: false
+  when: pg_tune_sysctl | bool
+
+# io_uring etkinleştirme ve doğrulama (pg_io_method=io_uring seçiliyse)
+- name: io_uring kernel parametresini doğrula
+  when:
+    - pg_io_method | default('worker') == 'io_uring'
+    - pg_tune_sysctl | bool
+  block:
+    - name: kernel.io_uring_disabled değerini oku
+      ansible.builtin.command: sysctl -n kernel.io_uring_disabled
+      register: _io_uring_disabled
+      changed_when: false
+
+    - name: io_uring erişilebilir mi kontrol et
+      ansible.builtin.assert:
+        that:
+          - _io_uring_disabled.stdout | int == 0
+        fail_msg: >-
+          kernel.io_uring_disabled={{ _io_uring_disabled.stdout }} —
+          postgres kullanıcısı io_uring kullanamaz.
+          sysctl --system çalıştırmak yeterli olmadıysa sunucuyu yeniden başlatın.
+          Kalıcı çözüm için pg_tune rolünü yeniden çalıştırın:
+            ansible-playbook playbooks/patroni-infra-kur.yml --tags pg_tune
+        success_msg: "kernel.io_uring_disabled=0 — io_uring etkin"
+
+    - name: SELinux domain_can_use_io_uring boolean ayarla
+      ansible.posix.seboolean:
+        name: domain_can_use_io_uring
+        state: true
+        persistent: true
+      # ignore_errors yerine failed_when: false — boolean yoksa (eski
+      # SELinux politikası) graceful; sonraki debug durumu bildirir ve patroni
+      # rolündeki io_uring preflight assert'i gerçek başarısızlığı yakalar.
+      failed_when: false
+      register: _selinux_io_uring
+      when: ansible_selinux.status == 'enabled'
+
+    - name: SELinux io_uring boolean durumunu logla
+      ansible.builtin.debug:
+        msg: >-
+          SELinux domain_can_use_io_uring:
+          {{ 'ayarlandı' if not _selinux_io_uring.failed | default(false) else
+             'boolean bulunamadı (SELinux politikası zaten izin veriyor olabilir)' }}
+      when: ansible_selinux.status == 'enabled'
+
+- name: PAM limits — postgres kullanıcısı
+  ansible.builtin.template:
+    src: limits-postgresql.conf.j2
+    dest: "{{ pg_limits_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+  when: pg_tune_limits | bool
+
+- name: Transparent Huge Pages modu ayarla
+  ansible.builtin.include_tasks: thp.yml
+  when: pg_tune_thp | bool
+
+- name: I/O Scheduler ayarla
+  ansible.builtin.include_tasks: io_scheduler.yml
+  when: pg_tune_io_scheduler | bool
+
+- name: Huge pages hesapla ve ayarla
+  ansible.builtin.include_tasks: hugepages.yml

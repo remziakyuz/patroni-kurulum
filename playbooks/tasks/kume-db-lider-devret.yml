@@ -1,0 +1,30 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  kume-db-lider-devret.yml — lider ise planlı switchover
+#  Önce kume-db-on-kapi.yml koşmuş olmalı (_kume_lider_mi). Aday: streaming
+#  replika. Çağıran 'when' ile ek koşul verebilir (ör. düğümde iş yoksa
+#  devretme — tekrar koşu kesinti üretmemeli).
+# =====================================================================
+- name: Lider → planlı switchover (aday = streaming replika)
+  ansible.builtin.shell: |
+    set -o pipefail
+    ADAY=$(patronictl -c /etc/patroni/patroni.yml list -f json | python3 -c '
+    import json, sys
+    d = json.load(sys.stdin)
+    r = [m["Member"] for m in d if m.get("Role") != "Leader" and m.get("State") == "streaming"]
+    print(r[0] if r else "")')
+    [ -n "$ADAY" ] || { echo "ADAY_YOK"; exit 1; }
+    patronictl -c /etc/patroni/patroni.yml switchover {{ patroni_scope }} \
+      --leader {{ node_name }} --candidate "$ADAY" --force
+    for i in $(seq 1 30); do
+      L=$(patronictl -c /etc/patroni/patroni.yml list -f json | python3 -c '
+    import json, sys
+    print(",".join(m["Member"] for m in json.load(sys.stdin) if m.get("Role") == "Leader"))')
+      [ "$L" = "$ADAY" ] && { echo "SWITCHOVER_OK $ADAY"; exit 0; }
+      sleep 2
+    done
+    echo "TIMEOUT: switchover 60 sn icinde tamamlanmadi"; exit 1
+  when: _kume_lider_mi | bool
+  changed_when: true

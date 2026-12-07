@@ -1,0 +1,1634 @@
+{# =====================================================================
+   infra_health — Altyapı Sağlık Raporu HTML Şablonu
+   Erişim: hostvars[host]._health dict
+   ===================================================================== #}
+
+{# ── Yardımcı makrolar ─────────────────────────────────────────────── #}
+{%- macro badge(state, labels=None) -%}
+{%- set lbl = labels if labels else {'ok':'OK','warn':'UYARI','fail':'HATA','na':'YOK','info':'BİLGİ'} -%}
+{%- if state == 'ok' -%}<span class="badge ok">&#10003; {{ lbl.ok }}</span>
+{%- elif state == 'warn' -%}<span class="badge warn">&#9888; {{ lbl.warn }}</span>
+{%- elif state == 'fail' -%}<span class="badge fail">&#10007; {{ lbl.fail }}</span>
+{%- elif state == 'na' -%}<span class="badge na">— {{ lbl.na }}</span>
+{%- else -%}<span class="badge info">{{ state }}</span>
+{%- endif -%}
+{%- endmacro -%}
+
+{%- macro svc_badge(state) -%}
+{%- if state in ['active','running'] -%}<span class="badge ok">&#10003; Çalışıyor</span>
+{%- elif state in ['failed'] -%}<span class="badge fail">&#10007; Hata</span>
+{%- elif state in ['inactive','stopped'] -%}<span class="badge warn">&#9632; Durdu</span>
+{%- elif state in ['not-installed','not-found'] -%}<span class="badge na">— Kurulu Değil</span>
+{%- else -%}<span class="badge warn">{{ state }}</span>
+{%- endif -%}
+{%- endmacro -%}
+
+{# ── Özet istatistikler ────────────────────────────────────────────── #}
+{%- set ns = namespace(
+    total_hosts=0, patroni_hosts=[], haproxy_hosts=[], all_hosts=[],
+    total_alerts=0, crit_alerts=0, warn_alerts=0,
+    pg_primaries=0, pg_replicas=0,
+    unreachable_hosts=[]
+) -%}
+{%- for h in groups['all'] if h != 'localhost' and hostvars[h]._health is not defined and h != 'localhost' -%}
+  {%- set _ = ns.unreachable_hosts.append(h) -%}
+  {%- set ns.warn_alerts = ns.warn_alerts + 1 -%}
+{%- endfor -%}
+{%- for h in groups['all'] if h != 'localhost' and hostvars[h]._health is defined -%}
+  {%- set _ = ns.all_hosts.append(h) -%}
+  {%- set ns.total_hosts = ns.total_hosts + 1 -%}
+  {%- if 'patroni' in hostvars[h]._health.group -%}
+    {%- set _ = ns.patroni_hosts.append(h) -%}
+  {%- endif -%}
+  {%- if 'haproxy' in hostvars[h]._health.group -%}
+    {%- set _ = ns.haproxy_hosts.append(h) -%}
+  {%- endif -%}
+  {%- set hv = hostvars[h]._health -%}
+  {# Failed units uyarısı #}
+  {%- if hv.failed_units is defined and hv.failed_units not in ['none',''] -%}
+    {%- set ns.crit_alerts = ns.crit_alerts + 1 -%}
+  {%- endif -%}
+  {# Patroni API fail #}
+  {%- if 'patroni' in hv.group and hv.patroni_api_status not in [200, 0] and hv.patroni_api_status != 200 -%}
+    {%- set ns.warn_alerts = ns.warn_alerts + 1 -%}
+  {%- endif -%}
+{%- endfor -%}
+{%- set ns.total_alerts = ns.crit_alerts + ns.warn_alerts -%}
+
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>Altyapı Sağlık Raporu — {{ ansible_date_time.date }}</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Segoe UI',Arial,sans-serif;font-size:13px;background:#f0f2f5;color:#222}
+a{color:#3a7bd5;text-decoration:none}
+code{font-family:'Courier New',monospace;font-size:11px;background:#f4f6f8;padding:1px 4px;border-radius:3px}
+
+header{background:linear-gradient(135deg,#0d2137 0%,#0a6ebd 100%);color:#fff;padding:26px 40px;display:flex;align-items:center;justify-content:space-between}
+header h1{font-size:21px;font-weight:600;letter-spacing:.3px}
+header h1 span{display:block;font-size:12px;font-weight:400;opacity:.75;margin-top:4px}
+.header-meta{text-align:right;font-size:12px;opacity:.85;line-height:1.8}
+
+.container{max-width:1300px;margin:0 auto;padding:24px 20px}
+.section{background:#fff;border-radius:8px;box-shadow:0 1px 4px rgba(0,0,0,.08);margin-bottom:22px;overflow:hidden}
+.section-header{background:#f7f9fc;border-bottom:2px solid #e2e8f0;padding:12px 20px;display:flex;align-items:center;gap:10px}
+.section-header h2{font-size:14px;font-weight:600;color:#0d2137}
+.section-icon{font-size:17px}
+.section-body{padding:18px}
+.section-body.np{padding:0}
+
+.cards{display:grid;grid-template-columns:repeat(5,1fr);gap:14px;margin-bottom:22px}
+.card{background:#fff;border-radius:8px;padding:18px;box-shadow:0 1px 4px rgba(0,0,0,.08);text-align:center;border-top:4px solid #ddd}
+.card.blue{border-top-color:#3a7bd5}.card.green{border-top-color:#28a745}
+.card.red{border-top-color:#dc3545}.card.yellow{border-top-color:#ffc107}
+.card.purple{border-top-color:#6f42c1}
+.card-val{font-size:32px;font-weight:700;line-height:1.1}
+.card.blue .card-val{color:#3a7bd5}.card.green .card-val{color:#28a745}
+.card.red .card-val{color:#dc3545}.card.yellow .card-val{color:#e6a800}
+.card.purple .card-val{color:#6f42c1}
+.card-label{font-size:11px;color:#666;margin-top:5px;font-weight:500}
+
+table{width:100%;border-collapse:collapse;font-size:12px}
+th{background:#0d2137;color:#fff;padding:8px 12px;text-align:left;font-weight:500;font-size:11px;letter-spacing:.3px}
+td{padding:8px 12px;border-bottom:1px solid #eef0f3;vertical-align:top}
+tr:last-child td{border-bottom:none}
+tr:nth-child(even) td{background:#fafbfc}
+tr:hover td{background:#f0f4ff}
+
+.badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600}
+.badge.ok{background:#d4edda;color:#155724}
+.badge.fail{background:#f8d7da;color:#721c24}
+.badge.warn{background:#fff3cd;color:#856404}
+.badge.na{background:#e9ecef;color:#6c757d}
+.badge.info{background:#d1ecf1;color:#0c5460}
+.badge.sec{background:#e2d9f3;color:#4a1d96}
+.badge.primary{background:#cce5ff;color:#004085}
+.badge.replica{background:#d4edda;color:#155724}
+
+pre.log{background:#1a1a2e;color:#cdd5e0;padding:12px;border-radius:6px;font-size:11px;
+  line-height:1.5;overflow-x:auto;white-space:pre-wrap;word-break:break-all;
+  max-height:260px;overflow-y:auto}
+pre.log.warn{border-left:3px solid #ffc107}
+pre.log.err{border-left:3px solid #dc3545}
+pre.log.ok{border-left:3px solid #28a745}
+
+.host-header{background:#1a2940;color:#fff;padding:10px 18px;display:flex;align-items:center;justify-content:space-between}
+.host-header h3{font-size:13px;font-weight:600}
+.host-meta{font-size:11px;opacity:.75}
+
+.two-col{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.three-col{display:grid;grid-template-columns:1fr 1fr 1fr;gap:14px}
+.kbox{background:#f7f9fc;border:1px solid #e2e8f0;border-radius:6px;padding:12px}
+.kbox h4{font-size:11px;font-weight:700;color:#0d2137;margin-bottom:8px;
+  text-transform:uppercase;letter-spacing:.5px;border-bottom:1px solid #dde;padding-bottom:4px}
+.kv{display:flex;justify-content:space-between;padding:3px 0;font-size:11px;border-bottom:1px solid #eee}
+.kv:last-child{border-bottom:none}
+.kv-k{color:#555;flex:1}
+.kv-v{font-weight:600;color:#0d2137;text-align:right}
+
+.toc{background:#fff;border:1px solid #e2e8f0;border-radius:6px;padding:14px 20px;margin-bottom:20px}
+.toc h3{font-size:13px;font-weight:700;color:#0d2137;margin-bottom:10px}
+.toc ul{list-style:none;columns:3;column-gap:20px}
+.toc li{padding:3px 0}
+.toc li a{font-size:12px;color:#3a7bd5}
+.toc li a:hover{text-decoration:underline}
+
+footer{text-align:center;color:#999;font-size:11px;padding:14px;margin-top:8px}
+.alert-box{border-radius:6px;padding:10px 14px;margin-bottom:10px;font-size:12px}
+.alert-box.crit{background:#f8d7da;border-left:4px solid #dc3545;color:#721c24}
+.alert-box.warn{background:#fff3cd;border-left:4px solid #ffc107;color:#856404}
+.alert-box.ok{background:#d4edda;border-left:4px solid #28a745;color:#155724}
+.divider{border:none;border-top:1px solid #e2e8f0;margin:14px 0}
+</style>
+</head>
+<body>
+
+<!-- HEADER -->
+<header>
+  <div>
+    <h1>Altyapı Sağlık Raporu
+      <span>Patroni + HAProxy + pgBouncer + Keepalived HA Kümesi</span>
+    </h1>
+  </div>
+  <div class="header-meta">
+    <div><strong>Tarih:</strong> {{ ansible_date_time.date }}</div>
+    <div><strong>Saat:</strong> {{ ansible_date_time.time }} {{ ansible_date_time.tz }}</div>
+    <div><strong>Kapsam:</strong> Son {{ health_since_hours }} saat</div>
+    <div><strong>Toplam Sunucu:</strong> {{ ns.total_hosts }}</div>
+  </div>
+</header>
+
+<div class="container">
+
+<!-- İÇİNDEKİLER -->
+<div class="toc">
+  <h3>&#128203; İçindekiler</h3>
+  <ul>
+    <li><a href="#summary">Yönetici Özeti</a></li>
+    <li><a href="#system">Sistem Metrikleri</a></li>
+    <li><a href="#os-health">OS Sağlık Durumu</a></li>
+    <li><a href="#patroni">Patroni Küme Durumu</a></li>
+    <li><a href="#postgres">PostgreSQL İstatistikleri</a></li>
+    <li><a href="#haproxy">HAProxy Durumu</a></li>
+    <li><a href="#pgbouncer">pgBouncer Durumu</a></li>
+    <li><a href="#keepalived">Keepalived VRRP</a></li>
+    <li><a href="#logs">Log Analizi</a></li>
+    <li><a href="#pcp">PCP Metrikleri</a></li>
+  </ul>
+</div>
+
+<!-- DASHBOARD KARTLARI -->
+<div class="cards">
+  <div class="card blue">
+    <div class="card-val">{{ ns.total_hosts }}</div>
+    <div class="card-label">Toplam Sunucu</div>
+  </div>
+  <div class="card {% if ns.crit_alerts > 0 %}red{% elif ns.warn_alerts > 0 %}yellow{% else %}green{% endif %}">
+    <div class="card-val">{{ ns.total_alerts }}</div>
+    <div class="card-label">Aktif Uyarı</div>
+  </div>
+  <div class="card purple">
+    <div class="card-val">{{ ns.patroni_hosts | length }}</div>
+    <div class="card-label">Patroni Düğümü</div>
+  </div>
+  <div class="card green">
+    <div class="card-val">{{ ns.haproxy_hosts | length }}</div>
+    <div class="card-label">HAProxy Düğümü</div>
+  </div>
+  <div class="card blue">
+    <div class="card-val">{{ health_since_hours }}h</div>
+    <div class="card-label">Analiz Kapsamı</div>
+  </div>
+</div>
+
+{%- if ns.unreachable_hosts | length > 0 -%}
+<div class="alert-box warn" style="margin:12px 0">
+  <strong>&#9888; ULAŞILAMAYAN SUNUCULAR:</strong>
+  {{ ns.unreachable_hosts | join(', ') }} —
+  bu sunuculardan veri toplanamadı. Yük altında SSH bağlantısı kopmuş olabilir; playbook tekrar çalıştırılabilir.
+</div>
+{%- endif -%}
+
+<!-- YÖNETİCİ ÖZETİ -->
+<div class="section" id="summary">
+  <div class="section-header">
+    <span class="section-icon">&#128203;</span>
+    <h2>Yönetici Özeti — Sunucu Bazlı Durum</h2>
+  </div>
+  <div class="section-body np">
+    <table>
+      <thead>
+        <tr>
+          <th>Sunucu</th>
+          <th>OS / Kernel</th>
+          <th>CPU / Bellek</th>
+          <th>Patroni</th>
+          <th>HAProxy</th>
+          <th>Keepalived</th>
+          <th>pgBouncer</th>
+          <th>Başarısız Unit</th>
+          <th>Genel</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for h in ns.all_hosts %}
+        {%- set hv = hostvars[h]._health -%}
+        {%- set patroni_state = hv.patroni_svc | regex_search('state=(\S+)', '\\1') -%}
+        {%- set patroni_s = patroni_state[0] | default('N/A') if patroni_state else 'N/A' -%}
+        {%- set haproxy_state = hv.haproxy_svc | regex_search('state=(\S+)', '\\1') -%}
+        {%- set haproxy_s = haproxy_state[0] | default('N/A') if haproxy_state else 'N/A' -%}
+        {%- set kp_state = hv.kp_svc | regex_search('state=(\S+)', '\\1') -%}
+        {%- set kp_s = kp_state[0] | default('N/A') if kp_state else 'N/A' -%}
+        {%- set pgb_state = hv.pgb_svc | regex_search('state=(\S+)', '\\1') -%}
+        {%- set pgb_s = pgb_state[0] | default('N/A') if pgb_state else 'N/A' -%}
+        {%- set has_failed = hv.failed_units not in ['none',''] and hv.failed_units | length > 2 -%}
+        {%- set overall = 'ok' if not has_failed else 'fail' -%}
+        <tr>
+          <td>
+            <strong>{{ h }}</strong><br>
+            <span style="font-size:10px;color:#888">{{ hv.hostname }}</span>
+          </td>
+          <td>
+            {{ hv.os }}<br>
+            <span style="font-size:10px;color:#888">{{ hv.kernel }}</span>
+          </td>
+          <td>
+            <span style="font-size:11px">CPU: {{ hv.cpu_count }} çekirdek</span><br>
+            <span style="font-size:10px;color:#888">RAM: {{ hv.memory_mb }} MB</span>
+          </td>
+          <td>{{ svc_badge(patroni_s) }}</td>
+          <td>{{ svc_badge(haproxy_s) }}</td>
+          <td>{{ svc_badge(kp_s) }}</td>
+          <td>{{ svc_badge(pgb_s) }}</td>
+          <td>
+            {% if has_failed %}
+              <span class="badge fail">&#10007; Var</span>
+            {% else %}
+              <span class="badge ok">&#10003; Yok</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if overall == 'ok' %}
+              <span class="badge ok">&#10003; İyi</span>
+            {% else %}
+              <span class="badge fail">&#10007; Sorun Var</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<!-- SİSTEM METRİKLERİ -->
+<div class="section" id="system">
+  <div class="section-header">
+    <span class="section-icon">&#128200;</span>
+    <h2>Sistem Metrikleri</h2>
+  </div>
+  <div class="section-body">
+    {% for h in ns.all_hosts %}
+    {%- set hv = hostvars[h]._health -%}
+    <div class="host-header" style="border-radius:6px;margin-bottom:14px">
+      <h3>&#128421; {{ h }} — {{ hv.os }}</h3>
+      <div class="host-meta">{{ hv.uptime }} | {{ hv.cpu_count }} CPU | {{ hv.memory_mb }} MB RAM</div>
+    </div>
+    <div class="three-col" style="margin-bottom:20px">
+
+      <!-- CPU -->
+      <div class="kbox">
+        <h4>&#9881; CPU Kullanımı</h4>
+        {%- set cpu_parts = hv.cpu_usage.split(' ') -%}
+        {% for part in cpu_parts %}
+        {%- set kv = part.split('=') -%}
+        {% if kv | length == 2 %}
+        <div class="kv">
+          <span class="kv-k">{{ kv[0] }}</span>
+          <span class="kv-v">{{ kv[1] }}%</span>
+        </div>
+        {% endif %}
+        {% endfor %}
+        <hr class="divider">
+        <div class="kv">
+          <span class="kv-k">Yük Ortalaması</span>
+          <span class="kv-v">{{ hv.load_avg }}</span>
+        </div>
+      </div>
+
+      <!-- Bellek -->
+      <div class="kbox">
+        <h4>&#128190; Bellek Kullanımı</h4>
+        {%- set mem_parts = hv.mem_usage.split(' ') -%}
+        {% for part in mem_parts %}
+        {%- set kv = part.split('=') -%}
+        {% if kv | length == 2 %}
+        <div class="kv">
+          <span class="kv-k">{{ kv[0] }}</span>
+          <span class="kv-v">{{ kv[1] }} MB</span>
+        </div>
+        {% endif %}
+        {% endfor %}
+      </div>
+
+      <!-- Ağ -->
+      <div class="kbox">
+        <h4>&#127760; Ağ Arayüzleri</h4>
+        {% for line in hv.net_stats.split('\n') if line.strip() %}
+        {%- set iface = line.split(' ')[0] -%}
+        {%- set state_m = line | regex_search('state=(\S+)', '\\1') -%}
+        {%- set state = state_m[0] if state_m else '?' -%}
+        <div class="kv">
+          <span class="kv-k"><code>{{ iface }}</code></span>
+          <span class="kv-v">
+            {% if state == 'up' %}<span class="badge ok" style="font-size:10px">UP</span>
+            {% else %}<span class="badge warn" style="font-size:10px">{{ state }}</span>{% endif %}
+          </span>
+        </div>
+        {% endfor %}
+      </div>
+
+    </div>
+
+    <!-- Disk -->
+    <div class="kbox" style="margin-bottom:16px">
+      <h4>&#128194; Disk Kullanımı</h4>
+      <table style="margin-top:6px">
+        <thead>
+          <tr>
+            <th>Kaynak</th><th>Bağlama Noktası</th><th>Kullanım %</th>
+            <th>Kullanılan</th><th>Boş</th><th>Tip</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for line in hv.disk_usage.split('\n') if line.strip() and not line.startswith('Source') %}
+          {%- set cols = line.split() -%}
+          {% if cols | length >= 5 %}
+          {%- set pct_str = cols[2] | replace('%','') -%}
+          {%- set pct = pct_str | int(0) -%}
+          <tr>
+            <td><code>{{ cols[0] }}</code></td>
+            <td>{{ cols[1] }}</td>
+            <td>
+              {% if pct >= health_disk_warn_pct | int %}
+                <span class="badge fail">{{ cols[2] }}</span>
+              {% elif pct >= (health_disk_warn_pct | int - 10) %}
+                <span class="badge warn">{{ cols[2] }}</span>
+              {% else %}
+                <span class="badge ok">{{ cols[2] }}</span>
+              {% endif %}
+            </td>
+            <td>{{ cols[3] }}</td>
+            <td>{{ cols[4] }}</td>
+            <td>{{ cols[5] | default('') }}</td>
+          </tr>
+          {% endif %}
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <!-- Top prosesler -->
+    <div class="two-col" style="margin-bottom:20px">
+      <div class="kbox">
+        <h4>&#128200; Top 10 CPU Prosesi</h4>
+        <pre class="log" style="max-height:150px">{{ hv.top_cpu }}</pre>
+      </div>
+      <div class="kbox">
+        <h4>&#128190; Top 10 Bellek Prosesi</h4>
+        <pre class="log" style="max-height:150px">{{ hv.top_mem }}</pre>
+      </div>
+    </div>
+    {% if hv.io_waiter not in ['iotop-not-installed',''] and hv.io_waiter | length > 5 %}
+    <div class="kbox" style="margin-bottom:16px">
+      <h4>&#128194; Yüksek I/O Bekleyen Prosesler</h4>
+      <pre class="log" style="max-height:150px">{{ hv.io_waiter }}</pre>
+    </div>
+    {% endif %}
+    {% endfor %}
+  </div>
+</div>
+
+<!-- OS SAĞLIK DURUMU -->
+<div class="section" id="os-health">
+  <div class="section-header">
+    <span class="section-icon">&#129657;</span>
+    <h2>İşletim Sistemi Sağlık Durumu</h2>
+  </div>
+  <div class="section-body">
+    {% for h in ns.all_hosts %}
+    {%- set hv = hostvars[h]._health -%}
+    <div class="host-header" style="border-radius:6px;margin-bottom:14px">
+      <h3>&#128421; {{ h }}</h3>
+      <div class="host-meta">{{ hv.os }} | {{ hv.last_boot }}</div>
+    </div>
+    <div class="three-col" style="margin-bottom:10px">
+
+      <div class="kbox">
+        <h4>&#128308; Systemd Durumu</h4>
+        {%- set has_failed = hv.failed_units not in ['none',''] and hv.failed_units | length > 3 -%}
+        <div class="kv">
+          <span class="kv-k">Başarısız Unit</span>
+          <span class="kv-v">
+            {% if has_failed %}
+              <span class="badge fail">Var</span>
+            {% else %}
+              <span class="badge ok">Yok</span>
+            {% endif %}
+          </span>
+        </div>
+        {%- set zombie_m = hv.zombie_procs | regex_search('count=(\d+)', '\\1') -%}
+        {%- set zombie_n = zombie_m[0] | int(0) if zombie_m else 0 -%}
+        <div class="kv">
+          <span class="kv-k">Zombie Proses</span>
+          <span class="kv-v">
+            {% if zombie_n > 0 %}
+              <span class="badge warn">{{ zombie_n }}</span>
+            {% else %}
+              <span class="badge ok">0</span>
+            {% endif %}
+          </span>
+        </div>
+        {%- set ssh_m = hv.ssh_fail_count | regex_search('count=(\d+)', '\\1') -%}
+        {%- set ssh_n = ssh_m[0] | int(0) if ssh_m else 0 -%}
+        <div class="kv">
+          <span class="kv-k">SSH Başarısız Giriş</span>
+          <span class="kv-v">
+            {% if ssh_n > 20 %}
+              <span class="badge fail">{{ ssh_n }}</span>
+            {% elif ssh_n > 5 %}
+              <span class="badge warn">{{ ssh_n }}</span>
+            {% else %}
+              <span class="badge ok">{{ ssh_n }}</span>
+            {% endif %}
+          </span>
+        </div>
+      </div>
+
+      <div class="kbox">
+        <h4>&#128737; SELinux Durumu</h4>
+        {%- set sel_mode_m = hv.selinux | regex_search('mode=(\S+)', '\\1') -%}
+        {%- set sel_mode = sel_mode_m[0] if sel_mode_m else 'unknown' -%}
+        {%- set avc_m = hv.selinux | regex_search('avc_count=(\d+)', '\\1') -%}
+        {%- set avc_n = avc_m[0] | int(0) if avc_m else 0 -%}
+        <div class="kv">
+          <span class="kv-k">SELinux Modu</span>
+          <span class="kv-v">
+            {% if sel_mode == 'Enforcing' %}<span class="badge ok">Enforcing</span>
+            {% elif sel_mode == 'Permissive' %}<span class="badge warn">Permissive</span>
+            {% else %}<span class="badge fail">{{ sel_mode }}</span>{% endif %}
+          </span>
+        </div>
+        <div class="kv">
+          <span class="kv-k">AVC Denial ({{ health_since_hours }}h)</span>
+          <span class="kv-v">
+            {% if avc_n > 0 %}<span class="badge warn">{{ avc_n }}</span>
+            {% else %}<span class="badge ok">0</span>{% endif %}
+          </span>
+        </div>
+      </div>
+
+      <div class="kbox">
+        <h4>&#128200; Servis Durumları</h4>
+        {% for line in hv.svc_status.split('\n') if line.strip() %}
+        {%- set svc_name = line.split(' ')[0] -%}
+        {%- set state_m = line | regex_search('state=(\S+)', '\\1') -%}
+        {%- set state = state_m[0] if state_m else 'N/A' -%}
+        <div class="kv">
+          <span class="kv-k"><code>{{ svc_name }}</code></span>
+          <span class="kv-v">{{ svc_badge(state) }}</span>
+        </div>
+        {% endfor %}
+      </div>
+
+    </div>
+
+    {% if hv.failed_units not in ['none',''] and hv.failed_units | length > 3 %}
+    <div class="alert-box crit" style="margin-bottom:10px">
+      <strong>&#10007; Başarısız Systemd Birimleri:</strong>
+      <pre class="log err" style="margin-top:6px">{{ hv.failed_units }}</pre>
+    </div>
+    {% endif %}
+
+    {% if hv.oom_events not in ['no-oom-events',''] and hv.oom_events | length > 5 %}
+    <div class="alert-box warn" style="margin-bottom:10px">
+      <strong>&#9888; OOM Olayları (son {{ health_since_hours }}h):</strong>
+      <pre class="log warn" style="margin-top:6px">{{ hv.oom_events | truncate(800) }}</pre>
+    </div>
+    {% endif %}
+
+    {% if hv.dmesg_errors | length > 5 and hv.dmesg_errors not in [''] %}
+    <details style="margin-bottom:12px">
+      <summary style="cursor:pointer;font-size:12px;color:#0d2137;font-weight:600">
+        &#9660; Kernel dmesg Hataları
+      </summary>
+      <pre class="log err" style="margin-top:6px">{{ hv.dmesg_errors | truncate(1000) }}</pre>
+    </details>
+    {% endif %}
+
+    {% if hv.kernel_params %}
+    <details style="margin-bottom:12px">
+      <summary style="cursor:pointer;font-size:12px;color:#0d2137;font-weight:600">
+        &#9660; Kernel Parametreleri
+      </summary>
+      <div class="kbox" style="margin-top:6px">
+        {% for line in hv.kernel_params.split('\n') if '=' in line %}
+        {%- set kv = line.split('=') -%}
+        <div class="kv">
+          <span class="kv-k"><code>{{ kv[0] }}</code></span>
+          <span class="kv-v">{{ kv[1:] | join('=') }}</span>
+        </div>
+        {% endfor %}
+      </div>
+    </details>
+    {% endif %}
+
+    {% endfor %}
+  </div>
+</div>
+
+<!-- PATRONİ KÜME DURUMU -->
+{% if ns.patroni_hosts | length > 0 %}
+<div class="section" id="patroni">
+  <div class="section-header">
+    <span class="section-icon">&#128279;</span>
+    <h2>Patroni Küme Durumu</h2>
+  </div>
+  <div class="section-body">
+
+    <!-- patronictl list (tüm nodlardan birinde çalıştır) -->
+    {%- set first_patroni = ns.patroni_hosts[0] -%}
+    {%- set fhv = hostvars[first_patroni]._health -%}
+    <div class="kbox" style="margin-bottom:16px">
+      <h4>&#128279; patronictl list</h4>
+      <pre class="log ok">{{ fhv.patroni_list }}</pre>
+    </div>
+
+    <div class="two-col" style="margin-bottom:16px">
+      <div class="kbox">
+        <h4>&#128203; Timeline Geçmişi</h4>
+        <pre class="log" style="max-height:150px">{{ fhv.patroni_history }}</pre>
+      </div>
+      <div class="kbox">
+        <h4>&#9888; Failover / Lider Değişimleri ({{ health_since_hours }}h)</h4>
+        {% if fhv.patroni_failover not in ['no-failover-events',''] and fhv.patroni_failover | length > 5 %}
+        <pre class="log warn">{{ fhv.patroni_failover | truncate(800) }}</pre>
+        {% else %}
+        <div class="alert-box ok"><strong>&#10003; Son {{ health_since_hours }} saatte failover/lider değişimi yok.</strong></div>
+        {% endif %}
+      </div>
+    </div>
+
+    <!-- Her Patroni node için REST API durumu -->
+    <h3 style="font-size:13px;font-weight:700;color:#0d2137;margin:0 0 12px;
+      padding-bottom:6px;border-bottom:2px solid #e2e8f0">
+      &#127760; REST API Sağlık Durumu
+    </h3>
+    <table style="margin-bottom:16px">
+      <thead>
+        <tr>
+          <th>Düğüm</th><th>IP</th><th>API Durumu</th>
+          <th>Rol</th><th>Timeline</th><th>etcd</th><th>Son Log</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for h in ns.patroni_hosts %}
+        {%- set hv = hostvars[h]._health -%}
+        {%- set api_ok = hv.patroni_api_status | int == 200 -%}
+        {%- set role = hv.patroni_api_role | default('unknown') -%}
+        {%- set tl   = hv.patroni_api_timeline | default('?') -%}
+        {%- set etcd_m = hv.etcd_status | regex_search('state=(\S+)', '\\1') -%}
+        {%- set etcd_s = etcd_m[0] | default('?') if etcd_m else '?' -%}
+        <tr>
+          <td><strong>{{ h }}</strong></td>
+          <td><code>{{ hostvars[h].ansible_host | default('?') }}</code></td>
+          <td>
+            {% if api_ok %}<span class="badge ok">&#10003; 200 OK</span>
+            {% elif hv.patroni_api_status | int == 503 %}<span class="badge warn">503 Replica</span>
+            {% else %}<span class="badge fail">&#10007; {{ hv.patroni_api_status }}</span>{% endif %}
+          </td>
+          <td>
+            {% if role == 'master' or role == 'primary' %}
+              <span class="badge primary">&#11088; Primary</span>
+            {% elif role in ['replica','standby'] %}
+              <span class="badge replica">Replica</span>
+            {% else %}
+              <span class="badge warn">{{ role }}</span>
+            {% endif %}
+          </td>
+          <td>{{ tl }}</td>
+          <td>{{ svc_badge(etcd_s) }}</td>
+          <td>
+            {% if hv.patroni_errors not in ['journalctl-error',''] and hv.patroni_errors | length > 5 %}
+              <span class="badge warn">Log var</span>
+            {% else %}
+              <span class="badge ok">Temiz</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+
+    <!-- Patroni hata logları -->
+    {% for h in ns.patroni_hosts %}
+    {%- set hv = hostvars[h]._health -%}
+    {% if hv.patroni_errors not in ['journalctl-error',''] and hv.patroni_errors | length > 10 %}
+    <details style="margin-bottom:10px">
+      <summary style="cursor:pointer;font-size:12px;color:#0d2137;font-weight:600">
+        &#9660; {{ h }} — Patroni Uyarı/Hata Logları
+      </summary>
+      <pre class="log warn" style="margin-top:6px">{{ hv.patroni_errors | truncate(1200) }}</pre>
+    </details>
+    {% endif %}
+    {% endfor %}
+
+  </div>
+</div>
+{% endif %}
+
+<!-- POSTGRESQL İSTATİSTİKLERİ -->
+{% if ns.patroni_hosts | length > 0 %}
+<div class="section" id="postgres">
+  <div class="section-header">
+    <span class="section-icon">&#128024;</span>
+    <h2>PostgreSQL İstatistikleri</h2>
+  </div>
+  <div class="section-body">
+    {% for h in ns.patroni_hosts %}
+    {%- set hv = hostvars[h]._health -%}
+    <div class="host-header" style="border-radius:6px;margin-bottom:14px">
+      <h3>&#128024; {{ h }}</h3>
+      <div class="host-meta">{{ hv.pg_version | truncate(60) }}</div>
+    </div>
+
+    <div class="three-col" style="margin-bottom:14px">
+
+      <!-- Bağlantılar -->
+      <div class="kbox">
+        <h4>&#128101; Bağlantı Durumu</h4>
+        {%- set conn_str = hv.pg_connections -%}
+        {% for part in conn_str.split(' ') if '=' in part %}
+        {%- set kv = part.split('=') -%}
+        <div class="kv">
+          <span class="kv-k">{{ kv[0] }}</span>
+          <span class="kv-v">
+            {%- if kv[0] == 'total' and conn_str | regex_search('max=(\d+)', '\\1') -%}
+              {%- set max_m = conn_str | regex_search('max=(\d+)', '\\1') -%}
+              {%- set max_c = max_m[0] | int(200) -%}
+              {%- set total = kv[1] | int(0) -%}
+              {%- set pct = (total * 100 / max_c) | int -%}
+              {% if pct >= health_pg_conn_warn_pct | int %}
+                <span class="badge fail">{{ kv[1] }} ({{ pct }}%)</span>
+              {% elif pct >= (health_pg_conn_warn_pct | int - 10) %}
+                <span class="badge warn">{{ kv[1] }} ({{ pct }}%)</span>
+              {% else %}
+                <span class="badge ok">{{ kv[1] }}</span>
+              {% endif %}
+            {%- else -%}
+              {{ kv[1] }}
+            {%- endif -%}
+          </span>
+        </div>
+        {% endfor %}
+      </div>
+
+      <!-- Replikasyon -->
+      <div class="kbox">
+        <h4>&#128260; Replikasyon</h4>
+        {%- set lag_str = hv.pg_repl_lag | trim -%}
+        {% if lag_str == 'primary' %}
+        <div class="kv">
+          <span class="kv-k">Rol</span>
+          <span class="kv-v"><span class="badge primary">Primary</span></span>
+        </div>
+        <div class="kv">
+          <span class="kv-k">WAL Boyutu</span>
+          <span class="kv-v">{{ hv.pg_wal_size | trim }}</span>
+        </div>
+        {% elif lag_str not in ['pg-not-accessible',''] %}
+        {%- set lag_parts = lag_str.split('|lsn_diff=') -%}
+        {%- set lag_sec = lag_parts[0] | float(0) -%}
+        {%- set lsn_diff = lag_parts[1] | default('0') | int(0) -%}
+        <div class="kv">
+          <span class="kv-k">Rol</span>
+          <span class="kv-v"><span class="badge replica">Replica</span></span>
+        </div>
+        <div class="kv">
+          <span class="kv-k">Replay Yaşı</span>
+          <span class="kv-v">
+            {% if lsn_diff <= 0 %}
+              <span class="badge ok" title="WAL tamamen yakalandı — boşta gecikmesi normaldir">{{ "%.1f" | format(lag_sec) }}s &#10003;</span>
+            {% elif lag_sec > health_repl_lag_warn_sec | int %}
+              <span class="badge fail">{{ "%.1f" | format(lag_sec) }}s</span>
+            {% elif lag_sec > 5 %}
+              <span class="badge warn">{{ "%.1f" | format(lag_sec) }}s</span>
+            {% else %}
+              <span class="badge ok">{{ "%.1f" | format(lag_sec) }}s</span>
+            {% endif %}
+          </span>
+        </div>
+        <div class="kv">
+          <span class="kv-k">LSN Farkı</span>
+          <span class="kv-v">
+            {% if lsn_diff <= 0 %}
+              <span class="badge ok">0 byte</span>
+            {% else %}
+              <span class="badge fail">{{ lsn_diff }} byte</span>
+            {% endif %}
+          </span>
+        </div>
+        {% else %}
+        <div class="kv"><span class="kv-k">Durum</span>
+          <span class="kv-v"><span class="badge na">Erişilemiyor</span></span>
+        </div>
+        {% endif %}
+      </div>
+
+      <!-- Cache hit oranı -->
+      <div class="kbox">
+        <h4>&#128202; Cache Hit Oranı</h4>
+        {% for line in hv.pg_cache_hit.split('\n') if '|' in line %}
+        {%- set cols = line.split('|') -%}
+        {% if cols | length >= 2 %}
+        {%- set hit_m = cols[1] | regex_search('([0-9.]+)%', '\\1') -%}
+        {%- set hit_pct = hit_m[0] | float(0) if hit_m else 0 -%}
+        <div class="kv">
+          <span class="kv-k">{{ cols[0] }}</span>
+          <span class="kv-v">
+            {% if hit_pct < 90 %}<span class="badge warn">{{ cols[1] }}</span>
+            {% else %}<span class="badge ok">{{ cols[1] }}</span>{% endif %}
+          </span>
+        </div>
+        {% endif %}
+        {% endfor %}
+      </div>
+
+    </div>
+
+    <!-- Veritabanı boyutları -->
+    {% if hv.pg_db_sizes not in ['pg-not-accessible',''] and hv.pg_db_sizes | length > 3 %}
+    <div class="kbox" style="margin-bottom:14px">
+      <h4>&#128194; Veritabanı Boyutları</h4>
+      <table style="margin-top:6px">
+        <thead><tr><th>Veritabanı</th><th>Boyut (Okunabilir)</th><th>Boyut (Byte)</th></tr></thead>
+        <tbody>
+          {% for line in hv.pg_db_sizes.split('\n') if '|' in line %}
+          {%- set cols = line.split('|') -%}
+          {% if cols | length >= 2 %}
+          <tr>
+            <td>{{ cols[0] }}</td>
+            <td>{{ cols[1] }}</td>
+            <td>{{ cols[2] | default('') }}</td>
+          </tr>
+          {% endif %}
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+
+    <!-- Replikasyon detayı (primary'daysa) -->
+    {% if hv.pg_replication not in ['pg-not-primary-or-not-accessible','pg-not-accessible',''] and hv.pg_replication | length > 3 %}
+    <div class="kbox" style="margin-bottom:14px">
+      <h4>&#128260; Replikasyon Detayı (pg_stat_replication)</h4>
+      <table style="margin-top:6px">
+        <thead>
+          <tr>
+            <th>Uygulama</th><th>IP</th><th>State</th><th>Sync</th>
+            <th>Write Lag</th><th>Flush Lag</th><th>Replay Lag</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for line in hv.pg_replication.split('\n') if '|' in line %}
+          {%- set cols = line.split('|') -%}
+          {% if cols | length >= 5 %}
+          <tr>
+            <td>{{ cols[0] }}</td>
+            <td>{{ cols[1] }}</td>
+            <td>{{ cols[2] }}</td>
+            <td>{{ cols[3] }}</td>
+            <td>
+              {%- set wl = cols[4] | regex_search('write_lag=([0-9.]+)', '\\1') -%}
+              {{ wl[0] | default('0') if wl else '0' }}s
+            </td>
+            <td>
+              {%- set fl = cols[5] | default('') | regex_search('flush_lag=([0-9.]+)', '\\1') -%}
+              {{ fl[0] | default('0') if fl else '0' }}s
+            </td>
+            <td>
+              {%- set rl = cols[6] | default('') | regex_search('replay_lag=([0-9.]+)', '\\1') -%}
+              {%- set rl_v = rl[0] | float(0) if rl else 0 -%}
+              {% if rl_v > health_repl_lag_warn_sec | int %}
+                <span class="badge fail">{{ "%.1f" | format(rl_v) }}s</span>
+              {% else %}
+                <span class="badge ok">{{ "%.1f" | format(rl_v) }}s</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% endif %}
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+
+    <!-- Replikasyon slotları + WAL arşivleyici (max_slot_wal_keep_size
+         korumasının ve pgBackRest arşiv zincirinin izlenmesi) -->
+    {% if hv.pg_repl_slots not in ['pg-not-accessible',''] and hv.pg_repl_slots | length > 3 %}
+    <div class="kbox" style="margin-bottom:14px">
+      <h4>&#128280; Replikasyon Slotları (pg_replication_slots)</h4>
+      <table style="margin-top:6px">
+        <thead>
+          <tr><th>Slot</th><th>Tip</th><th>Aktif</th><th>WAL Durumu</th><th>Tutulan WAL</th></tr>
+        </thead>
+        <tbody>
+          {% for line in hv.pg_repl_slots.split('\n') if '|' in line %}
+          {%- set cols = line.split('|') -%}
+          {%- set sl_aktif = cols[2] | default('') | replace('active=','') -%}
+          {%- set sl_ws = cols[3] | default('') | replace('wal_status=','') -%}
+          <tr>
+            <td>{{ cols[0] }}</td>
+            <td>{{ cols[1] | default('') | replace('type=','') }}</td>
+            <td>
+              {% if sl_aktif in ['t', 'true'] %}<span class="badge ok">aktif</span>
+              {% else %}<span class="badge warn" title="Pasif slot WAL biriktirir — max_slot_wal_keep_size tavanına kadar">pasif</span>{% endif %}
+            </td>
+            <td>
+              {% if sl_ws in ['reserved','extended'] %}<span class="badge ok">{{ sl_ws }}</span>
+              {% elif sl_ws == 'unreserved' %}<span class="badge warn" title="Slot max_slot_wal_keep_size tavanına yaklaşıyor">{{ sl_ws }}</span>
+              {% elif sl_ws == 'lost' %}<span class="badge fail" title="Slot koptu — replica reinit gerekir">{{ sl_ws }}</span>
+              {% else %}{{ sl_ws }}{% endif %}
+            </td>
+            <td>{{ cols[4] | default('') | replace('retained=','') }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% if hv.pg_archiver not in ['pg-not-accessible',''] and hv.pg_archiver | length > 3 %}
+      {%- set arc = hv.pg_archiver | trim -%}
+      <div class="kv" style="margin-top:8px">
+        <span class="kv-k">WAL Arşivleyici</span>
+        <span class="kv-v">
+          {% if '|health=fail' in arc %}
+            <span class="badge fail" title="Arşiv zinciri ŞU AN kopuk (son hata son başarıdan yeni) — pgBackRest repo erişimini kontrol edin">{{ arc }}</span>
+          {% elif '|health=ok-gecmis-hata' in arc %}
+            <span class="badge ok" title="Zincir sağlıklı; failed sayacı kümülatiftir — geçmişteki geçici hatalar sayaçta kalır">{{ arc }}</span>
+          {% elif '|health=off' in arc %}
+            <span class="badge warn" title="Arşivleme kapalı — PITR yok (yedeksiz mod ise beklenen durum)">{{ arc }}</span>
+          {% else %}
+            <span class="badge ok">{{ arc }}</span>
+          {% endif %}
+        </span>
+      </div>
+      {% endif %}
+    </div>
+    {% endif %}
+
+    <!-- Uzun süren sorgular -->
+    {% if hv.pg_long_queries not in ['pg-not-accessible',''] and hv.pg_long_queries | length > 3 %}
+    <div class="alert-box warn" style="margin-bottom:14px">
+      <strong>&#9888; Uzun Süren Sorgular (> 60s):</strong>
+      <table style="margin-top:8px;background:#fff">
+        <thead>
+          <tr><th>PID</th><th>Kullanıcı</th><th>Uygulama</th><th>Süre</th><th>State</th><th>Sorgu</th></tr>
+        </thead>
+        <tbody>
+          {% for line in hv.pg_long_queries.split('\n') if '|' in line %}
+          {%- set cols = line.split('|') -%}
+          {% if cols | length >= 5 %}
+          <tr>
+            <td>{{ cols[0] }}</td><td>{{ cols[1] }}</td><td>{{ cols[2] }}</td>
+            <td>{{ cols[3] }}</td><td>{{ cols[4] }}</td>
+            <td><code>{{ cols[5] | default('') | truncate(80) }}</code></td>
+          </tr>
+          {% endif %}
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+
+    <!-- Bloat göstergesi -->
+    {% if hv.pg_bloat not in ['pg-not-accessible',''] and hv.pg_bloat | length > 3 %}
+    <details style="margin-bottom:12px">
+      <summary style="cursor:pointer;font-size:12px;color:#0d2137;font-weight:600">
+        &#9660; Tablo Bloat Göstergesi (dead tuple > 0, satır sayısı > 10K)
+      </summary>
+      <table style="margin-top:8px">
+        <thead>
+          <tr><th>Tablo</th><th>Canlı Satır</th><th>Ölü Satır</th><th>Ölü %</th><th>Son Autovacuum</th></tr>
+        </thead>
+        <tbody>
+          {% for line in hv.pg_bloat.split('\n') if '|' in line %}
+          {%- set cols = line.split('|') -%}
+          {% if cols | length >= 4 %}
+          {%- set dead_m = cols[2] | regex_search('dead=(\d+)', '\\1') -%}
+          {%- set pct_m = cols[3] | regex_search('dead_pct=([0-9.]+)', '\\1') -%}
+          {%- set pct_v = pct_m[0] | float(0) if pct_m else 0 -%}
+          <tr>
+            <td>{{ cols[0] }}</td>
+            <td>{{ cols[1] | regex_replace('live=','') }}</td>
+            <td>{{ cols[2] | regex_replace('dead=','') }}</td>
+            <td>
+              {% if pct_v > 20 %}<span class="badge fail">{{ cols[3] }}</span>
+              {% elif pct_v > 10 %}<span class="badge warn">{{ cols[3] }}</span>
+              {% else %}<span class="badge ok">{{ cols[3] }}</span>{% endif %}
+            </td>
+            <td>{{ cols[4] | default('') | regex_replace('last_autovacuum=','') }}</td>
+          </tr>
+          {% endif %}
+          {% endfor %}
+        </tbody>
+      </table>
+    </details>
+    {% endif %}
+
+    <!-- Doğrulama katalogu v2 — veri bütünlüğü ve bakım sağlığı
+         (XID wraparound, checksums, idle-tx, 2PC, sequence, pause,
+         watchdog, etcd alarm/snapshot, chrony, inode, sertifika) -->
+    <div class="kbox" style="margin-bottom:14px">
+      <h4>&#128737; Doğrulama Kontrolleri (v2 katalog)</h4>
+      <table style="margin-top:6px">
+        <thead>
+          <tr><th>Kontrol</th><th>Durum</th><th>Kanıt</th></tr>
+        </thead>
+        <tbody>
+          {%- set xid_top = hv.pg_xid_wrap.split('\n') | first | default('') -%}
+          {%- set xid_pct_m = xid_top | regex_search('xid_pct=([0-9.]+)', '\\1') -%}
+          {%- set xid_pct = xid_pct_m[0] | float(0) if xid_pct_m else 0 -%}
+          <tr>
+            <td>XID/MultiXact wraparound (PG-02/04)</td>
+            <td>
+              {% if xid_pct > 75 %}<span class="badge fail">%{{ xid_pct }} — ACİL VACUUM FREEZE</span>
+              {% elif xid_pct > 50 %}<span class="badge warn">%{{ xid_pct }}</span>
+              {% elif hv.pg_xid_wrap in ['pg-not-accessible',''] %}<span class="badge warn">veri yok</span>
+              {% else %}<span class="badge ok">%{{ xid_pct }}</span>{% endif %}
+            </td>
+            <td><code style="font-size:10px">{{ hv.pg_xid_wrap.split('\n') | join(' &middot; ') | truncate(160) }}</code></td>
+          </tr>
+          {%- set cks = hv.pg_checksums | default('') -%}
+          {%- set cks_fail_m = cks | regex_search('failures=(\d+)', '\\1') -%}
+          {%- set cks_fail = cks_fail_m[0] | int(0) if cks_fail_m else -1 -%}
+          <tr>
+            <td>Veri bütünlüğü — checksums (INTEG-01/02)</td>
+            <td>
+              {% if 'enabled=on' in cks and cks_fail == 0 %}<span class="badge ok">açık, hata yok</span>
+              {% elif cks_fail > 0 %}<span class="badge fail">{{ cks_fail }} CHECKSUM HATASI</span>
+              {% elif 'enabled=off' in cks %}<span class="badge fail">checksums KAPALI</span>
+              {% else %}<span class="badge warn">veri yok</span>{% endif %}
+            </td>
+            <td><code style="font-size:10px">{{ cks }}</code></td>
+          </tr>
+          {%- set itx_m = hv.pg_idle_tx | regex_search('idle_in_tx_5m=(\d+)', '\\1') -%}
+          {%- set itx = itx_m[0] | int(0) if itx_m else 0 -%}
+          <tr>
+            <td>Idle-in-transaction &gt; 5dk (PG-08)</td>
+            <td>
+              {% if itx > 20 %}<span class="badge fail">{{ itx }}</span>
+              {% elif itx > 5 %}<span class="badge warn">{{ itx }}</span>
+              {% else %}<span class="badge ok">{{ itx }}</span>{% endif %}
+            </td>
+            <td><code style="font-size:10px">{{ hv.pg_idle_tx }}</code></td>
+          </tr>
+          <tr>
+            <td>Deadlock / geçici dosya (PG-10/12)</td>
+            <td><span class="badge ok">rapor</span></td>
+            <td><code style="font-size:10px">{{ hv.pg_db_stats.split('\n') | join(' &middot; ') | truncate(160) }}</code></td>
+          </tr>
+          {%- set seq_top = hv.pg_sequences.split('\n') | first | default('') -%}
+          {%- set seq_pct_m = seq_top | regex_search('pct=([0-9.]+)', '\\1') -%}
+          {%- set seq_pct = seq_pct_m[0] | float(0) if seq_pct_m else 0 -%}
+          <tr>
+            <td>Sequence tükenmesi (PG-16)</td>
+            <td>
+              {% if seq_pct > 90 %}<span class="badge fail">%{{ seq_pct }} — bigint'e taşıyın</span>
+              {% elif seq_pct > 70 %}<span class="badge warn">%{{ seq_pct }}</span>
+              {% else %}<span class="badge ok">en yüksek %{{ seq_pct }}</span>{% endif %}
+            </td>
+            <td><code style="font-size:10px">{{ seq_top | truncate(120) }}</code></td>
+          </tr>
+          <tr>
+            <td>Yetim prepared xact — 2PC (PG-17)</td>
+            <td>
+              {% if hv.pg_prepared not in ['pg-not-accessible',''] and hv.pg_prepared | length > 3 %}
+              <span class="badge warn">{{ hv.pg_prepared.split('\n') | length }} adet</span>
+              {% else %}<span class="badge ok">yok</span>{% endif %}
+            </td>
+            <td><code style="font-size:10px">{{ hv.pg_prepared | truncate(120) }}</code></td>
+          </tr>
+          <tr>
+            <td>Patroni pause modu (PAT-05)</td>
+            <td>
+              {% if 'pause=true' in hv.patroni_pause %}<span class="badge fail">PAUSE AÇIK — otomatik failover kapalı</span>
+              {% elif 'pause=false' in hv.patroni_pause %}<span class="badge ok">kapalı</span>
+              {% else %}<span class="badge warn">veri yok</span>{% endif %}
+            </td>
+            <td><code style="font-size:10px">{{ hv.patroni_pause }}</code></td>
+          </tr>
+          <tr>
+            <td>Watchdog / fencing (PAT-06)</td>
+            <td>
+              {% if 'device=present' in hv.watchdog_state %}<span class="badge ok">/dev/watchdog mevcut</span>
+              {% else %}<span class="badge fail">watchdog cihazı YOK</span>{% endif %}
+            </td>
+            <td><code style="font-size:10px">{{ hv.watchdog_state }}</code></td>
+          </tr>
+          <tr>
+            <td>Olay imzası: ttl kuralı + gözcü çapraz + senkron (PAT-07/TIME-04)</td>
+            <td>
+              {% if 'IMZA=KRITIK' in (hv.clock_guard | default('')) %}<span class="badge fail">gözcü etkin + saat senkronsuz</span>
+              {% elif 'IMZA=SAPMA' in (hv.clock_guard | default('')) %}<span class="badge warn">kural/çapraz sapması</span>
+              {% elif 'IMZA=temiz' in (hv.clock_guard | default('')) %}<span class="badge ok">temiz</span>
+              {% else %}<span class="badge warn">veri yok</span>{% endif %}
+            </td>
+            <td><code style="font-size:10px">{{ hv.clock_guard | default('') }}</code></td>
+          </tr>
+          <tr>
+            <td>Bellek geri kazanım (MEM-01 MGLRU / MEM-02 reclaim)</td>
+            <td>
+              {% if 'mglru=ACIK' in (hv.mem_reclaim | default('')) %}<span class="badge fail">MGLRU AÇIK — kurum kararı kapalı</span>
+              {% elif 'mglru=kapali' in (hv.mem_reclaim | default('')) %}<span class="badge ok">MGLRU kapalı</span>
+              {% elif 'destek-yok' in (hv.mem_reclaim | default('')) %}<span class="badge ok">çekirdek desteklemiyor</span>
+              {% else %}<span class="badge warn">veri yok</span>{% endif %}
+            </td>
+            <td><code style="font-size:10px">{{ hv.mem_reclaim | default('') }}</code></td>
+          </tr>
+          <tr>
+            <td>Paket seri sapması (PKG-01)</td>
+            <td>
+              {% if 'durum=SAPMA' in (hv.pkg_drift | default('')) %}<span class="badge fail">seri kaymış</span>
+              {% elif 'durum=temiz' in (hv.pkg_drift | default('')) %}<span class="badge ok">beyan edilen seride</span>
+              {% elif 'kapsam-disi' in (hv.pkg_drift | default('')) %}<span class="badge ok">kapsam dışı</span>
+              {% else %}<span class="badge warn">veri yok</span>{% endif %}
+            </td>
+            <td><code style="font-size:10px">{{ hv.pkg_drift | default('') }}</code></td>
+          </tr>
+          <tr>
+            <td>Tek saat düzenleyici (TIME-03)</td>
+            <td>
+              {% if 'durum=SAPMA' in (hv.time_regulator | default('')) %}<span class="badge fail">ikinci düzenleyici var</span>
+              {% elif 'durum=temiz' in (hv.time_regulator | default('')) %}<span class="badge ok">yalnız chronyd</span>
+              {% else %}<span class="badge warn">veri yok</span>{% endif %}
+            </td>
+            <td><code style="font-size:10px">{{ hv.time_regulator | default('') }}</code></td>
+          </tr>
+          <tr>
+            <td>Saat sıçraması tanıkları</td>
+            <td>
+              {% if 'saat-sicramasi-yok' in (hv.clock_jumps | default('')) %}<span class="badge ok">tanık yok</span>
+              {% elif 'CANLI-TANIK' in (hv.clock_jumps | default('')) %}<span class="badge fail">TANIK VAR</span>
+              {% elif 'KURULUM-PENCERESI' in (hv.clock_jumps | default('')) %}<span class="badge warn">kurulum penceresi</span>
+              {% elif (hv.clock_jumps | default('')) | length > 0 %}<span class="badge fail">TANIK VAR</span>
+              {% else %}<span class="badge warn">veri yok</span>{% endif %}
+            </td>
+            <td><code style="font-size:10px">{{ (hv.clock_jumps | default(''))[:300] }}</code></td>
+          </tr>
+          <tr>
+            <td>etcd alarm + kota (ETCD-03/04)</td>
+            <td>
+              {% if 'NOSPACE' in hv.etcd_alarms %}<span class="badge fail">NOSPACE</span>
+              {% elif 'alarms=none' in hv.etcd_alarms %}<span class="badge ok">alarm yok</span>
+              {% else %}<span class="badge warn">kontrol edin</span>{% endif %}
+            </td>
+            <td><code style="font-size:10px">{{ hv.etcd_alarms }}</code></td>
+          </tr>
+          {%- set snap_age_m = hv.etcd_snap | regex_search('age_hours=(\d+)', '\\1') -%}
+          {%- set snap_age = snap_age_m[0] | int(999) if snap_age_m else 999 -%}
+          <tr>
+            <td>etcd snapshot tazeliği (ETCD-06)</td>
+            <td>
+              {% if snap_age <= 24 %}<span class="badge ok">{{ snap_age }} saat</span>
+              {% elif snap_age <= 48 %}<span class="badge warn">{{ snap_age }} saat</span>
+              {% else %}<span class="badge fail">{{ 'snapshot yok' if 'no-snapshot' in hv.etcd_snap else (snap_age ~ ' saat') }}</span>{% endif %}
+            </td>
+            <td><code style="font-size:10px">{{ hv.etcd_snap }}</code></td>
+          </tr>
+          <tr>
+            <td>Zaman senkronu — chrony (TIME-01)</td>
+            <td>
+              {% if 'leap=Normal' in hv.chrony_sync and 'selected_source=1' in hv.chrony_sync %}<span class="badge ok">senkron</span>
+              {% elif 'chrony-not-installed' in hv.chrony_sync %}<span class="badge fail">chrony yok</span>
+              {% else %}<span class="badge warn">kontrol edin</span>{% endif %}
+            </td>
+            <td><code style="font-size:10px">{{ hv.chrony_sync }}</code></td>
+          </tr>
+          <tr>
+            <td>Inode doluluk &gt; %70 (DISK-03)</td>
+            <td>
+              {% if hv.inode_usage | trim | length > 0 %}<span class="badge warn">dolu FS var</span>
+              {% else %}<span class="badge ok">temiz</span>{% endif %}
+            </td>
+            <td><code style="font-size:10px">{{ hv.inode_usage | default('') | truncate(120) if hv.inode_usage | trim | length > 0 else '-' }}</code></td>
+          </tr>
+          {%- set cert_days_m = hv.cert_expiry | regex_search('days_left=(-?\d+)', '\\1') -%}
+          {%- set cert_days = cert_days_m[0] | int(9999) if cert_days_m else 9999 -%}
+          <tr>
+            <td>TLS sertifika süresi (SEC-CERT-01)</td>
+            <td>
+              {% if 'tls-disabled' in hv.cert_expiry %}<span class="badge warn" title="infra_ssl_tls: disable — TLS kullanılmıyor">TLS kapalı</span>
+              {% elif cert_days < 7 %}<span class="badge fail">{{ cert_days }} gün — rotasyon gerekli</span>
+              {% elif cert_days < 30 %}<span class="badge warn">{{ cert_days }} gün</span>
+              {% else %}<span class="badge ok">{{ cert_days }} gün</span>{% endif %}
+            </td>
+            <td><code style="font-size:10px">{{ hv.cert_expiry.split('\n') | first | default('') | truncate(120) }}</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+
+<!-- HAPROXY DURUMU -->
+{% if ns.haproxy_hosts | length > 0 %}
+<div class="section" id="haproxy">
+  <div class="section-header">
+    <span class="section-icon">&#9878;</span>
+    <h2>HAProxy Yük Dengeleyici Durumu</h2>
+  </div>
+  <div class="section-body">
+    {% for h in ns.haproxy_hosts %}
+    {%- set hv = hostvars[h]._health -%}
+    <div class="host-header" style="border-radius:6px;margin-bottom:14px">
+      <h3>&#9878; {{ h }}</h3>
+      <div class="host-meta">{{ hv.haproxy_svc }}</div>
+    </div>
+
+    <!-- Doğrulama katalogu v2 — LB düğümü zaman senkronu / inode -->
+    <div class="kbox" style="margin-bottom:14px">
+      <h4>&#128737; Doğrulama Kontrolleri (v2 katalog)</h4>
+      <div class="kv">
+        <span class="kv-k">chrony (TIME-01)</span>
+        <span class="kv-v">
+          {% if 'leap=Normal' in hv.chrony_sync and 'selected_source=1' in hv.chrony_sync %}<span class="badge ok">senkron</span>
+          {% else %}<span class="badge warn">kontrol edin</span>{% endif %}
+          <code style="font-size:10px">{{ hv.chrony_sync }}</code>
+        </span>
+      </div>
+      <div class="kv">
+        <span class="kv-k">Inode &gt; %70 (DISK-03)</span>
+        <span class="kv-v">
+          {% if hv.inode_usage | trim | length > 0 %}<span class="badge warn">{{ hv.inode_usage | truncate(100) }}</span>
+          {% else %}<span class="badge ok">temiz</span>{% endif %}
+        </span>
+      </div>
+    </div>
+
+    <!-- HAProxy info özeti -->
+    {% if hv.haproxy_info not in ['socket-not-available',''] and hv.haproxy_info | length > 5 %}
+    <div class="kbox" style="margin-bottom:14px">
+      <h4>&#128202; HAProxy Genel Bilgi (show info)</h4>
+      <div class="two-col">
+        <div>
+          {% for line in hv.haproxy_info.split('\n') if ':' in line %}
+          {%- set kv = line.split(':') -%}
+          {%- set key = kv[0] | trim -%}
+          {%- if key in ['Name','Version','Nbthread','Maxconn','CurrConns','MaxConnReached',
+                         'Uptime','Uptime_sec','Run_queue','Idle_pct','Ssl_max_mbuf',
+                         'MaxSslConns','CurrSslConns','Hard_maxconn'] -%}
+          <div class="kv">
+            <span class="kv-k">{{ key }}</span>
+            <span class="kv-v">{{ kv[1:] | join(':') | trim }}</span>
+          </div>
+          {%- endif -%}
+          {% endfor %}
+        </div>
+        <div>
+          {% for line in hv.haproxy_info.split('\n') if ':' in line %}
+          {%- set kv = line.split(':') -%}
+          {%- set key = kv[0] | trim -%}
+          {%- if key in ['TotalRequests','BytesIn','BytesOut','Requests','MaxSock',
+                         'CumConns','CumReq','CompressBpsIn','CompressBpsOut',
+                         'ZlibMemUsage','Tasks','node','description'] -%}
+          <div class="kv">
+            <span class="kv-k">{{ key }}</span>
+            <span class="kv-v">{{ kv[1:] | join(':') | trim }}</span>
+          </div>
+          {%- endif -%}
+          {% endfor %}
+        </div>
+      </div>
+    </div>
+    {% endif %}
+
+    <!-- Backend sağlık (Patroni REST kontrol) -->
+    {% if hv.haproxy_stat not in ['socket-not-available',''] and hv.haproxy_stat | length > 5 %}
+    {# Rol gereği beklenen DOWN'lar (pg_primary'de replikalar, pg_replicas'ta
+       primary) kırmızı basılmamalı — yanıltıcı görünür.
+       Gerçek primary, Patroni /health fact'inden bulunur (kısa ad: HAProxy
+       server adlarıyla eşleşir); bulunamazsa tüm DOWN'lar kırmızı kalır. #}
+    {%- set prim_ns = namespace(short='') -%}
+    {%- for ph in groups['patroni'] | default([]) -%}
+    {%- if hostvars[ph]._health.patroni_api_role | default('') in ['primary', 'master'] -%}
+    {%- set prim_ns.short = ph.split('.')[0] -%}
+    {%- endif -%}
+    {%- endfor -%}
+    <div class="kbox" style="margin-bottom:14px">
+      <h4>&#128200; Backend / Frontend Durumu (show stat özet)</h4>
+      <table style="margin-top:6px">
+        <thead>
+          <tr><th>#</th><th>Bölüm</th><th>Sunucu</th><th>Status</th><th>Aktif</th><th>Bağlantı</th><th>Hata</th></tr>
+        </thead>
+        <tbody>
+          {%- set line_n = namespace(n=0) -%}
+          {% for line in hv.haproxy_stat.split('\n') if ',' in line and not line.startswith('#') %}
+          {%- set cols = line.split(',') -%}
+          {%- if cols | length > 18 and cols[17] not in ['','OPEN'] -%}
+          {%- set line_n.n = line_n.n + 1 -%}
+          <tr>
+            <td>{{ line_n.n }}</td>
+            <td><code>{{ cols[0] }}</code></td>
+            <td><code>{{ cols[1] }}</code></td>
+            <td>
+              {% if cols[17] == 'UP' %}<span class="badge ok">UP</span>
+              {% elif cols[17] == 'DOWN' %}
+                {% if prim_ns.short != '' and
+                      ((cols[0] == 'pg_primary' and cols[1] not in ['BACKEND', prim_ns.short]) or
+                       (cols[0] == 'pg_replicas' and cols[1] == prim_ns.short)) %}
+                <span class="badge info" title="Rol gereği beklenen: pg_primary yalnızca primary'yi, pg_replicas yalnızca replikaları UP tutar">DOWN (beklenen)</span>
+                {% else %}<span class="badge fail">DOWN</span>{% endif %}
+              {% elif cols[17] == 'MAINT' %}<span class="badge warn">MAINT</span>
+              {% else %}<span class="badge info">{{ cols[17] }}</span>{% endif %}
+            </td>
+            <td>{{ cols[18] | default('') }}</td>
+            <td>{{ cols[4] | default('0') }}</td>
+            <td>{{ cols[13] | default('0') }}</td>
+          </tr>
+          {%- endif -%}
+          {% endfor %}
+        </tbody>
+      </table>
+      <p style="font-size:11px;color:#888;margin-top:6px">
+        pg_primary yalnızca PRIMARY'yi, pg_replicas yalnızca replikaları UP tutar —
+        "DOWN (beklenen)" satırları sağlık kontrolünün doğru çalıştığını gösterir.
+      </p>
+    </div>
+    {% elif hv.haproxy_cfg_summary | length > 3 %}
+    <div class="kbox" style="margin-bottom:14px">
+      <h4>&#128260; Yapılandırma Özeti (socket erişimi yok)</h4>
+      <pre class="log" style="max-height:150px">{{ hv.haproxy_cfg_summary }}</pre>
+    </div>
+    {% endif %}
+
+    <!-- HAProxy hata logları -->
+    {% if hv.haproxy_errors not in ['no-haproxy-errors',''] and hv.haproxy_errors | length > 10 %}
+    <details style="margin-bottom:10px">
+      <summary style="cursor:pointer;font-size:12px;color:#0d2137;font-weight:600">
+        &#9660; HAProxy Uyarı/Hata Logları (son {{ health_since_hours }}h)
+      </summary>
+      <pre class="log warn" style="margin-top:6px">{{ hv.haproxy_errors | truncate(1000) }}</pre>
+    </details>
+    {% endif %}
+
+    {% if hv.haproxy_backend_events not in ['no-backend-events',''] and hv.haproxy_backend_events | length > 10 %}
+    <details style="margin-bottom:10px">
+      <summary style="cursor:pointer;font-size:12px;color:#0d2137;font-weight:600">
+        &#9660; HAProxy Backend Olayları (son {{ health_since_hours }}h)
+      </summary>
+      <pre class="log warn" style="margin-top:6px">{{ hv.haproxy_backend_events | truncate(800) }}</pre>
+    </details>
+    {% endif %}
+
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+
+<!-- PGBOUNCER DURUMU -->
+{% if ns.haproxy_hosts | length > 0 %}
+<div class="section" id="pgbouncer">
+  <div class="section-header">
+    <span class="section-icon">&#128260;</span>
+    <h2>pgBouncer Bağlantı Havuzu Durumu</h2>
+  </div>
+  <div class="section-body">
+    {% for h in ns.haproxy_hosts %}
+    {%- set hv = hostvars[h]._health -%}
+    <div class="host-header" style="border-radius:6px;margin-bottom:14px">
+      <h3>&#128260; {{ h }}</h3>
+      <div class="host-meta">{{ hv.pgb_svc | truncate(100) }}</div>
+    </div>
+
+    <div class="two-col" style="margin-bottom:14px">
+
+      <!-- Write port istatistikleri -->
+      <div class="kbox">
+        <h4>&#9998; Write Port ({{ health_pgbouncer_write_port }}) — SHOW STATS</h4>
+        {% if hv.pgb_stats_write not in ['pgbouncer-admin-not-accessible',''] and hv.pgb_stats_write | length > 5 %}
+        <pre class="log" style="max-height:200px">{{ hv.pgb_stats_write }}</pre>
+        {% else %}
+        <span class="badge warn">Admin socket erişimi yok ({{ hv.pgb_stats_write | truncate(60) }})</span>
+        {% endif %}
+      </div>
+
+      <!-- Write port pool -->
+      <div class="kbox">
+        <h4>&#128279; Write Port — SHOW POOLS</h4>
+        {% if hv.pgb_pools_write not in ['pgbouncer-admin-not-accessible',''] and hv.pgb_pools_write | length > 5 %}
+        <pre class="log" style="max-height:200px">{{ hv.pgb_pools_write }}</pre>
+        {% else %}
+        <span class="badge warn">Admin socket erişimi yok</span>
+        {% endif %}
+      </div>
+
+    </div>
+
+    <!-- pgBouncer aktif istemci sayısı -->
+    {% if hv.pgb_clients_write not in ['0',''] and hv.pgb_clients_write | length > 0 %}
+    <div class="kbox" style="margin-bottom:14px">
+      <h4>&#128101; Aktif İstemci Sayısı — Write Port</h4>
+      <pre class="log" style="max-height:100px">{{ hv.pgb_clients_write }}</pre>
+    </div>
+    {% endif %}
+
+    <!-- pgBouncer config -->
+    {% if hv.pgb_config not in ['pgbouncer-admin-not-accessible',''] and hv.pgb_config | length > 5 %}
+    <div class="kbox" style="margin-bottom:14px">
+      <h4>&#9881; pgBouncer Yapılandırması</h4>
+      {% for line in hv.pgb_config.split('\n') if '=' in line %}
+      {%- set kv = line.split('=') -%}
+      <div class="kv">
+        <span class="kv-k">{{ kv[0] }}</span>
+        <span class="kv-v">{{ kv[1:] | join('=') }}</span>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    <!-- Pool dolu uyarısı -->
+    {%- set pool_m = hv.pgb_pool_full | regex_search('pool_full_count=(\d+)', '\\1') -%}
+    {%- set pool_n = pool_m[0] | int(0) if pool_m else 0 -%}
+    {% if pool_n > 0 %}
+    <div class="alert-box warn" style="margin-bottom:14px">
+      <strong>&#9888; Havuz Dolu Reddi: {{ pool_n }} olay (son {{ health_since_hours }}h)</strong>
+    </div>
+    {% endif %}
+
+    <!-- pgBouncer hata logları -->
+    {% if hv.pgb_errors not in ['no-pgbouncer-errors',''] and hv.pgb_errors | length > 10 %}
+    <details style="margin-bottom:10px">
+      <summary style="cursor:pointer;font-size:12px;color:#0d2137;font-weight:600">
+        &#9660; pgBouncer Hata Logları (son {{ health_since_hours }}h)
+      </summary>
+      <pre class="log err" style="margin-top:6px">{{ hv.pgb_errors | truncate(1000) }}</pre>
+    </details>
+    {% endif %}
+
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+
+<!-- KEEPALİVED VRRP -->
+{% if ns.haproxy_hosts | length > 0 %}
+<div class="section" id="keepalived">
+  <div class="section-header">
+    <span class="section-icon">&#127941;</span>
+    <h2>Keepalived VRRP Durumu</h2>
+  </div>
+  <div class="section-body np">
+    <table>
+      <thead>
+        <tr>
+          <th>Sunucu</th><th>Servis</th><th>VIP Durumu</th>
+          <th>VRRP State</th><th>VIP Ping</th><th>Geçiş ({{ health_since_hours }}h)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for h in ns.haproxy_hosts %}
+        {%- set hv = hostvars[h]._health -%}
+        {%- set kp_state_m = hv.kp_svc | regex_search('state=(\S+)', '\\1') -%}
+        {%- set kp_s = kp_state_m[0] | default('N/A') if kp_state_m else 'N/A' -%}
+        {%- set vip_m = hv.kp_vip | regex_search('vip_status=(\S+)', '\\1') -%}
+        {%- set vip_s = vip_m[0] | default('unknown') if vip_m else 'unknown' -%}
+        {%- set ping_m = hv.kp_vip_ping | regex_search('vip_ping=(\S+)', '\\1') -%}
+        {%- set ping_s = ping_m[0] | default('?') if ping_m else '?' -%}
+        {%- set has_transitions = hv.kp_transitions not in ['no-vrrp-transitions',''] and hv.kp_transitions | length > 5 -%}
+        <tr>
+          <td><strong>{{ h }}</strong></td>
+          <td>{{ svc_badge(kp_s) }}</td>
+          <td>
+            {% if vip_s == 'ACTIVE' %}
+              <span class="badge primary">&#11088; ACTIVE (VIP Sahibi)</span>
+            {% elif vip_s == 'STANDBY' %}
+              <span class="badge replica">STANDBY</span>
+            {% else %}
+              <span class="badge warn">{{ vip_s }}</span>
+            {% endif %}
+          </td>
+          <td>
+            {%- set state_file = hv.kp_state_file | default('') -%}
+            {% if 'MASTER' in state_file %}<span class="badge primary">MASTER</span>
+            {% elif 'BACKUP' in state_file %}<span class="badge replica">BACKUP</span>
+            {% elif 'FAULT' in state_file %}<span class="badge fail">FAULT</span>
+            {% else %}<span class="badge na">N/A</span>{% endif %}
+          </td>
+          <td>
+            {% if ping_s == 'OK' %}<span class="badge ok">&#10003; OK</span>
+            {% elif ping_s == 'FAIL' %}<span class="badge fail">&#10007; FAIL</span>
+            {% else %}<span class="badge na">{{ ping_s }}</span>{% endif %}
+          </td>
+          <td>
+            {% if has_transitions %}
+              <span class="badge warn">Geçiş Oldu</span>
+            {% else %}
+              <span class="badge ok">Yok</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <!-- VRRP geçiş logları -->
+  <div class="section-body">
+    {% for h in ns.haproxy_hosts %}
+    {%- set hv = hostvars[h]._health -%}
+    {% if hv.kp_transitions not in ['no-vrrp-transitions',''] and hv.kp_transitions | length > 10 %}
+    <details style="margin-bottom:10px">
+      <summary style="cursor:pointer;font-size:12px;color:#0d2137;font-weight:600">
+        &#9660; {{ h }} — VRRP Geçiş Logları (son {{ health_since_hours }}h)
+      </summary>
+      <pre class="log warn" style="margin-top:6px">{{ hv.kp_transitions | truncate(800) }}</pre>
+    </details>
+    {% endif %}
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+
+<!-- LOG ANALİZİ -->
+<div class="section" id="logs">
+  <div class="section-header">
+    <span class="section-icon">&#128221;</span>
+    <h2>Log Analizi — Son {{ health_since_hours }} Saat</h2>
+  </div>
+  <div class="section-body">
+    {% for h in ns.all_hosts %}
+    {%- set hv = hostvars[h]._health -%}
+    <div class="host-header" style="border-radius:6px;margin-bottom:14px">
+      <h3>&#128421; {{ h }}</h3>
+      <div class="host-meta">{{ hv.last_boot }}</div>
+    </div>
+
+    <!-- Servis yeniden başlatma özeti -->
+    <div class="kbox" style="margin-bottom:14px">
+      <h4>&#128260; Servis Yeniden Başlatma / Olay Sayısı</h4>
+      {% for line in hv.svc_restarts.split('\n') if 'restarts' in line %}
+      {%- set kv = line.split('=') -%}
+      {%- set svc = kv[0].split(' ')[0] -%}
+      {%- set count = kv[1] | int(0) if kv | length > 1 else 0 -%}
+      <div class="kv">
+        <span class="kv-k"><code>{{ svc }}</code></span>
+        <span class="kv-v">
+          {% if count > 5 %}<span class="badge fail">{{ count }}</span>
+          {% elif count > 2 %}<span class="badge warn">{{ count }}</span>
+          {% else %}<span class="badge ok">{{ count }}</span>{% endif %}
+        </span>
+      </div>
+      {% endfor %}
+    </div>
+
+    <!-- Kritik sistem logları -->
+    {% if hv.sys_critical not in ['no-critical-logs',''] and hv.sys_critical | length > 10 %}
+    <details style="margin-bottom:10px">
+      <summary style="cursor:pointer;font-size:12px;color:#dc3545;font-weight:600">
+        &#10007; Kritik Sistem Logları (p0-p3, son {{ health_since_hours }}h)
+      </summary>
+      <pre class="log err" style="margin-top:6px">{{ hv.sys_critical | truncate(1200) }}</pre>
+    </details>
+    {% else %}
+    <div class="alert-box ok" style="margin-bottom:10px">
+      <strong>&#10003; Son {{ health_since_hours }} saatte kritik sistem logu yok.</strong>
+    </div>
+    {% endif %}
+
+    <!-- Disk hataları -->
+    {% if hv.disk_errors not in ['no-disk-errors',''] and hv.disk_errors | length > 10 %}
+    <details style="margin-bottom:10px">
+      <summary style="cursor:pointer;font-size:12px;color:#dc3545;font-weight:600">
+        &#10007; Disk / Filesystem Hataları
+      </summary>
+      <pre class="log err" style="margin-top:6px">{{ hv.disk_errors | truncate(800) }}</pre>
+    </details>
+    {% endif %}
+
+    <!-- Kernel panik -->
+    {% if hv.kernel_panics not in ['no-panic-events',''] and hv.kernel_panics | length > 10 %}
+    <div class="alert-box crit" style="margin-bottom:10px">
+      <strong>&#128308; Kernel Panik / Watchdog Olayı Tespit Edildi!</strong>
+      <pre class="log err" style="margin-top:6px">{{ hv.kernel_panics | truncate(800) }}</pre>
+    </div>
+    {% endif %}
+
+    <!-- Hata özet tablosu -->
+    {% if hv.sys_err_summary not in ['no-data',''] and hv.sys_err_summary | length > 5 %}
+    <details style="margin-bottom:10px">
+      <summary style="cursor:pointer;font-size:12px;color:#0d2137;font-weight:600">
+        &#9660; Hata Özeti (servis bazlı sayım)
+      </summary>
+      <pre class="log" style="margin-top:6px">{{ hv.sys_err_summary | truncate(600) }}</pre>
+    </details>
+    {% endif %}
+
+    {% if hv.varlog_errors not in ['log-file-not-found',''] and hv.varlog_errors | length > 10 %}
+    <details style="margin-bottom:10px">
+      <summary style="cursor:pointer;font-size:12px;color:#0d2137;font-weight:600">
+        &#9660; /var/log/messages Hata Özeti
+      </summary>
+      <pre class="log warn" style="margin-top:6px">{{ hv.varlog_errors | truncate(800) }}</pre>
+    </details>
+    {% endif %}
+
+    {% endfor %}
+  </div>
+</div>
+
+<!-- PCP METRİKLERİ -->
+<div class="section" id="pcp">
+  <div class="section-header">
+    <span class="section-icon">&#128202;</span>
+    <h2>PCP (Performance Co-Pilot) Metrikleri</h2>
+  </div>
+  <div class="section-body">
+    {% for h in ns.all_hosts %}
+    {%- set hv = hostvars[h]._health -%}
+    <div class="host-header" style="border-radius:6px;margin-bottom:14px">
+      <h3>&#128421; {{ h }}</h3>
+      <div class="host-meta">PCP: {{ hv.pcp_available }}</div>
+    </div>
+
+    {% if hv.pcp_available == 'installed' %}
+      <div class="two-col" style="margin-bottom:14px">
+        <div class="kbox">
+          <h4>&#9654; PCP Servis Durumları</h4>
+          {% for line in hv.pcp_services.split('\n') if '=' in line %}
+          {%- set kv = line.split('=') -%}
+          <div class="kv">
+            <span class="kv-k"><code>{{ kv[0] }}</code></span>
+            <span class="kv-v">{{ svc_badge(kv[1]) }}</span>
+          </div>
+          {% endfor %}
+        </div>
+        <div class="kbox">
+          <h4>&#128200; pmstat Özeti (anlık)</h4>
+          <div style="font-size:10px;color:#5a7a8a;margin-bottom:4px;line-height:1.6">
+            <strong>Kolon sırası (soldan sağa):</strong><br>
+            <code>loadavg</code> = 1dk yük ort. &nbsp;|&nbsp;
+            <code>swpd</code> = swap kullanım (KB) &nbsp;|&nbsp;
+            <code>free</code> = boş bellek (KB) &nbsp;|&nbsp;
+            <code>buff</code> = tampon (KB) &nbsp;|&nbsp;
+            <code>cache</code> = sayfa önbelleği (KB, m=MB) &nbsp;|&nbsp;
+            <code>si/so</code> = swap giriş/çıkış (KB/s) &nbsp;|&nbsp;
+            <code>bi/bo</code> = disk blok giriş/çıkış (blk/s) &nbsp;|&nbsp;
+            <code>in</code> = kesme/s &nbsp;|&nbsp;
+            <code>cs</code> = bağlam değişimi/s &nbsp;|&nbsp;
+            <code>us/sy/id</code> = kullanıcı%/sistem%/boşta%
+          </div>
+          <pre class="log ok" style="max-height:80px">{{ hv.pcp_pmstat }}</pre>
+        </div>
+      </div>
+      {% if hv.pcp_history not in ['pcp-archive-not-found','pcp-not-installed',''] and hv.pcp_history | length > 10 %}
+      <div class="kbox" style="margin-bottom:14px">
+        <h4>&#128202; Geçmiş Metrikler (son {{ health_since_hours }}h, {{ health_pcp_history_step }} aralık)</h4>
+        <div style="font-size:10px;color:#5a7a8a;margin-bottom:4px">
+          <strong>CSV kolonları (ilk iki satır başlık, sonrası veri):</strong>
+          Zaman, CPU-kullanıcı%, CPU-sistem%, CPU-iowait%, Bellek-kullanım(KB), Disk-okuma(B/s), Disk-yazma(B/s)
+          <br><em>Örnekleme adımı <code>{{ health_pcp_history_step }}</code> → kısa süreli anomaliler (spike, latency burst) tabloda görünür; blok kaydırılabilir.</em>
+        </div>
+        <pre class="log" style="max-height:360px">{{ hv.pcp_history }}</pre>
+      </div>
+      {% endif %}
+      {% if hv.pcp_top_consumers not in ['pcp-not-installed','arsiv-bulunamadi',''] and hv.pcp_top_consumers | length > 10 %}
+      <div class="kbox" style="margin-bottom:14px">
+        <h4>&#128269; En Fazla Kaynak Kullanan Uygulamalar (son {{ health_pcp_analysis_hours }}h)</h4>
+        <pre class="log" style="max-height:500px;font-size:12px">{{ hv.pcp_top_consumers }}</pre>
+      </div>
+      {% endif %}
+    {% else %}
+      <div class="alert-box warn" style="margin-bottom:14px">
+        <strong>&#9888; PCP bu sunucuda kurulu değil.</strong>
+        Kurmak için: <code>dnf install pcp pcp-system-tools</code> + <code>systemctl enable --now pmcd pmlogger</code>
+      </div>
+    {% endif %}
+
+    {% endfor %}
+  </div>
+</div>
+
+</div><!-- /container -->
+
+<footer>
+  Altyapı Sağlık Raporu — Üretildi: {{ ansible_date_time.iso8601 }} |
+  Ansible {{ ansible_version.full | default('?') }} |
+  infra-health.yml |
+  Kapsam: Son {{ health_since_hours }} saat
+</footer>
+</body>
+</html>

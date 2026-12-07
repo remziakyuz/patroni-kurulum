@@ -1,0 +1,264 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  PMDA kaydı — İSTENEN KÜME kurulur, gerisi KALDIRILIR
+#
+#  İstenen küme 01_packages.yml'de hesaplanır (_pcp_pmda_istenen):
+#  pcp_pmdas_ortak + grup kümesi (+ bcc / openmetrics yalnız açıkça
+#  istenirse). pcp_pmdas_yonetilen içinde olup istenmeyen her PMDA'nın
+#  kaydı ./Remove ile silinir, ardından paketi kaldırılır.
+#
+#  Asılı kalma önlemleri (eski sürümden korunur):
+#   1. Install/Remove çağrıları timeout ile sarılır
+#   2. stdin /dev/null ya da boş satırlarla beslenir (soru soran Install'lar)
+#   3. Ansible task timeout üst sınırı
+#  Sonuç SESSİZCE yutulmaz: son görev kayıtlı kümeyi istenenle karşılaştırır
+#  ve sapma varsa koşuyu düşürür (eski sürüm ignore_errors ile netcheck ve
+#  logger kaydının hiç oluşmadığını fark etmemişti).
+# =====================================================================
+
+- name: pmcd'yi geçici olarak başlat
+  ansible.builtin.service:
+    name: pmcd
+    state: started
+
+- name: Kaldırılacak PMDA kümesini belirle
+  ansible.builtin.set_fact:
+    _pcp_pmda_kaldir: "{{ pcp_pmdas_yonetilen | difference(_pcp_pmda_istenen) }}"
+
+# ── pmcd otomatik kurulumunun bitmesini bekle (lab dersi) ───────────────────
+# pmcd rc betiği (/usr/libexec/pcp/lib/pmcd) .NeedInstall işaretli PMDA'ları
+# ARKA PLANDA (_pmda_setup &) pmda.auto.update kilidi altında kurar:
+# .NeedInstall → .NeedInstall.pending → başarısızsa .NeedInstall.failed.
+# Sıfır sunucuda paket kurulumu / bizim "geçici başlat" pmcd'yi yeni
+# başlatmışsa arka plan işi kilidi HENÜZ almamış olabilir: bu
+# yüzden pmcd etkinken çıplak .NeedInstall/.NeedRemove da en çok 30 sn
+# beklenir (işin başlaması için). 30 sn sonra hâlâ kilitsiz duran çıplak
+# işaret pmcd'nin işlemeyeceği eski işarettir — kaldırma görevi siler.
+# Eski kilit: rc betiği öldürülürse kilit kalır (/var/lib kalıcı) → 10 dk'dan
+# eski kilitte açık mesajla düşülür (elle: rm /var/lib/pcp/pmdas/pmda.auto.update).
+# Yük: yalnız dosya varlığı denetimi (1 sn aralık, en çok 120 sn).
+- name: pmcd otomatik PMDA kurulumu bitene dek bekle (pmda.auto.update)
+  ansible.builtin.shell: |
+    set -o pipefail
+    K=/var/lib/pcp/pmdas/pmda.auto.update
+    for i in $(seq 1 120); do
+      if [ -e "$K" ]; then
+        YAS=$(( $(date +%s) - $(stat -c %Y "$K" 2>/dev/null || date +%s) ))
+        [ "$YAS" -gt 600 ] && { echo "ESKI_KILIT yas_sn=$YAS — rc betigi yarida kalmis; kontrol edip silin: $K"; exit 1; }
+      elif [ -n "$(ls -d /var/lib/pcp/pmdas/*/.NeedInstall.pending /var/lib/pcp/pmdas/*/.NeedRemove.pending 2>/dev/null)" ]; then
+        :
+      elif [ "$i" -le 30 ] && systemctl is-active --quiet pmcd \
+           && [ -n "$(ls -d /var/lib/pcp/pmdas/*/.NeedInstall /var/lib/pcp/pmdas/*/.NeedRemove 2>/dev/null)" ]; then
+        :
+      else
+        echo "bekleme_sn=$((i - 1))"; exit 0
+      fi
+      sleep 1
+    done
+    echo "ZAMAN_ASIMI"; exit 1
+  register: _pcp_auto_update
+  changed_when: false
+  check_mode: false
+
+- name: "PMDA kaydet — {{ item }}"
+  ansible.builtin.shell:
+    cmd: |
+      pmda='{{ item }}'
+      pmda_dir="/var/lib/pcp/pmdas/${pmda}"
+      if grep -qE "^[[:space:]]*${pmda}[[:space:]]" /etc/pcp/pmcd/pmcd.conf 2>/dev/null; then
+        echo "ALREADY_INSTALLED"; exit 0
+      fi
+      [ -x "$pmda_dir/Install" ] || { echo "INSTALL_FAILED no_install_script"; exit 1; }
+      cd "$pmda_dir"
+      # Soru soran Install betiklerine boş yanıtlar — boru YOK: Install girdiyi
+      # okumadan çıkarsa printf SIGPIPE alırdı (pipefail ile sahte hata).
+      timeout 90 ./Install 2>&1 <<< $'\n\n\n\n\n\n'
+      rc=$?
+      if [ $rc -eq 124 ]; then echo "INSTALL_FAILED timeout"; exit 1
+      elif [ $rc -ne 0 ]; then echo "INSTALL_FAILED rc=$rc"; exit 1; fi
+      echo "NEWLY_REGISTERED"
+    executable: /bin/bash
+  loop: "{{ _pcp_pmda_istenen }}"
+  register: _pmda_kur
+  changed_when: "'NEWLY_REGISTERED' in _pmda_kur.stdout"
+  timeout: 120
+
+- name: "PMDA kaydını kaldır — {{ item }}"
+  ansible.builtin.shell:
+    cmd: |
+      pmda='{{ item }}'
+      d="/var/lib/pcp/pmdas/${pmda}"
+      # .failed işareti de silinir: pmcd her başlangıçta onu yeniden dener.
+      if ! grep -qE "^[[:space:]]*${pmda}[[:space:]]" /etc/pcp/pmcd/pmcd.conf 2>/dev/null; then
+        if ls "$d"/.NeedInstall* >/dev/null 2>&1; then
+          rm -f "$d"/.NeedInstall "$d"/.NeedInstall.pending "$d"/.NeedInstall.failed
+          echo "UNREGISTERED needinstall_silindi"; exit 0
+        fi
+        echo "NOT_REGISTERED"; exit 0
+      fi
+      pmda_dir="/var/lib/pcp/pmdas/${pmda}"
+      if [ -x "$pmda_dir/Remove" ]; then
+        (cd "$pmda_dir" && timeout 60 ./Remove </dev/null 2>&1)
+        rc=$?
+        [ $rc -eq 0 ] || { echo "REMOVE_FAILED rc=$rc"; exit 1; }
+      else
+        # Betik yok (paket önceden kaldırılmış): pmcd.conf satırı elle
+        # silinir, pmcd görev sonunda yeniden başlatılır.
+        sed -i -E "/^[[:space:]]*${pmda}[[:space:]]/d" /etc/pcp/pmcd/pmcd.conf
+      fi
+      # pmcd başlangıcı .NeedInstall işaretli PMDA dizinini KENDİLİĞİNDEN kurar;
+      # paketi kalan (zeroconf bağımlılığı dm/nfsclient/openmetrics) PMDA
+      # bir paket güncellemesinde yeniden kaydolmasın.
+      rm -f "$d"/.NeedInstall "$d"/.NeedInstall.pending "$d"/.NeedInstall.failed
+      echo "UNREGISTERED"
+  loop: "{{ _pcp_pmda_kaldir }}"
+  register: _pmda_kaldir_sonuc
+  changed_when: "'UNREGISTERED' in _pmda_kaldir_sonuc.stdout"
+  timeout: 90
+
+# ── dbping PMDA KALDIRMA ──────────────────────────────────────────────
+# Stok perl PMDA'sı dbprobe'un ürettiği satırları hiç işlemiyor:
+# response_time kalıcı -1 / control.timestamp "0" — pmcd altında 20+ dk
+# ve dbpmda izole testinde (probe bağlı, SELECT 1 ~0,6 ms, PG tarafında
+# canlı oturum) kanıtlandı. Ayrıca PG'siz düğümlerde dbprobe.pl:59
+# ($pmda->log undef) → "buffer overflow detected" abort döngüsü pmcd
+# namespace gezinmesini kırıyor (pminfo "IPC protocol failure").
+# DB izleme postgresql PMDA ile yapılır; dbping tasarımdan çıkarıldı.
+- name: dbping PMDA'yı pmcd'den kaldır (kayıtlıysa)
+  ansible.builtin.shell:
+    cmd: |
+      if ! grep -qE "^[[:space:]]*dbping[[:space:]]" /etc/pcp/pmcd/pmcd.conf 2>/dev/null; then
+        echo "NOT_REGISTERED"; exit 0
+      fi
+      cd /var/lib/pcp/pmdas/dbping || { echo "NO_DIR_BUT_REGISTERED"; exit 1; }
+      timeout 45 ./Remove </dev/null 2>&1
+      rc=$?
+      [ $rc -eq 0 ] && echo "REMOVED" || echo "REMOVE_FAILED rc=$rc"
+  register: _dbping_remove
+  changed_when: "'REMOVED' in _dbping_remove.stdout"
+  ignore_errors: true
+  timeout: 60
+
+- name: dbping paketi ve DBD sürücüsünü kaldır
+  ansible.builtin.dnf:
+    name:
+      - pcp-pmda-dbping
+      - perl-DBD-Pg   # yalnız dbping için kurulmuştu
+    state: absent
+    # perl-DBD-Pg'nin çektiği perl-DBI vb. yetim kalmasın — aksi hâlde
+    # 03-security'nin autoremove'u bir sonraki koşuda temizleyip sahte
+    # "changed" üretiyor.
+    autoremove: true
+
+- name: dbping PMDA artık dizinini temizle (dbprobe.conf kalıntısı)
+  ansible.builtin.file:
+    path: /var/lib/pcp/pmdas/dbping
+    state: absent
+
+# ── pmcd.conf KAPALI işaretleri ──────────────────────────────────────
+# pcp-zeroconf %post: grep -q "<ad>/pmda<ad>" pmcd.conf değilse .NeedInstall
+# oluşturur ve pmcd'yi yeniden başlatır → kaydı silinen PMDA her paket
+# güncellemesinde geri gelir. Yorum satırı grep'i tatmin eder; pmcd ve
+# pmdaproc.sh (__pmda_cull yalnız $1==ad satırını siler) yorumlara dokunmaz.
+# İstenen kümedeki PMDA'nın işareti olmaz (ör. openmetrics hedefi verilmişse).
+- name: pmcd.conf KAPALI işaretleri (zeroconf %post geri kurmasın)
+  ansible.builtin.lineinfile:
+    path: /etc/pcp/pmcd/pmcd.conf
+    regexp: '^# patroni-kurulum: {{ item }}/pmda{{ item }} KAPALI'
+    line: "# patroni-kurulum: {{ item }}/pmda{{ item }} KAPALI — pcp-zeroconf %post yeniden kurmasın (pcp_setup)"
+    insertbefore: '^\[access\]'
+    state: "{{ 'absent' if item in _pcp_pmda_istenen else 'present' }}"
+  loop: "{{ pcp_pmcd_kapali_isaret }}"
+
+# Başka bir otomasyonun (*-onlem) aynı amaçlı yorum satırları:
+# işlev bizimkiyle aynı, ama küme dosyalarında tek sahip ilkesi
+# geçerlidir — yabancı iz kalmasın.
+- name: pmcd.conf'taki yabancı KAPALI işaretlerini kaldır
+  ansible.builtin.lineinfile:
+    path: /etc/pcp/pmcd/pmcd.conf
+    regexp: '^# [a-z]+-onlem: [a-z]+/pmda[a-z]+ KAPALI'
+    state: absent
+
+- name: pmcd yeniden başlat (PMDA kaydı değiştiyse)
+  ansible.builtin.service:
+    name: pmcd
+    state: restarted
+  when: (_pmda_kur is changed) or (_pmda_kaldir_sonuc is changed) or (_dbping_remove is changed)
+
+# Paket kaldırma KAYIT kaldırıldıktan SONRA (bkz. 01_packages.yml).
+# pcp-zeroconf dm/nfsclient/openmetrics paketlerini gerektirir — onlar
+# kalır, yalnız kayıtları kaldırılır. lm_sensors yalnız lmsensors PMDA
+# için kurulmuştu. autoremove ile bcc/bpftrace derleyici zinciri ve
+# pmda-postfix'in çektiği postfix de gider.
+# Yalnız TAM ADIYLA kurulu paketler dnf'ye verilir:
+# dnf state=absent bir adı sanal Provides üzerinden de çözer —
+# 'pcp-pmda-prometheus' adı pcp-pmda-openmetrics'e (→ pcp-zeroconf) gider.
+# rpm -q yalnız paket ADINA bakar. Liste boşsa dnf HİÇ çağrılmaz: boş
+# name + autoremove: true, ilgisiz tüm yetimleri kaldırırdı.
+- name: Kaldırılacak PMDA paketlerinden kurulu olanlar (salt okunur, tam ad)
+  ansible.builtin.shell: |
+    set -o pipefail
+    for p in {{ ((_pcp_pmda_kaldir | difference(pcp_pmda_paketleri_zeroconf) | difference(pcp_pmda_paketsiz)
+                  | map('regex_replace', '^', 'pcp-pmda-') | list)
+                 + ([] if ('lmsensors' in _pcp_pmda_istenen) else ['lm_sensors', 'lm_sensors-sensord'])) | join(' ') }}; do
+      rpm -q --qf '%{NAME}\n' "$p" 2>/dev/null | grep -qx "$p" && printf '%s ' "$p"
+    done; echo
+  register: _pcp_paket_kurulu
+  changed_when: false
+  check_mode: false
+  when: pcp_gereksiz_pmda_paketlerini_kaldir | bool
+
+- name: Gereksiz PMDA paketlerini kaldır
+  ansible.builtin.dnf:
+    name: "{{ _pcp_paket_kurulu.stdout.split() }}"
+    state: absent
+    # Yetim bağımlılıklar da gitsin — aksi hâlde 03-security'nin
+    # autoremove'u sonraki koşuda sahte "changed" üretir (dbping dersi).
+    autoremove: true
+  when:
+    - pcp_gereksiz_pmda_paketlerini_kaldir | bool
+    - _pcp_paket_kurulu.stdout | trim | length > 0
+  register: _pcp_paket_kaldir
+
+# autoremove tek geçişte yalnız o anki yaprakları siler; ilk kaldırmadan
+# sonra açıkta kalan İKİNCİ seviye yetimler (örnek: tcl,
+# scl-utils, environment-modules, gcc-toolset-15-runtime/binutils,
+# vim-filesystem) sonraki koşuda sahte "changed" üretiyordu. Yakınsayana
+# dek (en çok 3 geçiş) tekrarlanır.
+- name: Yetim bağımlılıkları yakınsayana dek temizle
+  ansible.builtin.shell: |
+    set -o pipefail
+    N=0
+    for i in 1 2 3; do
+      OUT=$(dnf -y autoremove 2>&1) || { echo "HATA: $OUT"; exit 1; }
+      echo "$OUT" | grep -q 'Nothing to do' && break
+      N=$((N + 1))
+    done
+    echo "gecis=$N"
+  register: _pcp_yetim
+  changed_when: "'gecis=0' not in _pcp_yetim.stdout"
+  when:
+    - pcp_gereksiz_pmda_paketlerini_kaldir | bool
+    - _pcp_paket_kaldir is changed
+
+- name: Kayıtlı PMDA kümesi (salt okunur)
+  ansible.builtin.shell: |
+    set -o pipefail
+    awk '/^\[access\]/{exit} /^[[:space:]]*($|#)/{next} {print $1}' /etc/pcp/pmcd/pmcd.conf | sort -u | tr '\n' ' '
+  register: _pmda_kayitli
+  changed_when: false
+  check_mode: false
+
+- name: "PMDA kümesi istenenle uyumlu mu? (fail-loud)"
+  ansible.builtin.assert:
+    that:
+      - (_pcp_pmda_istenen | difference(_pmda_kayitli.stdout.split())) | length == 0
+      - (_pcp_pmda_kaldir | intersect(_pmda_kayitli.stdout.split())) | length == 0
+    fail_msg: >-
+      PMDA kümesi sapmış. Eksik: {{ _pcp_pmda_istenen | difference(_pmda_kayitli.stdout.split()) }}
+      | kaldırılamamış: {{ _pcp_pmda_kaldir | intersect(_pmda_kayitli.stdout.split()) }}
+      | kayıtlı: {{ _pmda_kayitli.stdout }}
+    success_msg: "PMDA kümesi: {{ _pmda_kayitli.stdout }}"
+  when: not ansible_check_mode

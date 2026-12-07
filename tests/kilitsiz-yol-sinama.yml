@@ -1,0 +1,127 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  kilitsiz-yol-sinama.yml - erken denetim dışlamasının
+#  KİLİTSİZ denetim yolu (augenrules --load) sınaması
+#
+#  YALNIZ TEST SUNUCUSUNDA koşulur; küme sunucusunda KOŞULMAZ.
+#  Ön koşullar (koşu denetler): denetim kilitli değil (enabled 0/1),
+#  80-ha-security.rules yok (kurulu küme düğümü değil).
+#
+#  Ne yapar: geçici bir silme denetim kuralı yazar (PCI imajındaki kuralın
+#  benzeri), rolün audit_erken_dislama görevlerini 00b'deki gibi çağırır,
+#  dışlamanın yüklendiğini ve silme kuralından ÖNCE sıralandığını doğrular,
+#  sonra iki dosyayı da kaldırıp kuralları yeniden yükler (sunucu eski haline döner).
+#
+#  UYARI (etki): denetim kuralları üç kez yeniden yüklenir (augenrules --load);
+#  sınama süresince (birkaç saniye) silme çağrıları denetim kaydı üretir.
+#  Yük: kısa komutlar, kalıcı süreç yok.
+#
+#  Kullanım:
+#    ansible-playbook -i '<test-sunucusu>,' -u root tests/kilitsiz-yol-sinama.yml -e sinama_onay=EVET
+# =====================================================================
+- name: Kilitsiz yol sınaması (yalnız test sunucusu)
+  hosts: all:!localhost
+  become: true
+  gather_facts: false
+  vars:
+    _sinama_kural_dosyasi: /etc/audit/rules.d/70-kilitsiz-sinama-silme.rules
+  tasks:
+    - name: Onay ve ön koşullar (salt okunur)
+      ansible.builtin.shell: |
+        set -o pipefail
+        k=$({ auditctl -s 2>/dev/null || true; } | awk '$1 == "enabled" {print $2}')
+        p=yok; [ -e /etc/audit/rules.d/80-ha-security.rules ] && p=var
+        h=yok; { [ -e /etc/patroni/patroni.yml ] || [ -e /etc/haproxy/haproxy.cfg ] || [ -e /etc/pgbackrest/pgbackrest.conf ]; } && h=var
+        e=yok; [ -e /etc/audit/rules.d/05-ha-selinux-depo-dislama.rules ] && e=var
+        y=$({ auditctl -l 2>/dev/null || true; } | { grep -c 'dir=/var/lib/selinux' || true; })
+        z=yok; grep -rqsE '^[[:space:]]*-e[[:space:]]+2' /etc/audit/rules.d && z=var
+        echo "kilit=${k:-yok} proje=$p ha=$h erken=$e yuklu=${y:-0} kilit_satiri=$z"
+      register: _sinama_on
+      changed_when: false
+
+    - name: Ön koşul kapısı
+      ansible.builtin.assert:
+        that:
+          - (sinama_onay | default('')) == 'EVET'
+          - "'kilit=0' in _sinama_on.stdout or 'kilit=1' in _sinama_on.stdout"
+          - "'proje=yok' in _sinama_on.stdout"
+          - "'ha=yok' in _sinama_on.stdout"
+          # Kurulumu SÜREN düğümde (00b koşmuş) 05 dosyası vardır; sınama onu silerdi.
+          - "'erken=yok' in _sinama_on.stdout"
+          - "'yuklu=0' in _sinama_on.stdout"
+          # rules.d içinde yüklenmemiş '-e 2' varsa ilk augenrules --load denetimi kilitler (geri alınamaz).
+          - "'kilit_satiri=yok' in _sinama_on.stdout"
+          # Tek sunucu ve küme envanteri dışında (controller dokunulmaz; küme sunucusunda koşmaz).
+          - ansible_play_hosts_all | length == 1
+          - inventory_hostname not in ((groups['patroni'] | default([])) + (groups['haproxy'] | default([])) + (groups['backup'] | default([])))
+        fail_msg: >-
+          Sınama koşulmadı ({{ _sinama_on.stdout }}): onay (-e sinama_onay=EVET), kilitsiz denetim, dışlaması
+          yüklü olmayan ve küme düğümü OLMAYAN TEK bir test sunucusu gerekir (-i '<sunucu>,').
+
+    - name: Sınama gövdesi (sonunda her durumda geri alınır)
+      block:
+        - name: Geçici silme denetim kuralı (PCI imajındaki kuralın benzeri)
+          ansible.builtin.copy:
+            dest: "{{ _sinama_kural_dosyasi }}"
+            owner: root
+            group: root
+            mode: "0640"
+            content: |
+              # Kilitsiz yol sinamasi - gecici; sinama sonunda kaldirilir
+              -a always,exit -F arch=b64 -S unlink,unlinkat,rename,renameat,rmdir -F auid>=1000 -F auid!=unset -k kilitsiz_sinama_silme
+
+        - name: Geçici kuralı yükle
+          ansible.builtin.command: augenrules --load
+          changed_when: true
+
+        - name: Rolün erken dışlama görevleri (00b ile aynı çağrı)
+          ansible.builtin.include_role:
+            name: security
+            tasks_from: audit_erken_dislama
+
+        - name: Sonuç
+          ansible.builtin.debug:
+            msg: >-
+              once: {{ _sec_erken_durum.stdout }} | yukleme rc={{ _sec_erken_yukle.rc | default('atlandi') }} |
+              sonra: {{ _sec_erken_durum_sonra.stdout | default('okunmadi') }} |
+              yeniden baslatma istendi: {{ _sec_erken_dislama_reboot | default('?') }}
+
+        - name: "DOĞRULAMA (00b ile aynı ölçüt): kural yüklü ve silme kuralından önce"
+          ansible.builtin.assert:
+            that:
+              - _sec_erken_yukle is not skipped
+              - (_sec_erken_durum_sonra.stdout | regex_search('yuklu=(\\d+)', '\\1') | first | int) >= 1
+              - "'sira=ok' in _sec_erken_durum_sonra.stdout"
+              - not (_sec_erken_dislama_reboot | bool)
+            success_msg: "KİLİTSİZ YOL GEÇTİ: {{ _sec_erken_durum_sonra.stdout }}"
+      always:
+        - name: Geri al - sınama dosyalarını kaldır
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - "{{ _sinama_kural_dosyasi }}"
+            - "{{ sec_audit_erken_dislama_dosyasi | default('/etc/audit/rules.d/05-ha-selinux-depo-dislama.rules') }}"
+
+        - name: Geri al - kuralları yeniden yükle
+          ansible.builtin.command: augenrules --load
+          changed_when: true
+
+        - name: Geri alma sonrası durum (salt okunur)
+          ansible.builtin.shell: |
+            set -o pipefail
+            echo "kural=$(auditctl -l | wc -l) dislama=$({ auditctl -l | grep -c 'dir=/var/lib/selinux' || true; }) sinama=$({ auditctl -l | grep -c kilitsiz_sinama || true; }) dosya=$(ls /etc/audit/rules.d | tr '\n' ' ')"
+          register: _sinama_son
+          changed_when: false
+
+        - name: "Geri alma doğrulaması: sınama ve dışlama kuralı yüklü kalmamalı"
+          ansible.builtin.assert:
+            that:
+              - "'dislama=0' in _sinama_son.stdout"
+              - "'sinama=0' in _sinama_son.stdout"
+            fail_msg: >-
+              GERİ ALMA EKSİK ({{ _sinama_son.stdout }}): kural çekirdekte yüklü kaldı. Elle:
+              auditctl -l | grep -E 'kilitsiz_sinama|/var/lib/selinux' ; augenrules --load
+            success_msg: "Geri alındı: {{ _sinama_son.stdout }}"

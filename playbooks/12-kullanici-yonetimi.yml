@@ -1,0 +1,78 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  12-kullanici-yonetimi.yml — IPA-Yönetimli Kullanıcı Yaşam Döngüsü
+#  Sürüm  : v1.0  (patroni-kurulum — enterprise)
+#
+#  Kurulum SONRASI gün-2 işlemleri: DBA/uygulama kullanıcısı açma,
+#  kapatma (disable), yeniden açma ve TÜM mimariden silme. IPA ve
+#  PostgreSQL tarafını TEK komutta tutarlı yönetir.
+#
+#  KULLANIM:
+#    # Yeni DBA hesabı (IPA'da oluştur + PG rolü + yetkiler):
+#    ansible-playbook playbooks/12-kullanici-yonetimi.yml \
+#      -e kullanici_islem=ekle -e kullanici_ad=dba2 \
+#      -e kullanici_grup=ipa_dba \
+#      -e kullanici_secenekler=CREATEDB,CREATEROLE
+#
+#    # Uygulama ekibi üyesi (salt-okur):
+#    ansible-playbook ... -e kullanici_islem=ekle -e kullanici_ad=app2 \
+#      -e kullanici_grup=ipa_appteam
+#
+#    # Hesabı kapat (IPA disable + PG NOLOGIN + oturumları sonlandır):
+#    ansible-playbook ... -e kullanici_islem=kapat -e kullanici_ad=dba2
+#
+#    # Yeniden aç:
+#    ansible-playbook ... -e kullanici_islem=ac -e kullanici_ad=dba2
+#
+#    # TÜM mimariden sil (IPA + her veritabanında sahiplik devri +
+#    # DROP ROLE + parola dosyası; onay zorunlu):
+#    ansible-playbook ... -e kullanici_islem=sil -e kullanici_ad=dba2 \
+#      -e kullanici_onay=EVET
+#
+#  GÜVENLİK AĞLARI:
+#    - postgres/replicator ve pg_* adları hiçbir işlemde hedeflenemez.
+#    - 'sil' onay ister ve vars.yml listelerindeki kullanıcılar için
+#      reddedilir (önce listeden çıkarın — yoksa 09 koşusunda hortlar).
+#    - Silinen kullanıcının nesneleri DROP edilmez, postgres'e DEVREDİLİR
+#      (REASSIGN OWNED) — veri kaybı yok.
+#    - Parola: yeni kullanıcıda üretilir ve ~/.patroni-erisim/
+#      altına yazılır; IPA'da ZATEN VAR olan kullanıcının parolasına
+#      dokunulmaz.
+#
+#  Kimlik: vault ipa_auth_admin_password (BÖLÜM H bağlantısı) veya
+#  ilk patroni düğümünde geçerli 'kinit admin' bileti.
+# =====================================================================
+
+# AIDE onaylı değişiklik aralığının başı (yalnız denetleyicide değişken)
+- name: AIDE onaylı değişiklik aralığı başlangıcı
+  ansible.builtin.import_playbook: ortak/aide-onay-baslangic.yml
+
+- name: "Kullanıcı yaşam döngüsü — IPA + PostgreSQL"
+  hosts: patroni
+  become: false
+  gather_facts: false
+
+  tasks:
+    - name: ipa_auth rolü etkin mi
+      ansible.builtin.assert:
+        that: ipa_auth_enabled | bool
+        fail_msg: >-
+          ipa_auth devre dışı (ipa_auth_enabled=false). Önce
+          09-ipa-auth.yml ile entegrasyonu devreye alın.
+        quiet: true
+      run_once: true
+
+    - name: kullanıcı yönetimi görevlerini çalıştır
+      ansible.builtin.include_role:
+        name: ipa_auth
+        tasks_from: kullanici_yonet.yml
+
+# Bu playbook /etc ya da /usr altını değiştirir; gece AIDE taraması
+# tabanı bu işarete göre ek okuma yapmadan günceller (playbooks/ortak/aide-onay-isareti.yml).
+- name: AIDE onaylı değişiklik işareti
+  ansible.builtin.import_playbook: ortak/aide-onay-isareti.yml
+  vars:
+    aide_onay_hedef: patroni
+    aide_onay_kaynak: 12-kullanici-yonetimi

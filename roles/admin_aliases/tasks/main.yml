@@ -1,0 +1,97 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  admin_aliases — sistem geneli yönetim alias'ları  — v2.0
+#
+#  ÜÇ BAĞLAM: patroni düğümü / haproxy düğümü / admin (mimari dışı,
+#  ör. Ansible controller). Şablon group_names'e göre mod seçer.
+#
+#  SIR HİJYENİ: /etc/profile.d dosyası herkes-okur (0644) olduğundan
+#  İÇİNDE SIR YOKTUR. Kimlik bilgileri root'un ev dizinine 0600 yazılır:
+#    ~/.pgpass                   → psql parolası (libpq otomatik okur)
+#    ~/.patroni-aliases-secrets  → HAPROXY_STATS_AUTH (alias dosyası source eder)
+#  Root-dışı operatör kendi ~/.pgpass + secrets dosyasını kendisi oluşturur
+#  (bilinçli: süperkullanıcı parolası her kullanıcıya dağıtılmaz).
+# =====================================================================
+
+# psql istemcisi: patroni düğümlerinde PGDG-18 zaten var; haproxy'de
+# pg-*/ha-test-*/pb-test-* alias'ları için AppStream istemcisi garanti edilir
+# (yalnızca istemci; sürüm farkı sorun değil — libpq protokolü geriye uyumlu).
+#
+# CONTROLLER (localhost) DOKUNULMAZ kuralı: admin makinesine
+# paket KURULMAZ — yalnız psql'in varlığı doğrulanır; yoksa net hatayla
+# durur ve kurulumu operatöre bırakır. (Ayrıca dnf, localhost'un kendi
+# depo sorunlarında paket kurulu olsa bile metadata aşamasında patlıyordu.)
+- name: "psql var mı? (controller — kurulum YAPILMAZ)"
+  ansible.builtin.command: command -v psql
+  register: _aa_psql_ctrl
+  changed_when: false
+  failed_when: false
+  when: inventory_hostname == 'localhost'
+
+- name: "Controller'da psql yok — net hata (kural gereği kurulum yapılmaz)"
+  ansible.builtin.assert:
+    that: _aa_psql_ctrl.rc == 0
+    fail_msg: >-
+      Controller'da psql bulunamadı. Controller Dokunulmaz kuralı gereği bu rol
+      localhost'a paket KURMAZ — psql'i kendiniz kurun (örn. dnf install
+      postgresql) ve playbook'u yeniden çalıştırın.
+    success_msg: "Controller'da psql mevcut: {{ _aa_psql_ctrl.stdout | default('') }}"
+  when: inventory_hostname == 'localhost'
+
+- name: PostgreSQL istemcisi kurulu olsun (haproxy bağlamı)
+  ansible.builtin.package:
+    name: postgresql
+    state: present
+  when:
+    - "'patroni' not in group_names"
+    - inventory_hostname != 'localhost'
+
+# socat: ha-* alias'ları HAProxy admin soketiyle konuşur (show stat,
+# drain/ready). haproxy rolü kurmaz — burada garanti edilir.
+- name: socat kurulu olsun (haproxy düğümleri — admin soketi için)
+  ansible.builtin.package:
+    name: socat
+    state: present
+  when: "'haproxy' in group_names"
+
+- name: Alias dosyasını dağıt (sır içermez)
+  ansible.builtin.template:
+    src: patroni-aliases.sh.j2
+    dest: "{{ aliases_profile_dir }}/{{ aliases_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: root ~/.pgpass — psql parolası (libpq otomatik okur)
+  ansible.builtin.copy:
+    dest: /root/.pgpass
+    content: |
+      # Ansible/admin_aliases — elle değiştirmeyin (yeniden yazılır).
+      # host:port:database:username:password  (libpq joker kabul eder)
+      *:*:*:postgres:{{ super_password }}
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: root ~/.patroni-aliases-secrets — stats kimliği
+  ansible.builtin.copy:
+    dest: /root/.patroni-aliases-secrets
+    content: |
+      # Ansible/admin_aliases — elle değiştirmeyin (yeniden yazılır).
+      # Alias dosyası bu dosyayı (varsa) source eder; 0600 kalmalı.
+      export HAPROXY_STATS_AUTH='{{ haproxy_stats_user }}:{{ haproxy_stats_pass }}'
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Alias dosyası aktif edildi
+  ansible.builtin.debug:
+    msg: >-
+      Alias'lar {{ aliases_profile_dir }}/{{ aliases_file }} dosyasına yazıldı
+      (mod: {{ 'patroni' if 'patroni' in group_names else ('haproxy' if 'haproxy' in group_names else 'admin') }}).
+      Aktif etmek için yeni oturum açın veya:
+      source {{ aliases_profile_dir }}/{{ aliases_file }}

@@ -1,0 +1,81 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  THP — Transparent Huge Pages
+#
+#  PostgreSQL önerisi: NEVER
+#    - huge_pages=try/on EXPLICIT HugeTLB kullanır (vm.nr_hugepages
+#      havuzu + MAP_HUGETLB) — THP'den BAĞIMSIZDIR; never onu BOZMAZ.
+#      (Eski başlıktaki "never → huge_pages=on başarısız olur" iddiası
+#      YANLIŞTI; kanıt: THP kapalıyken AnonHugePages=0, HugePages_Total
+#      dolu ve PG huge page'te çalışır.)
+#    - always : THP her yerde → khugepaged/compaction latency spikes
+#    - madvise: PG MADV_HUGEPAGE çağırmaz ama khugepaged devrede kalır,
+#               madvise'lı kütüphaneler (jemalloc vb.) THP üretebilir
+#    - never  : PG sunucusu için kanonik öneri — bu projenin varsayılanı
+# =====================================================================
+
+- name: THP mevcut ayarını oku
+  ansible.builtin.shell: >
+    cat /sys/kernel/mm/transparent_hugepage/enabled
+  register: _thp_current
+  changed_when: false
+  failed_when: false
+
+- name: THP runtime ayarla ({{ pg_thp_mode }})
+  ansible.builtin.shell: |
+    echo "{{ pg_thp_mode }}" > /sys/kernel/mm/transparent_hugepage/enabled
+    echo "{{ pg_thp_mode }}" > /sys/kernel/mm/transparent_hugepage/defrag
+  when:
+    - _thp_current.rc == 0
+    - pg_thp_mode not in _thp_current.stdout | regex_findall('\[(\w+)\]') | first | default('')
+  changed_when: true
+
+# THP=never iken defrag anlamsız (üstteki görev never yazdı) — atla.
+- name: THP defrag modu — defer+madvise (yalnız THP açıksa)
+  ansible.builtin.shell: |
+    if grep -q defer+madvise /sys/kernel/mm/transparent_hugepage/defrag 2>/dev/null; then
+      echo defer+madvise > /sys/kernel/mm/transparent_hugepage/defrag
+    fi
+  changed_when: false
+  failed_when: false
+  when: pg_thp_mode != 'never'
+
+- name: THP ayarını önyükleme kalıcı yap (rc.local / udev)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/thp-disable.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Set THP to {{ pg_thp_mode }} for PostgreSQL
+      After=sysinit.target local-fs.target
+      DefaultDependencies=no
+
+      [Service]
+      Type=oneshot
+      ExecStart=/bin/sh -c 'echo {{ pg_thp_mode }} > /sys/kernel/mm/transparent_hugepage/enabled'
+      ExecStart=/bin/sh -c 'echo {{ "never" if pg_thp_mode == "never" else "defer+madvise" }} > /sys/kernel/mm/transparent_hugepage/defrag || echo {{ pg_thp_mode }} > /sys/kernel/mm/transparent_hugepage/defrag'
+      RemainAfterExit=yes
+
+      [Install]
+      WantedBy=multi-user.target
+  notify: systemd daemon-reload
+
+- name: THP servisini etkinleştir
+  ansible.builtin.systemd:
+    name: thp-disable.service
+    enabled: true
+    daemon_reload: true
+
+- name: THP mevcut durumu doğrula
+  ansible.builtin.command: cat /sys/kernel/mm/transparent_hugepage/enabled
+  register: _thp_verify
+  changed_when: false
+  failed_when: false
+
+- name: THP durumu
+  ansible.builtin.debug:
+    msg: "THP: {{ _thp_verify.stdout | default('okunamadı') }}"

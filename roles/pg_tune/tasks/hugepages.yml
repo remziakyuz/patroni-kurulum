@@ -1,0 +1,165 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  Huge Pages Yapılandırması  — v1.0
+#
+#  pg_os_nr_hugepages > 0 → auto_tune hesapladı, doğrudan kullan (önerilen)
+#  pg_os_nr_hugepages = 0 → burası hesaplar (fallback; string parse gerekir)
+#
+#  Tahsis sırası:
+#    1. Memory compaction (drop_caches) → kernel parçalanmayı giderir
+#    2. sysctl vm.nr_hugepages yaz
+#    3. Tahsis doğrula; pg_huge_pages=on + yetersiz tahsis → fail
+#
+#  NOT: huge_pages=try → yetersiz sayfa varsa PostgreSQL normal sayfaya düşer.
+#       huge_pages=on  → yetersiz sayfa varsa PostgreSQL başlamaz.
+# =====================================================================
+
+- name: Huge page boyutunu oku
+  ansible.builtin.shell: |
+    set -o pipefail
+    grep -i "hugepagesize" /proc/meminfo | awk '{print $2}'
+  register: _hp_size_kb
+  changed_when: false
+  failed_when: false
+
+# ── pg_os_nr_hugepages > 0: auto_tune hesapladı, parse atla ──────────
+- name: auto_tune'dan gelen pg_os_nr_hugepages hedef olarak kullan
+  ansible.builtin.set_fact:
+    _target_hp: "{{ pg_os_nr_hugepages | int }}"
+  when: pg_os_nr_hugepages | int > 0
+
+# ── pg_os_nr_hugepages = 0: burası hesapla (fallback) ────────────────
+- name: shared_buffers'ı MB'ye çevir (fallback — auto_tune kapalıysa)
+  ansible.builtin.set_fact:
+    _sb_mb: >-
+      {{
+        (pg_shared_buffers | regex_replace('[^0-9]', '') | int) * 1024
+        if 'GB' in (pg_shared_buffers | string)
+        else (pg_shared_buffers | regex_replace('[^0-9]', '') | int)
+      }}
+  when: pg_os_nr_hugepages | int == 0
+
+- name: Gerekli huge page sayısını hesapla (fallback)
+  ansible.builtin.set_fact:
+    _target_hp: >-
+      {{
+        (
+          ((_sb_mb | int) * 1024 / (_hp_size_kb.stdout | default('2048', true) | int))
+          * 1.15
+        ) | int
+      }}
+  when: pg_os_nr_hugepages | int == 0
+
+# ── PG 15+ KESİN hesap: mümkünse PostgreSQL'in gerçek
+# ihtiyacı sorulur — kaba 1.15 çarpanının ayırdığı fazla HugeTLB (page
+# cache'ten ve CommitLimit'ten düşen atıl bellek) geri kazanılır.
+# Çalışan sunucuda SHOW, kapalıysa 'postgres -C' kullanılır (runtime-computed
+# GUC'lar -C ile yalnız sunucu kapalıyken okunabilir). İkisi de yoksa
+# (ilk kurulum) yukarıdaki hesap geçerli kalır. Not: SHOW, ÇALIŞAN config'i
+# yansıtır — restart bekleyen shared_buffers değişikliğinde bir koşu geriden
+# gelir; %2 marj + huge_pages=try bunu tolere eder.
+- name: PostgreSQL kesin huge page ihtiyacını sor (PG 15+, varsa)
+  ansible.builtin.shell: |
+    set -o pipefail
+    DATADIR=/var/lib/pgsql/{{ postgres_version }}/data
+    BIN=/usr/pgsql-{{ postgres_version }}/bin/postgres
+    V=$(su - postgres -c "psql -XtAc \"SHOW shared_memory_size_in_huge_pages\"" 2>/dev/null | tr -dc '0-9')
+    if [ -z "$V" ] && [ -x "$BIN" ] && [ -f "$DATADIR/postgresql.conf" ]; then
+      V=$(su - postgres -c "$BIN -C shared_memory_size_in_huge_pages -D $DATADIR" 2>/dev/null | tr -dc '0-9')
+    fi
+    echo "${V:-SKIP}"
+  register: _hp_exact
+  changed_when: false
+  failed_when: false
+
+- name: Kesin hesap geçerliyse hedefi güncelle (+%2 marj)
+  ansible.builtin.set_fact:
+    _target_hp: "{{ ((_hp_exact.stdout | trim | int) * 1.02) | round(0, 'ceil') | int }}"
+  when:
+    - _hp_exact.stdout | default('') | trim not in ['SKIP', '']
+    - _hp_exact.stdout | trim | int > 0
+
+- name: Huge page bilgisi
+  ansible.builtin.debug:
+    msg:
+      - "kaynak          = {{ 'auto_tune (pg_os_nr_hugepages)' if pg_os_nr_hugepages | int > 0 else 'hugepages.yml fallback hesabı' }}"
+      - "pg_shared_buffers = {{ pg_shared_buffers }}"
+      - "hedef (sayfa)   = {{ _target_hp }} × 2MB = {{ (_target_hp | int * 2) }}MB"
+      - "pg_huge_pages   = {{ pg_huge_pages | default('try') }}"
+
+# ── Kernel: memory compaction (parçalanmayı gider) ───────────────────
+# YALNIZ havuz büyütülecekse çalışır: eski sürüm her koşuda
+# drop_caches=3 atıyordu — canlı primary'de tüm page cache'i boşaltmak
+# cold-cache/IO fırtınası → Patroni loop gecikme riskiydi ve changed_when:
+# false ile görünmezdi. drop_caches KALDIRILDI; sürekli 2MB blok için
+# compact_memory yeterli ve yalnız gerçekten yeni sayfa ayrılacaksa gerekli.
+- name: Mevcut HugePages_Total oku
+  ansible.builtin.shell: |
+    set -o pipefail
+    awk '/^HugePages_Total/ {print $2}' /proc/meminfo
+  register: _hp_current
+  changed_when: false
+  failed_when: false
+
+- name: Kernel memory compaction (yalnız havuz büyüyecekse)
+  ansible.builtin.shell: |
+    echo 1 > /proc/sys/vm/compact_memory
+  changed_when: false
+  failed_when: false
+  when:
+    - pg_huge_pages | default('try') != 'off'
+    - (_hp_current.stdout | default('0', true) | int) < (_target_hp | int)
+
+# ── Sysctl: yaz ve uygula ─────────────────────────────────────────────
+- name: vm.nr_hugepages sysctl yaz ve uygula
+  ansible.posix.sysctl:
+    name: vm.nr_hugepages
+    value: "{{ _target_hp | int }}"
+    sysctl_file: "{{ pg_sysctl_hugepages_file }}"
+    reload: true
+    state: present
+  when: pg_huge_pages | default('try') != 'off'
+
+# Not: PG paylaşımlı belleği başlangıçta BİR KEZ ayırır ve
+# büyütmez — surplus havuz PG için değil, kalıcı havuz yetersiz kalırsa
+# başlatma anındaki tahsise esneklik payıdır (huge_pages=try senaryosu).
+- name: vm.nr_overcommit_hugepages sysctl (başlatma tahsisi esneklik payı)
+  ansible.posix.sysctl:
+    name: vm.nr_overcommit_hugepages
+    value: "{{ (_target_hp | int * 0.1) | int }}"
+    sysctl_file: "{{ pg_sysctl_hugepages_file }}"
+    reload: true
+    state: present
+  when: pg_huge_pages | default('try') != 'off'
+
+# ── Tahsis doğrulama ──────────────────────────────────────────────────
+- name: Tahsis edilen huge page sayısını oku
+  ansible.builtin.shell: |
+    set -o pipefail
+    grep -i "HugePages_Total" /proc/meminfo | awk '{print $2}'
+  register: _hp_allocated
+  changed_when: false
+  failed_when: false
+
+- name: Huge pages tahsis sonucu
+  ansible.builtin.debug:
+    msg:
+      - "hedef           = {{ _target_hp }} sayfa ({{ (_target_hp | int * 2) }}MB)"
+      - "tahsis edilen   = {{ _hp_allocated.stdout | default('0') | int }} sayfa ({{ (_hp_allocated.stdout | default('0') | int * 2) }}MB)"
+      - "durum           = {{ 'TAMAM' if (_hp_allocated.stdout | default('0') | int) >= (_target_hp | int) else 'YETERSIZ — pg_huge_pages=try ise PostgreSQL normal sayfaya düşer' }}"
+
+# pg_huge_pages=on + yetersiz tahsis → PostgreSQL başlamaz → fail ile uyar
+- name: Huge page tahsis hatası (pg_huge_pages=on + yetersiz tahsis)
+  ansible.builtin.fail:
+    msg: >-
+      pg_huge_pages='on' ama kernel {{ _hp_allocated.stdout | default('0') | int }}
+      sayfa tahsis edebildi (hedef={{ _target_hp }}).
+      PostgreSQL başlamayacak. Çözümler:
+        1) auto_tune_enabled=true → RAM<64GB sistemlerde 'try' otomatik seçilir
+        2) vars.yml: pg_huge_pages: "try"
+        3) Daha fazla RAM ekle veya diğer servislerin bellek kullanımını azalt
+  when:
+    - pg_huge_pages | default('try') == 'on'
+    - (_hp_allocated.stdout | default('0') | int) < (_target_hp | int)

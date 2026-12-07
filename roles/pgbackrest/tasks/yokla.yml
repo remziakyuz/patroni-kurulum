@@ -1,0 +1,88 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  Yedek sunucusu düzen yoklaması (SALT OKUNUR)
+#
+#  Ortak yedek sunucusu birden çok kümeye (stanza) hizmet verebilir. Bu
+#  görev, sunucuda hangi düzenin ve hangi stanzaların bulunduğunu okur:
+#    ana            : yok | yeni | eski   (/etc/pgbackrest/pgbackrest.conf)
+#    eski_stanzalar : eski düzen ana dosyasındaki stanza bölümleri
+#    eski_kapi      : eski düzen TLS sunucu kapısı
+#    kapilar        : yeni düzen {stanza: kapı} (sunucu/<stanza>.conf)
+#    stanzalar      : sunucudaki bütün stanzalar (eski + yeni)
+#    dinleyen       : sunucuda dinlenen TCP kapıları
+#  Ayarlanan olgular: _pgb_duzen (sözlük), _pgb_ortak (bu kümeden başka
+#  stanza var mı), _pgb_eski_kendi, _pgb_eski_baska.
+#
+#  Kullananlar: pgbackrest rolü (repo_host.yml), 03-security ve
+#  19-kontrollu-yama yeniden başlatma kapıları.
+#  YÜK: iki küçük dosya okuması + `ss -Hltn`; ihmal edilebilir.
+# =====================================================================
+# Kabukta boru hattı yok; "|" python kodundaki küme birleşimidir (lint yanlış eşleşmesi).
+- name: Yedek sunucusu düzen yoklaması (salt okunur)  # noqa: risky-shell-pipe
+  ansible.builtin.shell: |
+    python3 - <<'PYEOF'
+    import glob, json, re, subprocess
+    ANA = "/etc/pgbackrest/pgbackrest.conf"
+    ISARET = {{ pgbackrest_ortak_isaret | to_json }}
+    d = {"ana": "yok", "eski_stanzalar": [], "eski_kapi": "", "kapilar": {}, "dinleyen": []}
+    metin = ""
+    try:
+        metin = open(ANA).read()
+        if ISARET in metin:
+            d["ana"] = "yeni"
+        else:
+            d["ana"] = "eski"
+            d["eski_stanzalar"] = [s for s in re.findall(r"^\[([^\]]+)\]\s*$", metin, re.M)
+                                   if s != "global"]
+            m = re.search(r"^tls-server-port\s*=\s*(\d+)", metin, re.M)
+            d["eski_kapi"] = m.group(1) if m else ("8432" if "tls-server-" in metin else "")
+    except OSError:
+        pass
+    for f in sorted(glob.glob({{ (pgbackrest_repo_sunucu_dir ~ '/*.conf') | to_json }})):
+        ad = f.rsplit("/", 1)[1][:-5]
+        m = re.search(r"^tls-server-port\s*=\s*(\d+)", open(f).read(), re.M)
+        d["kapilar"][ad] = m.group(1) if m else ""
+    yeni = [f.rsplit("/", 1)[1][:-5] for f in glob.glob({{ (pgbackrest_repo_conf_d ~ '/*.conf') | to_json }})]
+    d["stanzalar"] = sorted(set(d["eski_stanzalar"]) | set(d["kapilar"]) | set(yeni))
+    # Bu stanza adıyla sunucuda kayıtlı düğüm adresleri (kimlik denetimi: aynı
+    # adı taşıyan BAŞKA bir kümenin dosyalarını ezmemek için)
+    KENDI = {{ pgbackrest_stanza | to_json }}
+    d["kendi_hostlar"] = []
+    kaynak = {{ (pgbackrest_repo_conf_d ~ '/') | to_json }} + KENDI + ".conf"
+    try:
+        d["kendi_hostlar"] = re.findall(r"^pg\d+-host\s*=\s*(\S+)", open(kaynak).read(), re.M)
+    except OSError:
+        if KENDI in d["eski_stanzalar"]:
+            bolum = metin.split("[" + KENDI + "]", 1)[1].split("\n[", 1)[0]
+            d["kendi_hostlar"] = re.findall(r"^pg\d+-host\s*=\s*(\S+)", bolum, re.M)
+    try:
+        cikti = subprocess.run(["ss", "-Hltn"], capture_output=True, text=True, timeout=10).stdout
+        d["dinleyen"] = sorted({l.split()[3].rsplit(":", 1)[1] for l in cikti.splitlines() if len(l.split()) > 3})
+    except Exception:
+        pass
+    print(json.dumps(d))
+    PYEOF
+  register: _pgb_yokla
+  changed_when: false
+  check_mode: false   # salt okunur yoklama (--check'te de koşar)
+
+- name: Yedek sunucusu düzeni (olgular)
+  ansible.builtin.set_fact:
+    _pgb_duzen: "{{ _pgb_yokla.stdout | from_json }}"
+    _pgb_ortak: "{{ ((_pgb_yokla.stdout | from_json).stanzalar | reject('equalto', pgbackrest_stanza) | list | length) > 0 }}"
+    _pgb_eski_kendi: >-
+      {{ (_pgb_yokla.stdout | from_json).ana == 'eski'
+         and pgbackrest_stanza in (_pgb_yokla.stdout | from_json).eski_stanzalar }}
+    _pgb_eski_baska: >-
+      {{ (_pgb_yokla.stdout | from_json).ana == 'eski'
+         and pgbackrest_stanza not in (_pgb_yokla.stdout | from_json).eski_stanzalar }}
+
+- name: Yedek sunucusu düzeni (bilgi)
+  ansible.builtin.debug:
+    msg: >-
+      Ana dosya: {{ _pgb_duzen.ana }}; stanzalar: {{ _pgb_duzen.stanzalar | join(', ') or 'yok' }};
+      bu küme: {{ pgbackrest_stanza }}; ortak sunucu: {{ 'EVET' if _pgb_ortak | bool else 'hayır' }}
+      {{ '; ESKİ DÜZEN (bu küme) -> yeni düzene geçilecek' if _pgb_eski_kendi | bool else '' }}
+      {{ '; ESKİ DÜZEN (başka küme: ' ~ (_pgb_duzen.eski_stanzalar | join(',')) ~ ') -> ana dosya, eski birim ve cron korunur' if _pgb_eski_baska | bool else '' }}

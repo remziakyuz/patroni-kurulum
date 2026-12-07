@@ -1,0 +1,45 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  pcp-kapi.yml — PCP izleme kapısı (yama sonrası / bağımsız çağrı)
+#  Güvenlik yaması PCP paketlerini güncelleyince izleme
+#  ayarı sessizce bozulabilir. Yamadan sonra: rolün gerektirdiği
+#  PMDA kayıtlı mı, DEĞER üretiyor mu, doğru kimlikle mi bağlı.
+# =====================================================================
+- name: PCP kapısı — PMDA kaydı, değer ve kimlik (salt okunur)
+  ansible.builtin.shell: |
+    set -o pipefail
+    K=$(awk '/^\[access\]/{exit} /^[[:space:]]*($|#)/{next} {print $1}' /etc/pcp/pmcd/pmcd.conf 2>/dev/null | tr '\n' ' ')
+    S="kayitli=${K}"
+    {% if 'patroni' in group_names %}
+    PGV=$(pminfo -f postgresql.stat.database.numbackends 2>&1 | grep -c ' value ' || true)
+    PGU=$(grep -o "as user '[^']*'" /var/log/pcp/pmcd/postgresql.log 2>/dev/null | tail -1 | cut -d"'" -f2)
+    S="$S|pg_deger=${PGV}|pg_kullanici=${PGU:-bilinmiyor}"
+    {% endif %}
+    {% if 'haproxy' in group_names %}
+    HAV=$(pminfo -f haproxy.info.currconns 2>&1 | grep -c ' value ' || true)
+    S="$S|haproxy_deger=${HAV}"
+    {% endif %}
+    echo "$S"
+  register: _pcp_kapi_yama
+  changed_when: false
+  check_mode: false
+  retries: 6
+  delay: 10
+  until: >-
+    ('pg_deger=0' not in _pcp_kapi_yama.stdout) and ('haproxy_deger=0' not in _pcp_kapi_yama.stdout)
+  failed_when: false
+
+- name: "PCP kapısı (fail-loud)"
+  ansible.builtin.assert:
+    that:
+      - ('patroni' not in group_names) or (' postgresql ' in (' ' ~ _pcp_kapi_yama.stdout ~ ' '))
+      - ('haproxy' not in group_names) or (' haproxy ' in (' ' ~ _pcp_kapi_yama.stdout ~ ' '))
+      - "'pg_deger=0' not in _pcp_kapi_yama.stdout"
+      - "'haproxy_deger=0' not in _pcp_kapi_yama.stdout"
+      - ('patroni' not in group_names) or (('pg_kullanici=' ~ (pcp_monitor_user | default('pcp_monitor'))) in _pcp_kapi_yama.stdout)
+    fail_msg: >-
+      PCP izleme yamadan sonra bozuk: {{ _pcp_kapi_yama.stdout }} — 04-pcp-setup.yml'i bu düğümde yeniden koşun.
+    success_msg: "PCP izleme sağlam: {{ _pcp_kapi_yama.stdout }}"
+  when: not ansible_check_mode

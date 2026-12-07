@@ -1,0 +1,44 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  kume-lb-es-hazir.yml — VIP sahibi LB'ye dokunmadan önce eş hazır mı
+#  Eş: haproxy + keepalived aktif ve keepalived son durumu BACKUP (FAULT'taki
+#  eş VIP'i almaz → işlem boyunca VIP olmaz). _kume_vip_burada set edilir.
+# =====================================================================
+- name: VIP bu düğümde mi (yeniden okunur)
+  ansible.builtin.shell: |
+    set -o pipefail
+    ip -o addr show | grep -c ' {{ haproxy_vip }}/' || true
+  register: _kume_vip
+  check_mode: false   # salt okunur kapı — --check'te de değerlendirilir
+  changed_when: false
+
+- name: VIP bu düğümde mi (bayrak)
+  ansible.builtin.set_fact:
+    _kume_vip_burada: "{{ (_kume_vip.stdout | trim | int) > 0 }}"
+
+# Eş listesi delegasyondan ÖNCE hesaplanır (tuzak T2: delegate_to
+# görevinde inventory_hostname kullanılmaz).
+- name: Eş yük dengeleyiciler (bu düğüm hariç)
+  ansible.builtin.set_fact:
+    _kume_esler: "{{ groups['haproxy'] | difference([inventory_hostname]) }}"
+
+- name: "Eş LB devralmaya hazır (VIP sahibinin sırasında)"
+  ansible.builtin.shell: |
+    set -eo pipefail
+    systemctl is-active --quiet haproxy
+    systemctl is-active --quiet keepalived
+    DURUM=$(journalctl -u keepalived --no-pager -o cat 2>/dev/null \
+      | grep -oE 'Entering (MASTER|BACKUP|FAULT) STATE' | tail -1)
+    echo "$DURUM"
+    [ "$DURUM" = "Entering BACKUP STATE" ]
+  delegate_to: "{{ item }}"
+  loop: "{{ _kume_esler }}"
+  when: _kume_vip_burada | bool
+  register: _kume_es
+  check_mode: false   # salt okunur kapı — --check'te de değerlendirilir
+  retries: 10
+  delay: 3
+  until: _kume_es.rc == 0
+  changed_when: false

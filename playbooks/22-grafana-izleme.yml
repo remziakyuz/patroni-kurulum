@@ -1,0 +1,96 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  22 - Kümeyi merkezi Grafana/Prometheus'a kaydet
+#
+#  Ne yapar: izleme sunucusunda (izleme_grafana_sunucu) bu kümenin Prometheus
+#  hedeflerini, Grafana panosunu ve alarm kurallarını yazar.
+#  Ön koşul (hedef taraf): 04-pcp-setup.yml --tags izleme (güvenlik duvarı
+#  kuralları + mmv.ha yayıncısı) ve 08-backup.yml (bekçi, yedek durum yazıcısı).
+#
+#  Kullanım:
+#    ansible-playbook playbooks/22-grafana-izleme.yml --check --diff
+#    ansible-playbook playbooks/22-grafana-izleme.yml
+#
+#  DİKKAT - BAŞKASININ SUNUCUSU: izleme sunucuları bu proje dışında
+#  kurulur ve yönetilir. Bu playbook orada yalnız "patroni-<küme>" adlı kendi
+#  dosyalarını yazar. Provizyon dosyası değişirse Grafana YENİDEN BAŞLATILIR
+#  (birkaç saniye arayüz kesintisi; alarm durumları korunur). Prometheus
+#  yalnız yeniden yüklenir (kesinti yok).
+#  YÜK: hedef sunuculara çekme yükü - roles/izleme_merkez_kaydi/defaults.
+#
+#  İzleme sunucusu envantere YAZILMAZ (all:!localhost hedefli play'ler ona
+#  dokunmasın diye); bu playbook içinde add_host ile geçici eklenir.
+#  Yedekli izleme: izleme_grafana_ek_sunucular listesindeki eş
+#  sunuculara aynı kayıt sırayla yazılır; Grafana'nın ÇALIŞMADIĞI sunucuda
+#  (pasif) Grafana yeniden başlatılmaz, dosyalar hazır bekler.
+#  Controller'da değişiklik yapılmaz.
+# =====================================================================
+- name: 22a - İzleme sunucusunu geçici envantere ekle
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: izleme_grafana_sunucu tanımlı mı
+      ansible.builtin.assert:
+        that: (izleme_grafana_sunucu | default('') | length) > 0
+        fail_msg: "izleme_grafana_sunucu boş - vars.yml içinde izleme sunucusunun adresini yazın."
+
+    - name: İzleme sunucusu (dinamik grup izleme_merkezi)
+      ansible.builtin.add_host:
+        name: izleme-merkezi
+        groups: izleme_merkezi
+        ansible_host: "{{ izleme_grafana_sunucu }}"
+        ansible_user: root
+        ansible_password: "{{ omit }}"
+        ansible_become: false
+        ansible_python_interpreter: "{{ izleme_grafana_python | default('/usr/bin/python3') }}"
+      changed_when: false
+
+    # Yedekli izleme: eş izleme sunucuları aynı gruba eklenir; kayıt sırayla yapılır.
+    - name: Eş izleme sunucuları (izleme_grafana_ek_sunucular)
+      ansible.builtin.add_host:
+        name: "izleme-merkezi-es{{ _es_sira + 1 }}"
+        groups: izleme_merkezi
+        ansible_host: "{{ item.adres }}"
+        ansible_user: "{{ item.kullanici | default('root') }}"
+        ansible_password: "{{ omit }}"
+        ansible_become: "{{ item.yetki_yukselt | default(false) | bool }}"
+        ansible_python_interpreter: "{{ item.python | default('/usr/bin/python3') }}"
+      loop: "{{ izleme_grafana_ek_sunucular | default([]) }}"
+      loop_control:
+        index_var: _es_sira
+        label: "{{ item.adres }}"
+      changed_when: false
+
+- name: 22b - Küme iç CA sertifikasını oku (ilk patroni düğümü, salt okunur)
+  hosts: "{{ (groups['patroni'] | sort)[0] }}"
+  gather_facts: false
+  become: false
+  tasks:
+    - name: CA sertifikası
+      ansible.builtin.slurp:
+        src: /etc/patroni/tls/ca.crt
+      register: _kume_ca
+      when: infra_tls_enabled | default(true) | bool
+
+- name: 22c - Merkez kaydı
+  hosts: izleme_merkezi
+  gather_facts: false
+  become: false          # eş sunucuda yetki yükseltme add_host ile (ansible_become) verilir
+  serial: 1              # izleme sunucuları sırayla: biri bozulursa diğeri çalışmaya devam eder
+  any_errors_fatal: true
+  vars:
+    izleme_merkez_ca_icerik: "{{ (hostvars[(groups['patroni'] | sort)[0]]._kume_ca.content | default('') | b64decode) }}"
+    # Hedefler: Patroni REST + PCP (DB), PCP (LB), PCP (yedek), mmv.ha (DB + yedek), mmv.ha (LB)
+    # Yedek sunucusu hedefleri yalnız SAHİP kümenin etiketini taşır
+    _yedek_sahip: "{{ (izleme_yedek_sunucu_kumesi | default(patroni_scope)) == patroni_scope }}"
+    _yedek_say: "{{ (groups['backup'] | default([]) | length) if ((backup_enabled | bool) and (_yedek_sahip | bool)) else 0 }}"
+    _ha_yayin: "{{ (backup_enabled | bool) and (izleme_metrik_yayinci_enabled | default(true) | bool) }}"
+    _sistem_yayin: "{{ (izleme_metrik_yayinci_enabled | default(true) | bool) and (izleme_sistem_durum_enabled | default(true) | bool) }}"
+    izleme_merkez_hedef_sayisi: >-
+      {{ (groups['patroni'] | length) * 2 + (groups['haproxy'] | length) + (_yedek_say | int)
+         + (((groups['patroni'] | length) + ((groups['backup'] | default([]) | length) if (_yedek_sahip | bool) else 0)) if ((_ha_yayin | bool) or (_sistem_yayin | bool)) else 0)
+         + ((groups['haproxy'] | length) if ((izleme_metrik_yayinci_enabled | default(true) | bool) and ((izleme_lb_durum_enabled | default(true) | bool) or (izleme_pgb_durum_enabled | default(true) | bool) or (_sistem_yayin | bool))) else 0) }}
+  roles:
+    - izleme_merkez_kaydi

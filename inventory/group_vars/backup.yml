@@ -1,0 +1,11 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  group_vars/backup.yml — Yedekleme (pgBackRest repo host) grubu
+#  SSH/bağlantı ayarları haproxy grubuyla aynı desendedir.
+# =====================================================================
+ansible_python_interpreter: /usr/bin/python3
+ansible_ssh_common_args: >-
+  -o StrictHostKeyChecking=no
+  -o UserKnownHostsFile=/dev/null

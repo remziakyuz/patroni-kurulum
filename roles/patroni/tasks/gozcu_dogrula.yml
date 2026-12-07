@@ -1,0 +1,56 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  patroni — GÖZCÜ AYGITI GERÇEKTEN VAR MI? (kurulum sırası: common'dan
+#  SONRA, Patroni başlatılmadan ÖNCE)
+#
+#  NEDEN BURADA: preflight, softdog'u yükleyen `common` rolünden ÖNCE
+#  koşar; orada aygıtın varlığını şart koşmak sıfır kurulumu engeller
+#  (AWX iş 634). Preflight "sağlanabilir mi" diye sorar; GERÇEK
+#  doğrulama, aygıtı sağlayan adım çalıştıktan sonra burada yapılır.
+#
+#  patroni_watchdog_mode = required iken aygıt yoksa Patroni lider
+#  OLAMAZ ve küme lidersiz kalır (yazma durur). Bu yüzden kurulum,
+#  Patroni'yi başlatıp sessizce lidersiz bırakmak yerine BURADA durur.
+#
+#  Aygıt AÇILARAK test EDİLMEZ (açmak sayacı başlatır).
+# =====================================================================
+
+- name: "Gözcü aygıtı durumu (Patroni başlatılmadan önce)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    if [ -c /dev/watchdog ]; then
+      SURUCU=$(cat /sys/class/watchdog/watchdog0/identity 2>/dev/null || echo bilinmiyor)
+      SAHIP=$(stat -c '%U:%G %a' /dev/watchdog 2>/dev/null)
+      echo "durum=var|surucu=${SURUCU}|sahip=${SAHIP}"
+    else
+      echo "durum=yok|modul=$(lsmod | awk '/^softdog/{print "yuklu"}' | head -1)"
+    fi
+  register: _wd_dogrula
+  changed_when: false
+  check_mode: false
+
+- name: "GÖZCÜ-03: required kipinde aygıt kurulum sonrası ZORUNLUDUR"
+  ansible.builtin.assert:
+    that:
+      - "'durum=var' in _wd_dogrula.stdout"
+    fail_msg: >-
+      {{ inventory_hostname }}: patroni_watchdog_mode=required olmasına
+      rağmen /dev/watchdog YOK ({{ _wd_dogrula.stdout }}).
+      Patroni bu düğümde LİDER OLAMAZ; kurulum sürdürülürse küme lidersiz
+      kalabilir ve YAZMA DURUR. `common` rolü softdog modülünü yüklemiş
+      olmalıydı — modül yüklenemiyorsa çekirdek paketini denetleyin
+      (modinfo softdog). Bilinçli olarak gözcüsüz devam edilecekse
+      patroni_watchdog_mode: automatic yapın.
+    success_msg: >-
+      Gözcü aygıtı hazır: {{ _wd_dogrula.stdout }}
+  when: (patroni_watchdog_mode | default('automatic')) == 'required'
+
+- name: "Gözcü aygıtı (bilgi)"
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: {{ _wd_dogrula.stdout }} ·
+      kip={{ patroni_watchdog_mode | default('automatic') }} ·
+      zaman aşımı={{ (patroni_ttl | default(20) | int) - 5 }} sn
+      (ttl {{ patroni_ttl | default(20) }} − marj 5)

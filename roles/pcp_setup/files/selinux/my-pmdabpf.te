@@ -1,0 +1,17 @@
+module my-pmdabpf 1.1;
+
+require {
+    type pcp_pmcd_t;
+    type bpf_t;
+    class capability sys_resource;
+    class capability2 bpf;
+    class bpf { map_create map_read map_write prog_load prog_run };
+    class dir { open read };
+    class process setrlimit;
+}
+
+allow pcp_pmcd_t bpf_t:dir { open read };
+allow pcp_pmcd_t self:bpf { map_create map_read map_write prog_load prog_run };
+allow pcp_pmcd_t self:capability sys_resource;
+allow pcp_pmcd_t self:capability2 bpf;
+allow pcp_pmcd_t self:process setrlimit;

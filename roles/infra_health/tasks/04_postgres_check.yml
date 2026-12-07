@@ -1,0 +1,380 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# PostgreSQL komutları root'tan su ile postgres kullanıcısı olarak çalışır.
+# Tüm psql çağrıları: su - postgres -c "psql -XtAc '...'"
+
+- name: PostgreSQL servis durumu
+  ansible.builtin.shell: |
+    set -o pipefail
+    # Patroni PostgreSQL yonettiginden, process adina gore kontrol
+    pid=$(pgrep -x postgres | head -1)
+    if [ -n "$pid" ]; then
+      echo "state=running pid=$pid"
+    else
+      echo "state=stopped"
+    fi
+  register: _pg_process
+  changed_when: false
+
+- name: PostgreSQL sürümü
+  ansible.builtin.shell: |
+    su - postgres -c "psql -XtAc 'SELECT version()'" 2>/dev/null \
+      || echo "pg-not-accessible"
+  register: _pg_version
+  changed_when: false
+  ignore_errors: true
+
+- name: Bağlantı sayıları (toplam / max / state bazlı)
+  ansible.builtin.shell: |
+    su - postgres -c "
+      psql -XtAc \"
+        SELECT 'total='||count(*)
+              ||' max='||(SELECT setting FROM pg_settings WHERE name='max_connections')
+              ||' active='||sum(CASE WHEN state='active' THEN 1 ELSE 0 END)
+              ||' idle='||sum(CASE WHEN state='idle' THEN 1 ELSE 0 END)
+              ||' idle_tx='||sum(CASE WHEN state='idle in transaction' THEN 1 ELSE 0 END)
+              ||' lock_wait='||sum(CASE WHEN wait_event_type='Lock' THEN 1 ELSE 0 END)
+        FROM pg_stat_activity
+        WHERE pid != pg_backend_pid()
+      \"
+    " 2>/dev/null || echo "pg-not-accessible"
+  register: _pg_connections
+  changed_when: false
+  ignore_errors: true
+
+- name: Replikasyon durumu
+  ansible.builtin.shell: |
+    su - postgres -c "
+      psql -XtAc \"
+        SELECT application_name||'|'||client_addr||'|'||state
+          ||'|'||sync_state
+          ||'|write_lag='||COALESCE(EXTRACT(EPOCH FROM write_lag)::text,'0')
+          ||'|flush_lag='||COALESCE(EXTRACT(EPOCH FROM flush_lag)::text,'0')
+          ||'|replay_lag='||COALESCE(EXTRACT(EPOCH FROM replay_lag)::text,'0')
+          ||'|sent_lsn='||sent_lsn||'|write_lsn='||write_lsn
+        FROM pg_stat_replication
+        ORDER BY application_name
+      \"
+    " 2>/dev/null || echo "pg-not-primary-or-not-accessible"
+  register: _pg_replication
+  changed_when: false
+  ignore_errors: true
+
+- name: Replikasyon gecikmesi (replica'daysa)
+  ansible.builtin.shell: |
+    su - postgres -c "
+      psql -XtAc \"
+        SELECT CASE WHEN pg_is_in_recovery()
+               THEN COALESCE(EXTRACT(EPOCH FROM (now()-pg_last_xact_replay_timestamp()))::text,'0')
+                    ||'|lsn_diff='||COALESCE(pg_wal_lsn_diff(pg_last_wal_receive_lsn(),pg_last_wal_replay_lsn())::text,'0')
+               ELSE 'primary'
+               END
+      \"
+    " 2>/dev/null || echo "pg-not-accessible"
+  register: _pg_repl_lag
+  changed_when: false
+  ignore_errors: true
+
+- name: Veritabanı boyutları
+  ansible.builtin.shell: |
+    su - postgres -c "
+      psql -XtAc \"
+        SELECT datname||'|'||pg_size_pretty(pg_database_size(datname))
+               ||'|'||pg_database_size(datname)
+        FROM pg_database
+        WHERE datname NOT IN ('template0','template1')
+        ORDER BY pg_database_size(datname) DESC
+        LIMIT 10
+      \"
+    " 2>/dev/null || echo "pg-not-accessible"
+  register: _pg_db_sizes
+  changed_when: false
+  ignore_errors: true
+
+- name: Uzun süren sorgular (> 60 saniye)
+  ansible.builtin.shell: |
+    su - postgres -c "
+      psql -XtAc \"
+        SELECT pid||'|'||usename||'|'||application_name
+          ||'|dur='||ROUND(EXTRACT(EPOCH FROM (now()-query_start)))::text||'s'
+          ||'|state='||state
+          ||'|q='||LEFT(query,80)
+        FROM pg_stat_activity
+        WHERE query_start IS NOT NULL
+          AND state != 'idle'
+          AND EXTRACT(EPOCH FROM (now()-query_start)) > 60
+          AND pid != pg_backend_pid()
+        ORDER BY query_start
+        LIMIT 10
+      \"
+    " 2>/dev/null || echo "pg-not-accessible"
+  register: _pg_long_queries
+  changed_when: false
+  ignore_errors: true
+
+# PG-13 sürüm notu (doğrulama katalogu v2): PG17+ checkpoint sayaçları
+# pg_stat_bgwriter'dan pg_stat_checkpointer'a taşındı — eski sorgu PG18'de
+# sessizce "pg-not-accessible" dönüyordu. Sorgu sürüme göre otomatik seçilir.
+- name: Checkpoint istatistikleri (PG16 / PG17+ otomatik seçim)
+  ansible.builtin.shell: |
+    su - postgres -c "
+      VNUM=\$(psql -XtAc 'SHOW server_version_num')
+      if [ \"\${VNUM:-0}\" -ge 170000 ]; then
+        psql -XtAc \"
+          SELECT 'timed='||num_timed||'|req='||num_requested
+            ||'|buffers_written='||buffers_written
+            ||'|written='||pg_size_pretty(buffers_written*8192::bigint)
+          FROM pg_stat_checkpointer
+        \"
+      else
+        psql -XtAc \"
+          SELECT 'timed='||checkpoints_timed||'|req='||checkpoints_req
+            ||'|buffers_checkpoint='||buffers_checkpoint
+            ||'|buffers_clean='||buffers_clean
+            ||'|written='||pg_size_pretty(buffers_checkpoint*8192::bigint)
+          FROM pg_stat_bgwriter
+        \"
+      fi
+    " 2>/dev/null || echo "pg-not-accessible"
+  register: _pg_bgwriter
+  changed_when: false
+  ignore_errors: true
+
+- name: Cache hit oranı (tüm veritabanları)
+  ansible.builtin.shell: |
+    su - postgres -c "
+      psql -XtAc \"
+        SELECT datname||'|hit_pct='
+          ||ROUND(100.0*blks_hit/NULLIF(blks_hit+blks_read,0),2)||'%'
+          ||'|blks_hit='||blks_hit||'|blks_read='||blks_read
+        FROM pg_stat_database
+        WHERE datname NOT IN ('template0','template1')
+        ORDER BY blks_hit+blks_read DESC
+        LIMIT 10
+      \"
+    " 2>/dev/null || echo "pg-not-accessible"
+  register: _pg_cache_hit
+  changed_when: false
+  ignore_errors: true
+
+- name: Tablo şişmesi (bloat) göstergesi
+  ansible.builtin.shell: |
+    su - postgres -c "
+      psql -XtAc \"
+        SELECT schemaname||'.'||relname||'|live='||n_live_tup
+          ||'|dead='||n_dead_tup
+          ||'|dead_pct='||ROUND(100.0*n_dead_tup/NULLIF(n_live_tup+n_dead_tup,0),1)||'%'
+          ||'|last_autovacuum='||COALESCE(to_char(last_autovacuum,'YYYY-MM-DD HH24:MI'),'never')
+        FROM pg_stat_user_tables
+        WHERE n_live_tup+n_dead_tup > 10000
+          AND n_dead_tup > 0
+        ORDER BY n_dead_tup DESC
+        LIMIT 10
+      \"
+    " 2>/dev/null || echo "pg-not-accessible"
+  register: _pg_bloat
+  changed_when: false
+  ignore_errors: true
+
+- name: Kilitlenme (lock) bekleyen sorgular
+  ansible.builtin.shell: |
+    su - postgres -c "
+      psql -XtAc \"
+        SELECT blocked.pid||'|'||blocked.usename
+          ||'|blocked_by='||blocking.pid
+          ||'|q='||LEFT(blocked.query,60)
+        FROM pg_stat_activity blocked
+        JOIN pg_stat_activity blocking ON blocking.pid = ANY(pg_blocking_pids(blocked.pid))
+        LIMIT 10
+      \"
+    " 2>/dev/null || echo "pg-not-accessible"
+  register: _pg_locks
+  changed_when: false
+  ignore_errors: true
+
+# Replikasyon slotu sağlığı — max_slot_wal_keep_size korumasının izlenmesi:
+# wal_status 'unreserved' = slot tavana yaklaşıyor, 'lost' = slot koptu
+# (replica reinit gerekir). inactive slot + büyüyen retained = disk riski.
+- name: Replikasyon slotları (wal_status + tutulan WAL)
+  ansible.builtin.shell: |
+    su - postgres -c "
+      psql -XtAc \"
+        SELECT slot_name||'|type='||slot_type
+          ||'|active='||active
+          ||'|wal_status='||COALESCE(wal_status,'-')
+          ||'|retained='||COALESCE(pg_size_pretty(pg_wal_lsn_diff(
+               CASE WHEN pg_is_in_recovery()
+                    THEN pg_last_wal_receive_lsn()
+                    ELSE pg_current_wal_lsn() END, restart_lsn)),'-')
+        FROM pg_replication_slots
+        ORDER BY slot_name
+      \"
+    " 2>/dev/null || echo "pg-not-accessible"
+  register: _pg_repl_slots
+  changed_when: false
+  ignore_errors: true
+
+# WAL arşivleyici sağlığı. failed_count KÜMÜLATİFTİR (kurulum sırasındaki
+# geçici hatalar sayaçta kalır — sıfırdan kurulumda görüldü:
+# stanza-create'ten önceki ~10 sn'de 6 hata birikti, sonra düzeldi).
+# Bu yüzden sağlık kararı sayaçla DEĞİL zaman kıyasıyla verilir:
+#   fail  = son hata son başarıdan YENİ (zincir şu an kopuk)
+#   ok*   = geçmişte hata var ama sonrasında başarı (kendini toparladı)
+- name: WAL arşivleyici durumu (pg_stat_archiver)
+  ansible.builtin.shell: |
+    su - postgres -c "
+      psql -XtAc \"
+        SELECT 'mode='||(SELECT setting FROM pg_settings WHERE name='archive_mode')
+          ||'|archived='||archived_count
+          ||'|failed='||failed_count
+          ||'|last_ok='||COALESCE(to_char(last_archived_time,'YYYY-MM-DD HH24:MI:SS'),'never')
+          ||'|last_fail='||COALESCE(to_char(last_failed_time,'YYYY-MM-DD HH24:MI:SS'),'-')
+          ||'|health='||(CASE
+              WHEN (SELECT setting FROM pg_settings WHERE name='archive_mode')='off' THEN 'off'
+              WHEN failed_count=0 THEN 'ok'
+              WHEN last_archived_time IS NULL THEN 'fail'
+              WHEN last_failed_time > last_archived_time THEN 'fail'
+              ELSE 'ok-gecmis-hata' END)
+        FROM pg_stat_archiver
+      \"
+    " 2>/dev/null || echo "pg-not-accessible"
+  register: _pg_archiver
+  changed_when: false
+  ignore_errors: true
+
+- name: WAL dizin boyutu (primary'daysa)
+  ansible.builtin.shell: |
+    su - postgres -c "
+      psql -XtAc \"
+        SELECT CASE WHEN NOT pg_is_in_recovery()
+               THEN (SELECT pg_size_pretty(sum(size)) FROM pg_ls_waldir())
+               ELSE 'replica'
+               END
+      \"
+    " 2>/dev/null || echo "pg-not-accessible"
+  register: _pg_wal_size
+  changed_when: false
+  ignore_errors: true
+
+# =====================================================================
+#  Doğrulama katalogu v2 ek kontrolleri
+#  (PG-02/03/04, PG-08,
+#   PG-10, PG-12, PG-16, PG-17, INTEG-01/02)
+# =====================================================================
+
+# PG-02/PG-04: XID/MultiXact wraparound — en kritik sessiz risk. Eşik
+# aşılırsa PostgreSQL yazmayı DURDURUR. pct 50 üzeri uyarı, 75 üzeri kritik.
+- name: XID / MultiXact wraparound yaşı (veritabanı bazında)
+  ansible.builtin.shell: |
+    su - postgres -c "
+      psql -XtAc \"
+        SELECT datname||'|xid_age='||age(datfrozenxid)
+          ||'|xid_pct='||round(age(datfrozenxid)::numeric/2000000000*100,1)
+          ||'|mxid_age='||mxid_age(datminmxid)
+        FROM pg_database
+        ORDER BY age(datfrozenxid) DESC
+        LIMIT 5
+      \"
+    " 2>/dev/null || echo "pg-not-accessible"
+  register: _pg_xid_wrap
+  changed_when: false
+  ignore_errors: true
+
+# PG-03: hangi tablo geride — hedefli VACUUM FREEZE adayları
+- name: XID yaşı en yüksek tablolar (top 5)
+  ansible.builtin.shell: |
+    su - postgres -c "
+      psql -XtAc \"
+        SELECT c.oid::regclass||'|xid_age='||age(c.relfrozenxid)
+        FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE c.relkind IN ('r','m','t') AND c.relfrozenxid <> '0'
+        ORDER BY age(c.relfrozenxid) DESC
+        LIMIT 5
+      \"
+    " 2>/dev/null || echo "pg-not-accessible"
+  register: _pg_xid_tables
+  changed_when: false
+  ignore_errors: true
+
+# INTEG-01/INTEG-02: data_checksums açık mı + checksum hata sayacı.
+# failures>0 = sessiz veri bozulması tespit edildi → ACİL.
+- name: Veri bütünlüğü (data_checksums + checksum_failures)
+  ansible.builtin.shell: |
+    su - postgres -c "
+      psql -XtAc \"
+        SELECT 'enabled='||current_setting('data_checksums')
+          ||'|failures='||COALESCE(sum(checksum_failures),0)
+          ||'|last_fail='||COALESCE(max(checksum_last_failure)::text,'-')
+        FROM pg_stat_database
+      \"
+    " 2>/dev/null || echo "pg-not-accessible"
+  register: _pg_checksums
+  changed_when: false
+  ignore_errors: true
+
+# PG-08: 5 dakikadan uzun idle-in-transaction — kilit tutar, vacuum engeller
+- name: Idle-in-transaction oturumları (> 5 dk)
+  ansible.builtin.shell: |
+    su - postgres -c "
+      psql -XtAc \"
+        SELECT 'idle_in_tx_5m='||count(*)
+        FROM pg_stat_activity
+        WHERE state='idle in transaction'
+          AND now()-state_change > interval '5 min'
+      \"
+    " 2>/dev/null || echo "pg-not-accessible"
+  register: _pg_idle_tx
+  changed_when: false
+  ignore_errors: true
+
+# PG-10/PG-12: deadlock sayacı + geçici dosya (work_mem taşması) — DB bazında
+- name: Deadlock ve geçici dosya istatistikleri (pg_stat_database)
+  ansible.builtin.shell: |
+    su - postgres -c "
+      psql -XtAc \"
+        SELECT datname||'|deadlocks='||deadlocks
+          ||'|temp_files='||temp_files
+          ||'|temp_bytes='||pg_size_pretty(temp_bytes)
+        FROM pg_stat_database
+        WHERE datname NOT LIKE 'template%' AND datname IS NOT NULL
+        ORDER BY temp_bytes DESC
+        LIMIT 10
+      \"
+    " 2>/dev/null || echo "pg-not-accessible"
+  register: _pg_db_stats
+  changed_when: false
+  ignore_errors: true
+
+# PG-16: int4 sequence tükenmesi — %70 uyarı, %90 kritik (bigint'e taşıma)
+- name: Sequence tükenme oranları (top 5)
+  ansible.builtin.shell: |
+    su - postgres -c "
+      psql -XtAc \"
+        SELECT schemaname||'.'||sequencename
+          ||'|pct='||round(last_value::numeric/max_value*100,1)
+        FROM pg_sequences
+        WHERE last_value IS NOT NULL AND increment_by > 0
+        ORDER BY last_value::numeric/max_value DESC
+        LIMIT 5
+      \"
+    " 2>/dev/null || echo "pg-not-accessible"
+  register: _pg_sequences
+  changed_when: false
+  ignore_errors: true
+
+# PG-17: yetim prepared transaction (2PC) — kilit + wraparound tutar
+- name: Yetim prepared transaction'lar (2PC)
+  ansible.builtin.shell: |
+    su - postgres -c "
+      psql -XtAc \"
+        SELECT gid||'|owner='||owner
+          ||'|age='||date_trunc('second', now()-prepared)
+        FROM pg_prepared_xacts
+        ORDER BY prepared
+        LIMIT 5
+      \"
+    " 2>/dev/null || echo "pg-not-accessible"
+  register: _pg_prepared
+  changed_when: false
+  ignore_errors: true

@@ -1,0 +1,184 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  Ağ Güvenliği — Firewalld Hız Sınırlama
+#
+#  1. SSH brute-force koruması: dakikada N bağlantı (rich rule; 'ssh'
+#     servisi zondan çıkarılır, yoksa kural ölüdür — bkz. aşağısı)
+#  2. Yeni servisler eklenmez — yalnızca mevcut firewall üstüne
+#     hız sınırlama kuralları eklenir.
+#
+#  NOT: Temel firewall kuralları (portlar, zoneler) common/haproxy
+#  rolleri tarafından yönetilir. Bu dosya yalnızca RATE LIMITING ekler.
+# =====================================================================
+
+- name: firewalld servis durumu
+  ansible.builtin.service_facts:
+
+- name: firewalld çalışıyor mu?
+  ansible.builtin.set_fact:
+    _firewalld_active: "{{ ansible_facts.services.get('firewalld.service', {}).get('state', '') == 'running' }}"
+
+# ── SSH hız sınırlama ─────────────────────────────────────────────────
+# Rich rule: 60 saniyede {{ sec_ssh_rate_limit_per_minute }} bağlantıdan fazlası düşürülür
+# Bu kural yeni bağlantıları sınırlar (mevcut bağlantıları kesmez).
+#
+# ÖLÜ KURAL DÜZELTMESİ: public zonunun varsayılan
+# 'ssh' SERVİSİ nft zincirinde limitli rich rule'dan ÖNCE `tcp dport 22
+# accept` üretir; ilk kural her bağlantıyı kabul ettiği için limit hiç
+# devreye girmiyordu (nft: filter_IN_public_allow satır 3 accept, limit
+# satır 11-12). Sınır etkinse 'ssh' servisi zondan çıkarılır — SSH erişimi
+# artık YALNIZ limitli rich rule'dan geçer.
+#
+# SIRA KİLİTLENMEYİ ÖNLER: önce rich rule'lar eklenir (immediate), SONRA
+# servis kaldırılır; arada 22/tcp hiçbir an kapanmaz.
+#
+# SINIR KÜRESELDİR, kaynak başına DEĞİL: dakikadaki bütçe (nft varsayılan
+# burst 5; firewalld rich rule burst'ü ayarlatmaz) tüm istemcilerce
+# paylaşılır. Ağdaki bir tarayıcı bütçeyi tüketip yöneticileri ve AWX'i
+# yeni bağlantıdan kesebilir. Bu yüzden yönetim kaynakları
+# (sec_ssh_rate_limit_exempt_sources) limitten ÖNCE gelen priority=-1
+# kuralıyla muaftır. Kaynak başına engelleme için fail2ban.
+#
+# SIRA HER İKİ DALDA DA 22/tcp'Yİ AÇIK TUTAR:
+#   etkin  : kurallar eklenir → sonra 'ssh' servisi kaldırılır
+#   devre dışı: 'ssh' servisi eklenir → sonra kurallar kaldırılır
+
+- name: SSH yönetim kaynakları hız sınırından muaf
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule priority="-1" family="ipv4"
+      source address="{{ item }}"
+      service name="ssh" accept
+    zone: public
+    permanent: true
+    state: enabled
+    immediate: true
+  loop: "{{ sec_ssh_rate_limit_exempt_sources }}"
+  when:
+    - _firewalld_active
+    - sec_ssh_rate_limit_enabled
+
+- name: SSH hız sınırlama rich rule
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule family="{{ item }}"
+      service name="ssh"
+      limit value="{{ sec_ssh_rate_limit_per_minute }}/m"
+      accept
+    zone: public
+    permanent: true
+    state: enabled
+    immediate: true
+  loop: [ipv4, ipv6]
+  when:
+    - _firewalld_active
+    - sec_ssh_rate_limit_enabled
+
+- name: SSH servisi zonda — sınır etkinse kaldır, değilse ekle
+  ansible.posix.firewalld:
+    service: ssh
+    zone: public
+    permanent: true
+    state: "{{ 'disabled' if sec_ssh_rate_limit_enabled else 'enabled' }}"
+    immediate: true
+  when: _firewalld_active
+
+- name: SSH hız sınırı devre dışı — kuralları kaldır (servis eklendikten SONRA)
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule family="{{ item }}"
+      service name="ssh"
+      limit value="{{ sec_ssh_rate_limit_per_minute }}/m"
+      accept
+    zone: public
+    permanent: true
+    state: disabled
+    immediate: true
+  loop: [ipv4, ipv6]
+  when:
+    - _firewalld_active
+    - not sec_ssh_rate_limit_enabled
+
+- name: SSH hız sınırı gerçekten etkili mi? (ölü kural denetimi)
+  ansible.builtin.command: firewall-cmd --zone=public --list-services
+  register: _fw_ssh_servis
+  changed_when: false
+  check_mode: false   # salt okur
+  when:
+    - _firewalld_active
+    - sec_ssh_rate_limit_enabled
+
+- name: SSH servisi limit kuralını baypas etmiyor
+  ansible.builtin.assert:
+    that: "'ssh' not in _fw_ssh_servis.stdout.split()"
+    fail_msg: >-
+      public zonunda 'ssh' servisi açık: limitli rich rule'dan önce kabul
+      ettiği için SSH hız sınırı ÖLÜ kuraldır. Başka bir rol/araç servisi
+      geri eklemiş olmalı.
+    quiet: true
+  when:
+    - _firewalld_active
+    - sec_ssh_rate_limit_enabled
+    - not ansible_check_mode
+
+# ── Geçersiz paket engeli — KALDIRILDI ──────────────────
+# Eski görev /etc/nftables.d/10-drop-invalid.nft yazıyordu ama bu dosya
+# HİÇBİR ZAMAN yüklenmiyordu: RHEL 9'da firewalld aktifken nftables.service
+# kullanılmaz ve /etc/sysconfig/nftables.conf bu dizini include etmez —
+# koruma yalnız kağıt üstündeydi ("nftables yoksa devam" debug'ı da ölü
+# koddu; copy modülü nftables'tan bağımsız hep başarılıydı). Yanlış güven
+# yaratmamak için görev kaldırıldı, bayat dosya temizleniyor. İleride
+# gerçekten istenirse firewalld policy/rich-rule ile eklenmeli.
+- name: Bayat nftables drop-invalid dosyasını temizle
+  ansible.builtin.file:
+    path: /etc/nftables.d/10-drop-invalid.nft
+    state: absent
+
+# ── ICMP hız sınırlama (ping flood koruması) ─────────────────────────
+# Sysctl seviyesinde zaten icmp_echo_ignore_broadcasts=1 ayarlı.
+# Ekstra: bireysel ICMP isteklerini sınırla (ping flood).
+
+- name: ICMP ping flood koruması — firewalld rich rule
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule protocol value="icmp"
+      limit value="10/s"
+      accept
+    zone: public
+    permanent: true
+    state: enabled
+    immediate: true
+  when: _firewalld_active
+  failed_when: false  # Bazı firewalld versiyonları protocol rule desteklemez
+
+# ── Port tarama engeli (port knock sinyali) ─────────────────────────
+# SYN paketlerini hızlandırma (nmap vb. taramalar için gecikme)
+# Bu sysctl ile yapılır (tcp_synack_retries azaltıldı = hızlı ret).
+# Firewalld seviyesinde ek koruma: yalnızca izin verilen portlar açık.
+
+- name: Mevcut firewall kurallarını doğrula
+  ansible.builtin.command: firewall-cmd --list-all
+  register: _fw_list
+  changed_when: false
+  when: _firewalld_active
+
+- name: Firewall kural özetini göster
+  ansible.builtin.debug:
+    msg: "{{ _fw_list.stdout_lines }}"
+  when: _firewalld_active
+
+# ── Kullanılmayan public servisleri (TÜM düğümler) ───────────────────
+# Eskiden cockpit yalnız patroni düğümlerinde (common rolü) kaldırılıyordu;
+# yük dengeleyici ve yedek sunucusunda 9090/tcp public zonda açık kalmıştı.
+# Kaldırma tüm düğümlere güvenlik rolünden uygulanır.
+- name: Public zonu — kullanılmayan servisleri kaldır (tüm düğümler)
+  ansible.posix.firewalld:
+    zone: public
+    service: "{{ item }}"
+    permanent: true
+    immediate: true
+    state: disabled
+  loop: "{{ sec_fw_public_remove_services }}"
+  when: _firewalld_active

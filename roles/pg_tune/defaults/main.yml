@@ -1,0 +1,53 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  pg_tune rol varsayılanları
+#  group_vars/all/vars.yml içindeki pg_os_* değişkenleri ile ezilir.
+# =====================================================================
+
+# Hangi işlemler etkin?
+pg_tune_sysctl: true
+pg_tune_thp: true
+pg_tune_io_scheduler: true
+pg_tune_limits: true
+pg_tune_lz4: true          # lz4 paketini kur (wal_compression=lz4 için)
+
+# Sysctl dosyası
+pg_sysctl_file: /etc/sysctl.d/90-postgresql.conf
+# Huge pages AYRI dosyada tutulur (idempotency için):
+# 90-postgresql.conf her koşuda şablondan yeniden yazılır; nr_hugepages
+# aynı dosyaya yazılınca şablon↔sysctl ping-pong "changed" üretiyordu.
+pg_sysctl_hugepages_file: /etc/sysctl.d/91-postgresql-hugepages.conf
+
+# PAM limits dosyası
+pg_limits_file: /etc/security/limits.d/20-postgresql.conf
+
+# I/O Scheduler — veri ve WAL diskleri için
+# mq-deadline : virtio-blk/SATA SSD için önerilen
+# none        : NVMe için (kendi scheduler'ı var)
+pg_io_scheduler: "{{ pg_os_io_scheduler | default('mq-deadline') }}"
+pg_io_readahead_kb: "{{ pg_os_readahead_kb | default(128) }}"
+
+# THP (Transparent Huge Pages) — PG önerisi: never (explicit HugeTLB
+# THP'den bağımsızdır; never huge_pages=try/on'u BOZMAZ)
+# never   : PG sunucusu için kanonik öneri (varsayılan)
+# madvise : khugepaged devrede kalır; madvise'lı kütüphaneler THP üretebilir
+pg_thp_mode: "{{ pg_os_thp_mode | default('never') }}"
+
+# Huge pages — 0 = shared_buffers'dan otomatik hesapla
+# (pg_nr_hugepages kaldırıldı: hiçbir yerde kullanılmayan ölü
+#  değişkendi — gerçek akış pg_os_nr_hugepages üzerinden.)
+
+# RAM'e göre kademeli watermark_scale_factor (vars.yml'deki tablodan).
+# ansible_memtotal_mb gerektirir (pg_tune play'i gather_facts: true).
+pg_os_watermark_scale_factor: >-
+  {%- set ns = namespace(deger=pg_os_watermark_ust_kademe | default(200)) -%}
+  {%- set ns2 = namespace(bulundu=false) -%}
+  {%- for k in (pg_os_watermark_kademeler | default([])) -%}
+  {%-   if (not ns2.bulundu) and ((ansible_memtotal_mb | default(0) | int) <= (k.ust_mb | int)) -%}
+  {%-     set ns.deger = k.deger -%}
+  {%-     set ns2.bulundu = true -%}
+  {%-   endif -%}
+  {%- endfor -%}
+  {{ ns.deger }}

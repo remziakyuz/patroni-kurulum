@@ -1,0 +1,205 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  self_fencing — görevler
+#  Akış: [A] donanım watchdog katmanı (anahtarlı, çift yönlü yakınsama:
+#            udev kararlı isim → varlık doğrulama → systemd drop-in;
+#            kapalıysa drop-in + udev kuralı KALDIRILIR)
+#        [B] panic sysctl (her durumda) → handler flush
+#        [C] CANLI doğrulama (assert — kapalı yönde de doğrulanır)
+#  Platform matrisi: docs/tr/ADMIN-HANDBOOK.md §7.9c
+# =====================================================================
+
+- name: Self-fencing devre dışı — bilgi
+  ansible.builtin.debug:
+    msg: "self_fencing_enabled=false — node self-fencing atlandı (mevcut durum korunur)"
+  when: not self_fencing_enabled | bool
+
+- name: Node self-fencing yapılandırması
+  when: self_fencing_enabled | bool
+  block:
+
+    # --- A) Donanım watchdog katmanı (PID1) -----------------------------
+    - name: Donanım watchdog cihaz yolunu belirle
+      ansible.builtin.set_fact:
+        _sf_dev: >-
+          {{ (self_fencing_hw_device_path | length > 0)
+             | ternary(self_fencing_hw_device_path,
+                       '/dev/' ~ self_fencing_hw_symlink) }}
+        _sf_identity_mode: "{{ self_fencing_hw_device_path | length == 0 }}"
+      when: self_fencing_hw_watchdog_enabled | bool
+
+    #  Cihaz numarası (watchdog0/1) modül yükleme sırasına bağlıdır;
+    #  softdog/iTCO sırası boot'tan boot'a garanti edilmez. Sembolik link
+    #  sürücü kimliğine bağlanır → systemd her boot'ta doğru cihazı açar.
+    - name: udev kuralı — donanım watchdog sembolik linki
+      ansible.builtin.copy:
+        dest: /etc/udev/rules.d/61-watchdog-hw.rules
+        content: |
+          # Node self-fencing — ansible self_fencing rolü yönetir, elle düzenlemeyin.
+          # Donanım watchdog'u (identity={{ self_fencing_hw_identity }}) cihaz numarasından
+          # bağımsız kararlı isim alır; systemd WatchdogDevice bu linki kullanır.
+          # Patroni'nin softdog'u (/dev/watchdog) bu kuraldan ETKİLENMEZ.
+          SUBSYSTEM=="watchdog", ATTR{identity}=="{{ self_fencing_hw_identity }}", SYMLINK+="{{ self_fencing_hw_symlink }}"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: reload udev watchdog
+      when:
+        - self_fencing_hw_watchdog_enabled | bool
+        - _sf_identity_mode | bool
+
+    #  Çift yönlü yakınsama: katman kapalıysa ya da doğrudan cihaz yolu
+    #  kipindeyse identity udev kuralı kaldırılır (bayat link kalmasın).
+    - name: udev kuralını kaldır (katman kapalı / doğrudan yol kipi)
+      ansible.builtin.file:
+        path: /etc/udev/rules.d/61-watchdog-hw.rules
+        state: absent
+      notify: reload udev watchdog
+      when: not (self_fencing_hw_watchdog_enabled | bool
+                 and _sf_identity_mode | default(false) | bool)
+
+    #  Sembolik linkin stat doğrulamasından ÖNCE oluşması/kalkması gerekir —
+    #  udev handler'ı burada bilerek erken çalıştırılır.
+    - name: udev handler'ını uygula (doğrulamadan önce)
+      ansible.builtin.meta: flush_handlers
+
+    - name: Donanım watchdog cihazını sorgula
+      ansible.builtin.stat:
+        path: "{{ _sf_dev }}"
+      register: _sf_hw
+      when: self_fencing_hw_watchdog_enabled | bool
+
+    #  Sessiz atlama YOK: cihaz yoksa özellik sessizce eksik kalır ve
+    #  "korunuyor" sanılır — bilerek açık hata verilir. Donanım watchdog'u
+    #  olmayan platformda self_fencing_hw_watchdog_enabled=false kullanın
+    #  (panic sysctl katmanı yine kurulur) — bkz. ADMIN-HANDBOOK §7.9c.
+    - name: Donanım watchdog varlığını doğrula
+      ansible.builtin.assert:
+        that: _sf_hw.stat.exists
+        fail_msg: >-
+          {{ _sf_dev }} yok. Identity kipinde kontrol: 'grep .
+          /sys/class/watchdog/*/identity' çıktısına göre
+          self_fencing_hw_identity ayarlayın (aranan:
+          {{ self_fencing_hw_identity }}); doğrudan yol kipinde
+          self_fencing_hw_device_path ve sürücünün yüklü olduğunu kontrol
+          edin. Donanım watchdog'u hiç olmayan platformda
+          self_fencing_hw_watchdog_enabled=false kullanın — panic sysctl
+          katmanı yine kurulur (ADMIN-HANDBOOK §7.9c).
+        success_msg: "{{ _sf_dev }} hazır"
+      when: self_fencing_hw_watchdog_enabled | bool
+
+    - name: systemd system.conf.d dizini
+      ansible.builtin.file:
+        path: /etc/systemd/system.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: self_fencing_hw_watchdog_enabled | bool
+
+    - name: systemd watchdog drop-in
+      ansible.builtin.template:
+        src: system-watchdog.conf.j2
+        dest: /etc/systemd/system.conf.d/90-self-fencing-watchdog.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: systemd daemon-reexec
+      when: self_fencing_hw_watchdog_enabled | bool
+
+    #  Çift yönlü yakınsama: katman kapatıldıysa drop-in kaldırılır ve
+    #  daemon-reexec ile PID1 watchdog'u fiilen devre dışı kalır.
+    - name: systemd watchdog drop-in'ini kaldır (katman kapalı)
+      ansible.builtin.file:
+        path: /etc/systemd/system.conf.d/90-self-fencing-watchdog.conf
+        state: absent
+      notify: systemd daemon-reexec
+      when: not self_fencing_hw_watchdog_enabled | bool
+
+    - name: Donanım watchdog katmanı kapalı — bilgi
+      ansible.builtin.debug:
+        msg: >-
+          self_fencing_hw_watchdog_enabled=false — PID1 donanım watchdog'u
+          KURULMADI/kaldırıldı; yalnızca panic sysctl katmanı etkin.
+          Tam-donma vakası için hipervizör/BMC telafisi önerilir:
+          VMware'de vSphere HA VM Monitoring, fizikselde BMC/iLO ASR
+          (ADMIN-HANDBOOK §7.9c).
+      when: not self_fencing_hw_watchdog_enabled | bool
+
+    # --- B) Panic sysctl'leri (her durumda) -----------------------------
+    - name: Self-fencing sysctl ayarları
+      ansible.builtin.template:
+        src: sysctl-self-fencing.conf.j2
+        dest: /etc/sysctl.d/92-self-fencing.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: apply sysctl
+
+    - name: Bekleyen handler'ları uygula (doğrulamadan önce)
+      ansible.builtin.meta: flush_handlers
+
+    # --- C) Canlı doğrulama ---------------------------------------------
+    - name: PID1 watchdog durumunu oku
+      ansible.builtin.command: systemctl show -p RuntimeWatchdogUSec
+      register: _sf_pid1
+      changed_when: false
+      check_mode: false   # salt okunur yoklama (--check'te boş kalıp assert'i düşürürdü)
+
+    #  sysfs 'state' yalnızca watchdog-core sürücülerinde vardır —
+    #  doğrudan-yol kipi (ör. ipmi_watchdog) bu kontrolü atlar.
+    - name: Donanım watchdog cihaz durumunu oku (aktif mi)
+      ansible.builtin.shell: |
+        set -e
+        dev=$(readlink -f "{{ _sf_dev }}")
+        cat "/sys/class/watchdog/$(basename "$dev")/state"
+      register: _sf_state
+      changed_when: false
+      check_mode: false   # salt okunur yoklama
+      when:
+        - self_fencing_hw_watchdog_enabled | bool
+        - _sf_identity_mode | bool
+
+    - name: Etkin sysctl değerlerini oku
+      ansible.builtin.command: "sysctl -n {{ self_fencing_sysctl.keys() | join(' ') }}"
+      register: _sf_sysctl
+      changed_when: false
+      check_mode: false   # salt okunur yoklama
+
+    - name: Donanım watchdog katmanı canlı doğrulama (açık yön)
+      ansible.builtin.assert:
+        that:
+          - "'RuntimeWatchdogUSec=0' not in _sf_pid1.stdout"
+          - "'RuntimeWatchdogUSec=off' not in _sf_pid1.stdout"
+          - not (_sf_identity_mode | bool) or (_sf_state.stdout | trim == 'active')
+        fail_msg: >-
+          Donanım watchdog doğrulaması BAŞARISIZ — PID1: {{ _sf_pid1.stdout }}
+          | cihaz: {{ _sf_state.stdout | default('(doğrudan yol kipi)') | trim }}
+        success_msg: >-
+          Donanım watchdog etkin — PID1 {{ _sf_pid1.stdout }} /
+          {{ _sf_dev }} {{ _sf_state.stdout | default('(doğrudan yol kipi)') | trim }}
+      when: self_fencing_hw_watchdog_enabled | bool
+
+    - name: Donanım watchdog katmanı canlı doğrulama (kapalı yön)
+      ansible.builtin.assert:
+        that:
+          - "'RuntimeWatchdogUSec=0' in _sf_pid1.stdout
+             or 'RuntimeWatchdogUSec=off' in _sf_pid1.stdout"
+        fail_msg: >-
+          Katman kapalı olmasına rağmen PID1 watchdog'u hâlâ etkin:
+          {{ _sf_pid1.stdout }} — drop-in kaldırma/daemon-reexec başarısız.
+        success_msg: "PID1 watchdog'u kapalı (beklenen) — {{ _sf_pid1.stdout }}"
+      when: not self_fencing_hw_watchdog_enabled | bool
+
+    - name: Panic sysctl canlı doğrulama
+      ansible.builtin.assert:
+        that:
+          - _sf_sysctl.stdout_lines | map('trim') | list ==
+            self_fencing_sysctl.values() | map('string') | list
+        fail_msg: >-
+          Panic sysctl doğrulaması BAŞARISIZ — etkin:
+          {{ _sf_sysctl.stdout_lines | join(', ') }}
+          (beklenen: {{ self_fencing_sysctl }})
+        success_msg: "Panic sysctl'leri uygulandı — {{ _sf_sysctl.stdout_lines | join(' ') }}"

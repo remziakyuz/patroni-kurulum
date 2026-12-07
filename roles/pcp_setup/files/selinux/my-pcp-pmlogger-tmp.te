@@ -1,0 +1,11 @@
+module my-pcp-pmlogger-tmp 1.0;
+
+require {
+    type pcp_pmlogger_t;
+    type tmp_t;
+    class file { open read write create unlink getattr };
+    class dir  { add_name remove_name search read write getattr create };
+}
+
+allow pcp_pmlogger_t tmp_t:file { open read write create unlink getattr };
+allow pcp_pmlogger_t tmp_t:dir  { add_name remove_name search read write getattr create };

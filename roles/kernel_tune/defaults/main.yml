@@ -1,0 +1,30 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  kernel_tune — çekirdek düzeyi kurum kararları  (v1.0)
+#  Tüm RHEL 9 sistemlerinde uygulanır (patroni + haproxy + backup).
+# =====================================================================
+
+# ── MGLRU (Multi-Gen LRU) — KAPALI ──────────────────────────────────
+# RHEL 9.4+ ile geri kazanım algoritması olarak MGLRU etkin gelir.
+# RHEL 9.6+ çekirdeklerinde 'lru_gen_rotate_memcg' / 'shrink_many'
+# yolunda kswapd SOFT LOCKUP'ları raporlanmıştır; Red Hat'in doğrulanmış
+# çözümü MGLRU'yu kapatmaktır (RH-7113642, RH-7077348; kalıcı düzeltme
+# RHEL-9.8.z / JIRA RHEL-48607). Yöntem: KB 7079541.
+# Üretimde görülen lockup yığınları bu ailedendi
+# (POSTGRESQL-MEMORY-GUIDE §3.3).
+kernel_tune_mglru_devre_disi: true
+kernel_tune_mglru_birim: disable-mglru.service
+kernel_tune_mglru_sysfs: /sys/kernel/mm/lru_gen/enabled
+
+# ── PSI (Pressure Stall Information) — AÇIK ─────────────────────────
+# RHEL 8.1+ destekler ama VARSAYILAN KAPALIDIR; açmak için çekirdek
+# komut satırına psi=1 eklenir ve REBOOT gerekir (KB 5211481).
+# Açıldığında /proc/pressure/{cpu,memory,io} oluşur — CPU/bellek/IO
+# baskısının doğrudan ölçümü; bellek olaylarının kök neden analizinde
+# kswapd/direct reclaim sayaçlarını tamamlar.
+# Bu rol REBOOT ETMEZ: parametreyi yazar, gerekliliği işaretler;
+# yeniden başlatma 03-security'nin koşullu reboot aşamasında yapılır.
+kernel_tune_psi_etkin: true
+kernel_tune_psi_marker: /run/patroni-kurulum-psi-reboot-gerekli

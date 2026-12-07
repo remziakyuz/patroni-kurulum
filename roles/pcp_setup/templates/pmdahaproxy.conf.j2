@@ -1,0 +1,7 @@
+# Ansible yönetimli (pcp_setup) — /etc/pcp/haproxy/haproxy.conf
+# pmdahaproxy.python read_config(): PCP_PMDAS_DIR/haproxy/haproxy.conf
+# (paketin bu dosyaya sembolik bağı) ve YALNIZ [pmda] bölümünü okur.
+# Soket: haproxy rolünün açtığı salt okunur 'level user' izleme soketi.
+[pmda]
+user   = {{ pcp_haproxy_user }}
+socket = {{ pcp_haproxy_socket }}

@@ -1,0 +1,321 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  AIDE dosya bütünlüğü izleme — VARSAYILAN AÇIK
+#
+#  - İlk koşuda veritabanı başlatılır (aide --init, birkaç dakika sürebilir)
+#  - Günlük systemd timer'ı kontrol koşusu yapar; yalnız FARK bulununca
+#    journal'a yazar (log hijyeni kuralı — normal durum sessizdir)
+#  - Meşru değişiklik sonrası taban çizgisi güncelleme OTOMATİK: kurulum
+#    sonu (13-stack-manifest) ve yama sonu (19-kontrollu-yama) —
+#    playbooks/tasks/aide-taban-guncelle.yml. Elle (ADMIN-HANDBOOK 14.5):
+#      aide --update && mv /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz
+# =====================================================================
+
+# Ansible'ın başlattığı tam tarama aynı anda yalnız
+# BİR sunucuda koşar. Eski ayar değişkeni kaldırıldı; envanterde 1'den farklı verilmişse
+# sessizce yok sayılmaz, koşu durur.
+- name: AIDE eşzamanlılık kilidi (aynı anda tek sunucu)
+  ansible.builtin.assert:
+    that: (sec_aide_esanli | default(1) | int) == 1
+    fail_msg: >-
+      sec_aide_esanli={{ sec_aide_esanli | default('') }}: AIDE taraması aynı anda yalnız
+      bir sunucuda koşar. Değişkeni envanterden kaldırın.
+    quiet: true
+  when: sec_aide_enabled | bool
+
+- name: AIDE paketi kur
+  ansible.builtin.dnf:
+    name: aide
+    state: present
+  when: sec_aide_enabled | bool
+
+# Kapsam dışı dizinler — /etc/aide.conf sonuna yönetilen blok (AIDE'de
+# '!' ile başlayan satır o yolu ve altını hariç tutar). Blok değişirse taban
+# FARK KAYDI TUTULARAK güncellenir (önceden `aide --init`
+# ile baştan kuruluyordu; son tabandan beri incelenmemiş her değişiklik kayıt
+# bırakmadan aklanıyordu).
+- name: AIDE kapsam dışı dizinler (veri dizinleri — yanlış alarm önlemi)
+  ansible.builtin.blockinfile:
+    path: /etc/aide.conf
+    marker: "# {mark} patroni-kurulum — kapsam dışı veri dizinleri"
+    block: |
+      {% for d in sec_aide_haric_tut %}
+      !{{ d }}
+      {% endfor %}
+  register: _aide_haric
+  when: sec_aide_enabled | bool
+
+# Eskiden fark sürdükçe aynı 50-70 satır her gece yeniden
+# yazılıyordu (günlük hijyeni kuralı). Betik farkın özetini saklar; ertesi
+# gece fark AYNIYSA tek satır yazar. Birim yine "failed" kalır (alarm izi):
+# fark incelenip taban güncellenene dek (aide-taban-guncelle) kırmızıdır.
+#
+# ONAYLI DEĞİŞİKLİK İŞARETİ. Sistemi değiştiren playbook'lar
+# başta ve sonda koşu aralığını /var/lib/aide/onayli-degisiklik dosyasına yazar
+# (playbooks/ortak/aide-onay-baslangic.yml + aide-onay-isareti.yml). İşaret varsa
+# betik --check yerine --update koşar (aynı tam okuma, EK TARAMA YOK; yalnız yeni
+# veritabanı yazılır, lab'da ~6 MB) ve yeni tabanı YALNIZ şu koşullarda kabul eder:
+#   1. önceki geceden çözülmemiş fark yok (son-fark.ozet yok),
+#   2. değişen her yol aide_taban_beklenen_yollar içinde,
+#   3. var olan her değişen DOSYANIN ctime'ı bir koşunun [başlangıç-10 sn, bitiş]
+#      aralığında; stat okunamazsa red (dizinler atlanır: içindeki dosya zaten
+#      denetlenir; silinen dosyanın zamanı bilinemez, beklenen yoldaysa kabul).
+# Kabulde tam fark listesi 0600 kayıtta kalır (gece-kabul-<zaman>.log, en yeni 30),
+# journal'a tek satır düşer, birim başarılı biter. Koşul tutmazsa taban
+# güncellenmez, fark ve gerekçe raporlanır, işaret durur (inceleme sonrası
+# 23-aide-taban-guncelle koşulur; o işareti ve özeti siler).
+# İlk tasarımda işaret yalnız bitiş zamanı taşıyordu ve son
+# tabandan beri olan her değişikliği (alarm vermiş elle değişiklik dahil) aklıyordu.
+# Önceden: 13 ve 19 dışındaki her koşu (03 --tags, 04, bekçi ayarı) ertesi
+# gece kalıcı kırmızı alarm üretiyordu; 23'ün elle koşulması unutuluyordu.
+#
+# YÜK: aide --check / --update kapsamdaki tüm dosyaları okur ve özetler; lab
+# ölçümü sunucu başına 33-38 sn (Nice=19, IO idle; çoğunluğu CPU: 32-34 sn).
+# Canlıda süre ve ortak depolamaya etkisi ÖLÇÜLMEDİ (etkisi bilinmiyor).
+# Gece zamanlaması bilerek bugünkü düzende kalır:
+# sunucuya özgü sabit kaydırma, 01:00 + [0..299] dk (aşağıda).
+- name: AIDE kontrol betiği (onaylı değişikliği tabana alır, tekrarlayan farkı tek satıra indirir)
+  ansible.builtin.copy:
+    dest: /usr/local/sbin/aide-kontrol.sh
+    owner: root
+    group: root
+    mode: "0750"
+    content: |
+      #!/bin/sh
+      # ansible tarafından yönetilir (security rolü, aide.yml) - elle düzenlemeyin
+      # Çıkış: 0 fark yok ya da onaylı değişiklik tabana alındı;
+      #        1 fark var ya da kontrol yapılamadı (birim failed = alarm izi)
+      D=/var/lib/aide
+      OZET=$D/son-fark.ozet
+      ISARET=$D/onayli-degisiklik
+      BEKLENEN='^({{ aide_taban_beklenen_yollar | map('regex_escape') | join('|') }})(/|$)'
+      YOL_DESENI='^[fdlbcps][^:]{3,}: /'
+      RED=""
+      # Tarama sürerken yazılan yeni işaret korunur: işlenen işaret ayrı adla alınır.
+      [ -s "$ISARET" ] && mv -f "$ISARET" "$ISARET.isleniyor"
+      if [ -s "$ISARET.isleniyor" ]; then
+        I=$ISARET.isleniyor
+        KAYNAK=$(tail -n 1 "$I" | cut -d' ' -f3)
+        # Geçerli aralıklar: "<baslangic> <bitis>" (ikisi de sayı); eski/bozuk satır yok sayılır.
+        # Başlangıç denetleyici saatidir: 10 sn saat payı (chrony ile eşit saat varsayılır; pay
+        # büyüdükçe koşudan hemen önce elle yapılan değişiklik de aklanır).
+        ARALIK=$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {print $1 - 10, $2}' "$I")
+        K=$D/gece-kabul-$(date +%Y%m%d-%H%M%S).log
+        ( umask 077; aide --update > "$K" 2>&1 ); rc=$?
+        out=$(cat "$K")
+        if [ "$rc" -eq 0 ]; then
+          rm -f "$K" "$D/aide.db.new.gz" "$I" "$OZET"; exit 0
+        fi
+        if [ "$rc" -lt 14 ]; then
+          SATIRLAR=$(grep -E "$YOL_DESENI" "$K")
+          N=$(printf '%s\n' "$SATIRLAR" | grep -c /)
+          BEKLENMEYEN=$(printf '%s\n' "$SATIRLAR" | sed -E 's/^[^:]*: //' | grep / | grep -vE "$BEKLENEN")
+          # Aralık dışı: var olan (silinmemiş) her dosyanın ctime'ı bir koşunun aralığında olmalı.
+          # stat okunamazsa (kodlanmış ad, yarış) RED sayılır. Dizinler atlanır (içindeki dosya
+          # denetlenir). Silinen dosyanın zamanı bilinemez: beklenen yoldaysa kabul edilir.
+          DISI=$(printf '%s\n' "$SATIRLAR" | grep / | while IFS= read -r s; do
+              bas=${s%%: *}; y=${s#*: }
+              case "$bas" in [fdlbcps]-----*) continue ;; esac
+              [ -d "$y" ] && continue
+              c=$(stat -c %Z -- "$y" 2>/dev/null) || { printf '%s\n' "$y"; continue; }
+              printf '%s\n' "$ARALIK" | awk -v c="$c" 'NF == 2 && c >= $1 && c <= $2 {f = 1} END {exit !f}' \
+                || printf '%s\n' "$y"
+            done)
+          if [ -s "$OZET" ]; then
+            RED="onay isareti var ($KAYNAK) ama onceki geceden cozulmemis fark oldugu icin kendiliginden kabul edilmedi"
+          elif [ -z "$BEKLENMEYEN" ] && [ -z "$DISI" ]; then
+            if mv -f "$D/aide.db.new.gz" "$D/aide.db.gz"; then
+              rm -f "$I" "$OZET"
+              # gece kabul kayıtları birikmesin: en yeni 30 kalır (23/13/19 kayıtlarına dokunulmaz)
+              ls -1t "$D"/gece-kabul-*.log 2>/dev/null | tail -n +31 | xargs -r rm -f --
+              logger -p auth.notice -t aide-check "onayli degisiklik tabana alindi: $N kayit (isaret: $KAYNAK) - fark listesi $K"
+              exit 0
+            fi
+            RED="onay isareti var ($KAYNAK) ama yeni veritabani yerine konamadi"
+          else
+            NB=$(printf '%s\n' "$BEKLENMEYEN" | grep -c /)
+            ND=$(printf '%s\n' "$DISI" | grep -c /)
+            RED="onay isareti var ($KAYNAK) ama taban GUNCELLENMEDI: beklenmeyen yol $NB, playbook araligi disinda degisen $ND"
+          fi
+        fi
+        rm -f "$K" "$D/aide.db.new.gz"
+        # İşaret geri konur (yeni gelen satırlarla birleşir); 23 ile taban güncellenince silinir.
+        { cat "$I"; cat "$ISARET" 2>/dev/null || :; } > "$I.birlesik" && mv -f "$I.birlesik" "$ISARET"
+        rm -f "$I"
+      else
+        out=$(aide --check 2>&1); rc=$?
+      fi
+      [ "$rc" -eq 0 ] && { rm -f "$OZET"; exit 0; }
+      # rc >= 14: AIDE'nin kendi hatası (yapılandırma, veritabanı) - fark DEĞİL; her gece tam yazılır
+      if [ "$rc" -ge 14 ]; then
+        printf '%s\n' "$out" | tail -n 20 | logger -p auth.err -t aide-check
+        logger -p auth.err -t aide-check "HATA: aide rc=$rc (kontrol YAPILAMADI - fark degil)"
+        rm -f "$OZET"; exit 1
+      fi
+      # Özet, AYRINTI bölümünü de kapsar: aynı dosya yeniden değişirse içerik
+      # özetleri değişir ve tam çıktı yeniden yazılır. Zaman satırları ve veritabanı
+      # öznitelikleri bölümü atılır (--update o bölümde her koşuda değişen
+      # aide.db.new.gz özetini basar; atılmazsa aynı fark her gece tam yazılırdı).
+      oz=$(printf '%s\n' "$out" | sed '/^The attributes of the (uncompressed) database/,$d' | grep -vE '^(Start|End) timestamp|run time|^New AIDE database' | sha256sum | cut -c1-16)
+      n=$(printf '%s\n' "$out" | grep -cE "$YOL_DESENI")
+      if [ "$oz" = "$(cat "$OZET" 2>/dev/null)" ]; then
+        logger -p auth.warning -t aide-check "fark SURUYOR: onceki kontrolle ayni $n kayit (ozet $oz)${RED:+; $RED}. Inceleyin; mesruysa tabani guncelleyin"
+      else
+        [ -n "$RED" ] && logger -p auth.warning -t aide-check "$RED; fark asagida"
+        printf '%s\n' "$out" | logger -p auth.warning -t aide-check
+        echo "$oz" > "$OZET"
+      fi
+      exit 1
+  register: _aide_betik
+  when: sec_aide_enabled | bool
+
+- name: AIDE günlük kontrol servisi
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/aidecheck.service
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=AIDE dosya butunlugu kontrolu (yalniz fark bulununca loglar)
+      [Service]
+      Type=oneshot
+      Nice=19
+      IOSchedulingClass=idle
+      # Fark yoksa exit 0 sessiz; fark varsa çıktı journal'a 'aide-check'
+      # etiketiyle yazılır ve servis 'failed' görünür (alarm izi). Aynı fark
+      # ertesi gece tek satırdır (aide-kontrol.sh).
+      ExecStart=/usr/local/sbin/aide-kontrol.sh
+  register: _aide_svc
+  when: sec_aide_enabled | bool
+
+# IOSchedulingClass=idle her hedefte etkili DEĞİLDİR (karışık sürüm kuralı:
+# özellik hedefte denetlenir). Etkili: bfq; mq-deadline yalnız çekirdek 5.14 ve sonrasında.
+# Etkisiz: none ve kyber (IO önceliğine bakmaz). mq-deadline + eski çekirdek (RHEL 8): bilinmiyor.
+# Aşağıdaki görev yalnız /sys okur (yük yok) ve etkisiz/bilinmeyen diski UYARI olarak yazar; koşuyu
+# durdurmaz. Etkisiz olduğu sunucuda taramanın IO'su normal öncelikle koşar: tek koruma Nice=19
+# (CPU) ve sunucuya özgü saat kaydırmasıdır. "Etkili" olsa da koruma yalnız VM içi kuyruk içindir;
+# paylaşılan depolamayı korumaz. Uyarı sunucu başına tek satırdır; koşu çıktısında aranır
+# ("UYARI (AIDE-IO)"), dalga büyütme şartını kod ZORLAMAZ. Lab (RHEL 9.8, 5.14, 12 sunucu): hepsi mq-deadline, etkili.
+- name: AIDE IO önceliği bu sunucuda etkili mi (salt okunur; /sys)
+  ansible.builtin.shell: |
+    set -o pipefail   # boru yok; lint 'case' desenindeki | karakterini boru sayıyor
+    kv=$(awk -F'[.-]' '{print $1 * 1000 + $2}' /proc/sys/kernel/osrelease)
+    for f in /sys/block/*/queue/scheduler; do
+      [ -e "$f" ] || continue
+      d=${f#/sys/block/}; d=${d%%/*}
+      case "$d" in loop*|ram*|sr*|dm-*|zram*|md*) continue ;; esac
+      z=$(sed -n 's/.*\[\(.*\)\].*/\1/p' "$f")
+      case "${z:-none}" in
+        bfq) ;;
+        mq-deadline) [ "$kv" -ge 5014 ] || echo "$d=mq-deadline(cekirdek $(uname -r): bilinmiyor)" ;;
+        *) echo "$d=${z:-none}(etkisiz)" ;;
+      esac
+    done
+  register: _aide_io_sinif
+  changed_when: false
+  check_mode: false
+  when: sec_aide_enabled | bool
+
+- name: AIDE IO önceliği etkisiz - UYARI
+  ansible.builtin.debug:
+    msg: >-
+      UYARI (AIDE-IO): {{ inventory_hostname }} üzerinde IOSchedulingClass=idle şu disklerde etkisiz ya da
+      bilinmiyor: {{ _aide_io_sinif.stdout_lines | join(', ') }}. AIDE taraması bu disklerde normal IO
+      önceliğiyle okur. Tarama süresi ve depolama etkisi bu sunucu tipinde ölçülmeden dalga büyütülmez.
+  when:
+    - sec_aide_enabled | bool
+    - _aide_io_sinif.stdout_lines | default([]) | length > 0
+
+# ÖLÇEK (kurum kuralı, 400 / 1000 / 1400 / 2000 VM): iş 300 dk'ya
+# yayılır -> dakikada başlayan ortalama sunucu 1,3 / 3,3 / 4,7 / 6,7. Lab ölçümü
+# 35-38 sn/sunucu (aide --update, altı sunucu) ile aynı anda koşan ortalama sunucu
+# 0,8 / 2,1 / 3,0 / 4,2. Büyük dosya sisteminde süre uzar; canlıda etkisi
+# bilinmiyor (ölçülmedi). Bu not birim dosyasına YAZILMAZ (içerik değişmesin diye
+# görev üstünde durur); birim içindeki "400-1000 VM" ifadesi 400-2000 olarak okunur.
+# Gece düzeni bilerek BÖYLE kalır. Sunucular
+# kendi saatinde başladığı için gece taramalarında sunucular arası çakışma OLUR
+# (yukarıdaki ortalamalar); Ansible'ın başlattığı taramalar ise throttle 1'dir.
+- name: AIDE günlük kontrol timer'ı
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/aidecheck.timer
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=AIDE gunluk kontrol zamanlayicisi
+      [Timer]
+      # İLK UYGULAMA: saat değişince systemd sonraki çalışmayı SON
+      # tetiklenmeden hesaplar → yeni saat (son tetikleme, şimdi) aralığındaysa iş
+      # daemon-reload anında BİR KEZ koşar. Değişikliği dalgalı/sıralı uygulayın.
+      # Sunucuya özgü SABİT saat 01:00 + [0..299] dk
+      # (yuk_sunucu_ozet). Eski 03:30 + 15 dk rastgele, 400-1000 VM'nin TAM FS
+      # hash okumasını 15 dk'ya sıkıştırıyordu; nice/ionice yalnız VM içinde
+      # etkilidir, PAYLAŞILAN depolamayı korumaz. 1000 VM → dakikada ~3,3.
+      # Persistent=false: toplu yeniden başlatmada açılışta hep birlikte koşmasın.
+      # Yük (ölçülmedi): kapsamdaki tüm dosyaların okunması + hash (CPU).
+      OnCalendar=*-*-* {{ '%02d:%02d' | format((60 + yuk_sunucu_ozet | int % 300) // 60, (60 + yuk_sunucu_ozet | int % 300) % 60) }}:00
+      Persistent=false
+      [Install]
+      WantedBy=timers.target
+  register: _aide_timer
+  when: sec_aide_enabled | bool
+
+# SIRA: taban çizgisi, rolün KENDİ yazdığı dosyalardan
+# (aide-kontrol.sh, aidecheck.service/timer) SONRA alınır. Eski sırada taban
+# önce alınıyordu; ilk gece kontrolü kendi dosyalarımızı "değişiklik" diye
+# raporluyordu (lab: taban yenilendikten hemen sonra 3 fark).
+- name: AIDE veritabanı mevcut mu
+  ansible.builtin.stat:
+    path: /var/lib/aide/aide.db.gz
+  register: _aide_db
+  when: sec_aide_enabled | bool
+
+- name: AIDE veritabanını başlat (ilk koşu - birkaç dakika sürebilir)
+  ansible.builtin.shell: |
+    set -e
+    # Düşük öncelik: 03 bu adımı düğümlerde PARALEL koşar; tam FS
+    # okuması lider dahil DB diskini boğmasın.
+    nice -n 19 ionice -c3 aide --init
+    mv -f /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz
+  when:
+    - sec_aide_enabled | bool
+    - not _aide_db.stat.exists
+  changed_when: true
+  # Tam dosya sistemi okuması aynı anda YALNIZ BİR sunucuda (önceden fork
+  # sayısı kadar sunucuda eşzamanlıydı).
+  throttle: 1
+
+# Taban zaten varken rolün kendi dosyaları değiştiyse (sürüm yükseltme):
+# fark kaydı tutan güncelleme yolu kullanılır (kanıt atılmaz).
+# YÜK / GEÇİŞ ANI: aide --update kapsamdaki tüm dosyaları okur (lab 33-38 sn,
+# nice + IO idle; IO önceliği her disk zamanlayıcısında etkili değildir).
+# Aynı anda YALNIZ BİR sunucuda koşar (throttle 1). Rolün AIDE dosyaları YA DA kapsam dışı listesi değiştiği sürüm
+# yükseltmesinde bir kez olur. Canlı işler en çok 100-150 sunuculuk gruplarla
+# planlanır; sunucu başına ~38 sn (lab) ile 03-security'ye eklenen süre: 100 sunucu
+# ~63 dk, 150 sunucu ~95 dk (canlıda süre ölçülmedi, büyük dosya sisteminde uzar).
+# 400 / 1000 / 1400 / 2000 VM'nin tamamı: 4,2 / 10,6 / 14,8 / 21,1 saat, gruplara bölünür.
+- name: AIDE tabanını rolün kendi değişikliği sonrası güncelle
+  ansible.builtin.include_tasks: "{{ proje_kok }}/playbooks/tasks/aide-taban-guncelle.yml"
+  when:
+    - sec_aide_enabled | bool
+    - _aide_db.stat.exists | default(false)
+    - (_aide_haric is changed) or (_aide_betik is changed) or (_aide_svc is changed) or (_aide_timer is changed)
+
+- name: AIDE timer etkinleştir
+  ansible.builtin.systemd:
+    name: aidecheck.timer
+    enabled: true
+    state: started
+    daemon_reload: "{{ (_aide_svc is changed) or (_aide_timer is changed) }}"
+  when: sec_aide_enabled | bool
+
+- name: AIDE timer kapalıysa durdur (yakınsama)
+  ansible.builtin.systemd:
+    name: aidecheck.timer
+    enabled: false
+    state: stopped
+  failed_when: false
+  when:
+    - not (sec_aide_enabled | bool)
+    - ansible_facts.services['aidecheck.service'] is defined
+      or ('aidecheck.timer' in (ansible_facts.services | default({})))

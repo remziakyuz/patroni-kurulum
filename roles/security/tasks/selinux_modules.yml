@@ -1,0 +1,167 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  SELinux Yerel Politika Modülleri
+#
+#  Güvenlik drop-in'lerindeki NoNewPrivileges=true ve diğer kısıtlamalar
+#  bazı servisler için SELinux politikasına ek izinler gerektiriyor.
+#  Bu dosya sisteme özgü politika modüllerini derler ve yükler.
+#
+#  Modüller:
+#    my-haproxy       → NoNewPrivileges+haproxy: init_t→haproxy_t nnp_transition
+#    my-keepalived    → NoNewPrivileges+keepalived: init_t→keepalived_t nnp_transition
+#    my-gpg           → RHSM sertifika yenileme: rhsmcertd_t gpg_agent execute
+#    my-NetworkManager → NM dispatcher: NetworkManager_t→unconfined_service_t signull
+#    my-sssdbe        → SSSD kullanıcı namespace: sssd_t cap_userns sys_ptrace
+#
+#  Idempotent: .te değişmese bile modül semodule listesinde yoksa yeniden kurulur.
+#  Koşullu: haproxy/keepalived modülleri yalnızca o servis kurulu ise yüklenir.
+# =====================================================================
+
+- name: SELinux yerel modül dizini oluştur
+  ansible.builtin.file:
+    path: /etc/selinux/local
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# Mevcut modülleri bir kez sorgula — idempotency kontrolü için
+- name: Yüklü SELinux modüllerini kontrol et
+  ansible.builtin.command: semodule -l
+  register: _semodule_list_pre
+  changed_when: false
+  failed_when: false
+
+# ── Tüm node'larda yüklenen modüller ─────────────────────────────────
+
+- name: SELinux modülleri kopyala (tüm node'lar)
+  ansible.builtin.copy:
+    src: "selinux/{{ item }}.te"
+    dest: "/etc/selinux/local/{{ item }}.te"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - my-gpg
+    - my-NetworkManager
+    - my-sssdbe
+  register: _selinux_te_all
+
+- name: SELinux modülleri derle — tüm node'lar
+  ansible.builtin.shell: |
+    set -e
+    cd /etc/selinux/local
+    checkmodule -M -m -o {{ item }}.mod {{ item }}.te
+    semodule_package -o {{ item }}.pp -m {{ item }}.mod
+    semodule -i {{ item }}.pp
+  loop:
+    - my-gpg
+    - my-NetworkManager
+    - my-sssdbe
+  # .te değişti VEYA modül semodule listesinde yok → kur
+  when: >-
+    (_selinux_te_all.results
+      | selectattr('item', 'equalto', item)
+      | map(attribute='changed')
+      | first
+      | default(false))
+    or (item not in (_semodule_list_pre.stdout | default('')))
+  changed_when: true
+  failed_when: false
+
+# ── haproxy node'larına özgü modüller ────────────────────────────────
+#    my-haproxy    : NoNewPrivileges nnp_transition
+#    my-rsyslogd   : haproxy chroot syslog (syslogd_t → haproxy_var_lib_t:dir search)
+
+- name: SELinux my-haproxy modülü kopyala
+  ansible.builtin.copy:
+    src: selinux/my-haproxy.te
+    dest: /etc/selinux/local/my-haproxy.te
+    owner: root
+    group: root
+    mode: "0644"
+  register: _selinux_te_haproxy
+  when: "'haproxy.service' in ansible_facts.services"
+
+- name: SELinux my-haproxy modülü derle ve yükle
+  ansible.builtin.shell: |
+    set -e
+    cd /etc/selinux/local
+    checkmodule -M -m -o my-haproxy.mod my-haproxy.te
+    semodule_package -o my-haproxy.pp -m my-haproxy.mod
+    semodule -i my-haproxy.pp
+  when:
+    - "'haproxy.service' in ansible_facts.services"
+    - _selinux_te_haproxy.changed or ('my-haproxy' not in (_semodule_list_pre.stdout | default('')))
+  changed_when: true
+  failed_when: false
+
+# ── my-rsyslogd modülü (yalnızca haproxy kurulu node'larda) ──────────
+
+- name: SELinux my-rsyslogd modülü kopyala
+  ansible.builtin.copy:
+    src: selinux/my-rsyslogd.te
+    dest: /etc/selinux/local/my-rsyslogd.te
+    owner: root
+    group: root
+    mode: "0644"
+  register: _selinux_te_rsyslogd
+  when: "'haproxy.service' in ansible_facts.services"
+
+- name: SELinux my-rsyslogd modülü derle ve yükle
+  ansible.builtin.shell: |
+    set -e
+    cd /etc/selinux/local
+    checkmodule -M -m -o my-rsyslogd.mod my-rsyslogd.te
+    semodule_package -o my-rsyslogd.pp -m my-rsyslogd.mod
+    semodule -i my-rsyslogd.pp
+  when:
+    - "'haproxy.service' in ansible_facts.services"
+    - _selinux_te_rsyslogd.changed or ('my-rsyslogd' not in (_semodule_list_pre.stdout | default('')))
+  changed_when: true
+  failed_when: false
+
+# ── keepalived modülü (yalnızca keepalived kurulu node'larda) ─────────
+
+- name: SELinux my-keepalived modülü kopyala
+  ansible.builtin.copy:
+    src: selinux/my-keepalived.te
+    dest: /etc/selinux/local/my-keepalived.te
+    owner: root
+    group: root
+    mode: "0644"
+  register: _selinux_te_keepalived
+  when: "'keepalived.service' in ansible_facts.services"
+
+- name: SELinux my-keepalived modülü derle ve yükle
+  ansible.builtin.shell: |
+    set -e
+    cd /etc/selinux/local
+    checkmodule -M -m -o my-keepalived.mod my-keepalived.te
+    semodule_package -o my-keepalived.pp -m my-keepalived.mod
+    semodule -i my-keepalived.pp
+  when:
+    - "'keepalived.service' in ansible_facts.services"
+    - _selinux_te_keepalived.changed or ('my-keepalived' not in (_semodule_list_pre.stdout | default('')))
+  changed_when: true
+  failed_when: false
+
+# ── Yüklenen modülleri doğrula ────────────────────────────────────────
+
+- name: Yüklü SELinux yerel modüllerini listele
+  ansible.builtin.command: semodule -l
+  register: _semodule_list
+  changed_when: false
+  failed_when: false
+
+- name: SELinux modül yükleme durumu
+  ansible.builtin.debug:
+    msg: >-
+      Yüklü yerel modüller:
+      {{ _semodule_list.stdout_lines
+         | select('match', '^my-')
+         | list
+         | join(', ')
+         | default('hiçbiri') }}

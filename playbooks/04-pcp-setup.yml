@@ -1,0 +1,112 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  04-pcp-setup.yml — PCP (Performance Co-Pilot) Kurulum ve Yapılandırma
+#  Sürüm  : v1.0  (patroni-kurulum — enterprise)
+#
+#  Kullanım:
+#    ansible-playbook -i inventory/infra.yml 04-pcp-setup.yml \
+#      --vault-password-file .vault_pass
+#
+#  Seçenekler:
+#    -e pcp_retention_min_days=14  → en az 14 günlük saklama (alana sığdırma kademesi)
+#    -e pcp_max_size_gb=5        → 5GB boyut sınırı
+#    -e pcp_install_grafana_pcp=true  → grafana-pcp kur (grafana gerekli)
+#    -e pcp_bcc_enabled=false    → bcc PMDA'yı (uygulama-bazlı ağ) atla
+#    -e pcp_hotproc_enabled=false → hotproc'u kapat (per-process loglama full olur)
+#    -e pcp_proc_logging=both    → geçiş: hem proc.* hem hotproc.* logla
+#
+#  Kurulumu doğrula:
+#    pminfo                      → etkin metrikleri listele
+#    pmstat -s 5                 → 5 anlık sistem özeti
+#    pmrep -s 5 kernel.all.load  → load average izle
+#    pcp                         → PCP durum özeti
+#
+#  Log lokasyonu:
+#    /var/log/pcp/pmlogger/<hostname>/
+#
+#  Desteklenen OS:
+#    RHEL 8 / 9 / 10 ve türevleri (AlmaLinux, Rocky Linux, OEL)
+#
+#  YÜK VE ÖLÇEK (400-2000 VM):
+#   • Koşunun kendi yükü: dnf (paket kur/kaldır + autoremove; depo üst
+#     verisi), pmcd yeniden başlatma (PMDA kümesi değiştiyse), pmlogger
+#     yeniden başlatma (yalnız kayıt yapılandırması değiştiyse). İlk koşuda
+#     kvm PMDA kaydı kaldırılır → pmcd bir kez yeniden başlar (pmlogger
+#     yeniden bağlanır; arşivde birkaç saniyelik boşluk olabilir).
+#   • 400-2000 VM'de forks ile eşzamanlı dnf, ortak depo/Satellite'a toplu
+#     yük üretir. Sıra: lab → küçük test grubu → dalgalar (--limit ya da
+#     -f ile sınırlı eşzamanlılık); aynı anda tek proje koşar.
+#   • Kalıcı (koşu dışı) iş yükü sonra SUNUCUYA ÖZGÜ SABİT
+#     saatlerdedir: pmlogger_daily 00:10+[0..120] dk, *_check [0..29] dk,
+#     pcp-size-manager saatte bir sabit dakika. Dakikada ortalama sunucu
+#     (günlük / yarım saatlik): 400 VM 3,3 / 13,3; 1000 VM 8,3 / 33,3;
+#     1400 VM 11,6 / 46,7; 2000 VM 16,5 / 66,7 (önce: hepsi aynı dakikada).
+#     2000 VM için yeterliliği ortak depolamada ölçülmedi. Ayrıntı:
+#     roles/pcp_setup/tasks/09_zamanlayici_yay.yml, ADMIN-HANDBOOK 12.3.
+#   • İLK UYGULAMA (geçiş anı): zamanlayıcı drop-in'i
+#     yazılınca systemd yeni saati SON TETİKLENMEDEN hesaplar → 6 PCP işi
+#     o sunucuda BİR KEZ hemen çalışır (pmlogger_daily 9 sn / 8,2 sn CPU,
+#     birikmiş sıkıştırma varsa daha uzun). Bu yüzden play serial ile
+#     dalgalıdır: pcp_dalga_boyutu (varsayılan 50; 400 VM 8, 1000 VM 20,
+#     1400 VM 28, 2000 VM 40 dalga). Geçiş kapısı bu ilk
+#     tetiklemeyi YALNIZ iki ağır gece işi için engeller (pmlogger_daily,
+#     pmie_daily; lab 6/6 sunucu). Dört kontrol işi (pmlogger_check,
+#     pmie_check ve iki farm_check) kapısızdır: yeni dakikası son
+#     tetikleme ile şimdi arasına düşen sunucuda yeniden yüklemede BİR KEZ
+#     koşabilir. 400-2000 VM'de ölçülmedi - "etkisi bilinmiyor";
+#     önce küçük test grubu.
+#   • Gece raporu kapalı (-D); pmlogger_daily'yi elle BAŞLATMAYIN (ağır iş).
+# =====================================================================
+
+# AIDE onaylı değişiklik aralığının başı (yalnız denetleyicide değişken)
+- name: AIDE onaylı değişiklik aralığı başlangıcı
+  ansible.builtin.import_playbook: ortak/aide-onay-baslangic.yml
+
+- name: PCP kurulumu — tüm altyapı sunucuları
+  hosts: all,!localhost
+  # Dalga (ölçek kuralı): ilk uygulamada zamanlayıcı drop-in'i her sunucuda
+  # PCP işlerini BİR KEZ anında tetikler (09_zamanlayici_yay.yml başlığı) —
+  # 2000 VM aynı anda değil, en çok pcp_dalga_boyutu kadar. -e ile değişir.
+  serial: "{{ pcp_dalga_boyutu | default(50) }}"
+  gather_facts: true
+  gather_subset:
+    - '!all'
+    - 'min'
+    - 'distribution'
+  gather_timeout: 30
+  any_errors_fatal: false
+
+  pre_tasks:
+    - name: Gerekli bağımlılıkları kontrol et
+      ansible.builtin.assert:
+        that:
+          - ansible_os_family == "RedHat"
+          - ansible_distribution_major_version | int >= 8
+        fail_msg: >
+          Bu rol yalnızca RHEL 8/9/10 ve türevlerini destekler.
+          Mevcut: {{ ansible_distribution }} {{ ansible_distribution_version }}
+        success_msg: "OS uyumlu: {{ ansible_distribution }} {{ ansible_distribution_version }}"
+
+  roles:
+    - pcp_setup
+
+# --- Kurumsal izlemeye ekleme ------------------------------
+#  syslog TCP iletimi + merkezi pmlogger / Grafana-Prometheus erişimi.
+#  Adresler: inventory/group_vars/all/vars.yml → izleme_* değişkenleri.
+- name: Merkezi izleme entegrasyonu
+  hosts: all,!localhost
+  become: false
+  gather_facts: false
+  tags: [pcp, izleme]
+  roles:
+    - merkezi_izleme
+
+# Bu playbook /etc ya da /usr altını değiştirir; gece AIDE taraması
+# tabanı bu işarete göre ek okuma yapmadan günceller (playbooks/ortak/aide-onay-isareti.yml).
+- name: AIDE onaylı değişiklik işareti
+  ansible.builtin.import_playbook: ortak/aide-onay-isareti.yml
+  vars:
+    aide_onay_hedef: all
+    aide_onay_kaynak: 04-pcp-setup

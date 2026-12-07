@@ -1,0 +1,19 @@
+# /etc/systemd/system.conf.d/90-self-fencing-watchdog.conf
+# Node self-fencing — ansible self_fencing rolü yönetir, elle düzenlemeyin.
+# Değişiklik için: roles/self_fencing/defaults → self_fencing_* değişkenleri
+#
+# PID1, RuntimeWatchdogSec aralığında donanım watchdog'unu besler; sistem
+# PID1'in bile çalışamayacağı kadar kilitlenirse donanım makineyi resetler.
+# Patroni'nin split-brain watchdog'u (/dev/watchdog = softdog) AYRI cihazdır,
+# çakışma yoktur.
+{% if _sf_identity_mode | bool %}
+# Cihaz: /dev/{{ self_fencing_hw_symlink }} → identity={{ self_fencing_hw_identity }}
+# (udev kuralı: /etc/udev/rules.d/61-watchdog-hw.rules)
+{% else %}
+# Cihaz: doğrudan yol kipi (self_fencing_hw_device_path) — udev identity
+# eşlemesi kullanılmıyor (eski tip sürücü, ör. ipmi_watchdog).
+{% endif %}
+[Manager]
+RuntimeWatchdogSec={{ self_fencing_runtime_watchdog }}
+RebootWatchdogSec={{ self_fencing_reboot_watchdog }}
+WatchdogDevice={{ _sf_dev }}

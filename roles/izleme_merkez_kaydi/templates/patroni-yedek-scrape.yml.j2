@@ -1,0 +1,56 @@
+# patroni-kurulum yonetir (izleme_merkez_kaydi) - elle duzenlemeyin
+# Ortak yedek sunucusu: {{ izleme_yedek_sunucu_adi }}
+# Bu dosya yedek sunucusu basina BIR tanedir; o sunucuyu kullanan her kume kaydi AYNI icerigi yazar.
+# Onceden her kume yedek sunucusunu kendi dosyasinda ayrica cekiyordu: istek kume sayisiyla,
+# yedek serisi kume sayisinin karesiyle buyuyor, sunucudaki tek sorun kume sayisi kadar alarm uretiyordu.
+# Etiketler: kume = sunucunun SAHIBI kume (izleme_yedek_sunucu_kumesi: isletim sistemi, saat, sertifika
+# ve "hedef erisilemiyor" alarmlari yalniz o kumenin kural dosyasinda calar); dugum, rol=yedek.
+# Yedek metrikleri (mmv_ha_yedek_*) stanza basina ornektir: kume etiketi STANZA adindan uretilir
+# (pano kume degiskeniyle suzer; stanza adi = kume adi varsayimi). Alarm kurallari dugum + stanza ile suzer.
+scrape_configs:
+  - job_name: "patroni-yedek-{{ izleme_yedek_sunucu_adi }}-pcp"
+    metrics_path: /metrics
+    scheme: http
+    scrape_interval: {{ izleme_pcp_scrape_araligi }}
+    scrape_timeout: 20s
+    params:
+      names: ["{{ izleme_pcp_metrik_os | join(',') }}"]
+    static_configs:
+{% for h in groups['backup'] | sort %}
+      - targets: ["{{ hostvars[h].ansible_host }}:44322"]
+        labels:
+          kume: "{{ izleme_yedek_sunucu_kumesi }}"
+          dugum: "{{ h.split('.')[0] }}"
+          rol: "yedek"
+          katman: pcp
+{% endfor %}
+    metric_relabel_configs:
+      - source_labels: [__name__, instname]
+        regex: "network_interface_.+;lo"
+        action: drop
+      - action: labeldrop
+        regex: "machineid|domainname|hostname|agent|indom_name|device_type|device_name|interface"
+  - job_name: "patroni-yedek-{{ izleme_yedek_sunucu_adi }}-pcp-ha"
+    metrics_path: /metrics
+    scheme: http
+    scrape_interval: {{ izleme_pcp_scrape_araligi }}
+    scrape_timeout: 20s
+    params:
+      names: ["mmv.ha"]
+    static_configs:
+{% for h in groups['backup'] | sort %}
+      - targets: ["{{ hostvars[h].ansible_host }}:44322"]
+        labels:
+          kume: "{{ izleme_yedek_sunucu_kumesi }}"
+          dugum: "{{ h.split('.')[0] }}"
+          rol: "yedek"
+          katman: pcp-ha
+{% endfor %}
+    metric_relabel_configs:
+      # Yedek metrikleri: kume etiketi stanza adindan (ornek adi) uretilir
+      - source_labels: [__name__, instname]
+        regex: "mmv_ha_yedek_.+;(.+)"
+        target_label: kume
+        replacement: "$1"
+      - action: labeldrop
+        regex: "machineid|domainname|hostname|agent|indom_name|device_type|device_name|interface"

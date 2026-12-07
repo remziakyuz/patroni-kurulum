@@ -1,0 +1,35 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  chrony — handler'lar (v1.1)
+#
+#  GÜVENLİK KAPISI: her iki handler da _chrony_restart_izinli
+#  fact'ine bağlıdır. Lider düğümde ölçülen ofset eşiği aşıyorsa (ya da
+#  hiç ölçülemediyse) chronyd'ye DOKUNULMAZ — restart + makestep saati
+#  adımlayıp gözcü toleransını (ttl-5 = 15 sn) aşabilir ve lideri
+#  sıfırlatabilir. Atlama, tasks/main.yml içinde SORUN olarak raporlanır.
+# =====================================================================
+
+- name: chronyd yeniden başlat
+  ansible.builtin.service:
+    name: chronyd
+    state: restarted
+  when: _chrony_restart_izinli | default(true) | bool
+
+# chrony.conf değiştiğinde: servis yeniden başladıktan sonra saati ANINDA
+# senkronla. makestep, bir sonraki ölçümde offset ne olursa olsun yavaş
+# slew yerine sıçrama yapılmasını zorlar → drift derhal kapanır.
+- name: chrony saati anında senkronla (makestep)
+  ansible.builtin.command: chronyc makestep
+  changed_when: false
+  failed_when: false
+  listen: chronyd yeniden başlat
+  when: _chrony_restart_izinli | default(true) | bool
+
+# qemu-guest-agent RPC izin listesi değiştiğinde (guest-set-time
+# engellendi). Ajan yeniden başlatmak veritabanını ETKİLEMEZ.
+- name: restart qemu-guest-agent
+  ansible.builtin.service:
+    name: qemu-guest-agent
+    state: restarted

@@ -1,0 +1,71 @@
+{% set sch = 'https' if (infra_tls_enabled | bool) else 'http' %}
+name: {{ node_name }}
+data-dir: /var/lib/etcd
+
+listen-peer-urls: {{ sch }}://{{ node_cluster_ip }}:2380
+listen-client-urls: {{ sch }}://{{ node_cluster_ip }}:2379,{{ sch }}://127.0.0.1:2379
+
+initial-advertise-peer-urls: {{ sch }}://{{ node_cluster_ip }}:2380
+advertise-client-urls: {{ sch }}://{{ node_cluster_ip }}:2379
+
+initial-cluster: {% for n in nodes %}{{ n.name }}={{ sch }}://{{ n.cluster_ip }}:2380{% if not loop.last %},{% endif %}{% endfor %}
+
+initial-cluster-token: {{ patroni_scope }}-etcd
+# Sabit 'new' KALDIRILDI. Değer canlı durumdan türetilir
+# (roles/etcd/tasks/main.yml "initial-cluster-state tespiti"): kurulu
+# kümede 'existing', sıfırdan kurulumda 'new'. Veri dizini kaybında 'new' ile
+# açılan düğümün yeni küme bootstrap etmesi riski kapatılır.
+initial-cluster-state: {{ etcd_initial_cluster_state | default('new') }}
+
+# (enable-v2 kaldırıldı: etcd 3.6 v2 API'yi tamamen kaldırdı —
+#  bayrak artık yok, parser yok sayıyordu; ölü satırdı.)
+
+# Raft zamanlaması: varsayılan 100ms/1000ms bare-metal/tek-DC
+# için en agresif uçtur; sanal ortamda VM steal/kısa ağ duraksaması gereksiz
+# lider seçimi tetikler (kanıt: prober clock-drift/unhealthy uyarıları).
+# 250/2500 oranı (1:10) korur, mutlak toleransı 2.5×'e çıkarır;
+# patroni_retry_timeout (10s) bunu rahatça örter.
+{# JİNJA YORUMU (işlenmiş dosyayı değiştirmez; yorum
+   için canlı etcd yeniden başlatması tetiklenmesin): üstteki işlenmiş satır
+   ESKİDİR. retry_timeout artık 5 sn (loop_wait 5); Patroni etcd3 istemcisi
+   istek başına ≈ retry_timeout/3 ≈ 1,7 sn bekler — election-timeout 2,5 sn'den
+   KISA; seçim sırasında tek istek zaman aşımına düşüp diğer uca yeniden
+   denenebilir. "Rahatça örter" ÖLÇÜLMEDİ (açık: etcd lideri durdurulup Patroni
+   günlüğüyle doğrulanmalı). İşlenmiş metin bir sonraki planlı etcd
+   yeniden başlatmasında (sürüm/sıfır kurulum) düzeltilecek. #}
+heartbeat-interval: {{ etcd_heartbeat_interval | default(250) }}
+election-timeout: {{ etcd_election_timeout | default(2500) }}
+
+# ── MVCC bakımı ──────────────────────────────────────────────────────
+# Patroni her loop_wait'te (10s) DCS anahtarlarını günceller → revizyon
+{# loop_wait artık 5 sn — işlenmiş metin eski (bkz. üstteki not). #}
+# geçmişi SINIRSIZ birikir. Compaction olmadan backend DB, quota'ya
+# (varsayılan 2GB) ulaşınca etcd YAZMA-KAPALI moda geçer
+# ("mvcc: database space exceeded") → Patroni leader kilidini
+# güncelleyemez → küme çapında kesinti. Periyodik compaction eski
+# revizyonları mantıksal olarak boşaltır (fiziksel alan için gerekirse
+# 'etcdutl defrag' / bakım penceresinde 'etcdctl defrag').
+auto-compaction-mode: periodic
+auto-compaction-retention: "{{ etcd_auto_compaction_retention | default('1h') }}"
+
+log-level: warn
+logger: zap
+log-outputs: [stderr]
+{% if infra_tls_enabled | bool %}
+
+# ── TLS / mTLS (infra_ssl_tls: enable) ───────────────────────────────
+# Tek düğüm sertifikası (serverAuth+clientAuth EKU) hem sunucu hem peer/client
+# olarak kullanılır. *-client-cert-auth: true → mTLS: yalnızca CA imzalı
+# sertifikaya sahip peer/client bağlanabilir.
+client-transport-security:
+  cert-file: {{ tls_dir_etcd }}/server.crt
+  key-file: {{ tls_dir_etcd }}/server.key
+  trusted-ca-file: {{ tls_dir_etcd }}/ca.crt
+  client-cert-auth: true
+
+peer-transport-security:
+  cert-file: {{ tls_dir_etcd }}/server.crt
+  key-file: {{ tls_dir_etcd }}/server.key
+  trusted-ca-file: {{ tls_dir_etcd }}/ca.crt
+  peer-client-cert-auth: true
+{% endif %}

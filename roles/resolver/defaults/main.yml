@@ -1,0 +1,17 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  resolver — varsayılanlar (v1.0)
+#  Kurumsal değerler: inventory/group_vars/all/vars.yml (dns_servers, dns_search)
+# =====================================================================
+
+# Boş liste = DNS yönetilmez (rol hiçbir şey yazmaz).
+dns_servers: []
+# Arama alanı; boş = NM'deki mevcut değer korunur.
+dns_search: ""
+# DHCP/otomatik DNS'i yok say (statik adresli düğümlerde zaten etkisiz;
+# açıkça yazılır ki ileride DHCP'ye dönen bir arayüz listeyi ezmesin).
+resolver_ignore_auto_dns: true
+# Yazım sonrası bu ad çözülmezse eski değerlere GERİ DÖNÜLÜR ve görev düşer.
+resolver_dogrulama_adi: "idm01.{{ domain_suffix | default('example.com') }}"

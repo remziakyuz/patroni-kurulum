@@ -1,0 +1,9 @@
+module my-bpftrace 1.0;
+
+require {
+    type pcp_pmcd_t;
+    type proc_security_t;
+    class file { open read };
+}
+
+allow pcp_pmcd_t proc_security_t:file { open read };

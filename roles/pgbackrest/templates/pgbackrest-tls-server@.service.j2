@@ -1,0 +1,26 @@
+# ansible tarafından yönetilir (pgbackrest rolü) - elle düzenlemeyin.
+# Ortak yedek sunucusu: küme (stanza) başına bir TLS sunucusu.
+# Örnek adı = stanza; yapılandırma {{ pgbackrest_repo_sunucu_dir }}/%i.conf
+[Unit]
+Description=pgBackRest TLS server - stanza %i
+Documentation=https://pgbackrest.org/user-guide-rhel.html
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists={{ pgbackrest_repo_sunucu_dir }}/%i.conf
+
+[Service]
+Type=simple
+User={{ pgbackrest_repo_user }}
+Group={{ pgbackrest_repo_user }}
+ExecStart=/usr/bin/pgbackrest --config={{ pgbackrest_repo_sunucu_dir }}/%i.conf server
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+# Yedek süreçleri DB'den önce GELMEZ: düşük CPU/IO önceliği.
+# (OOM koruması BİLİNÇLİ yok - bellek darlığında yedek ölür, DB ölmez.)
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,25 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  kume-lb-son-kapi.yml — LB işleminden SONRA kapı
+# =====================================================================
+- name: LB servisleri aktif  # noqa: command-instead-of-module — salt-okur yoklama (retries)
+  ansible.builtin.command: "systemctl is-active {{ item }}"
+  loop: [haproxy, keepalived, pgbouncer, pgbouncer-ro]
+  register: _kume_lb_svc
+  check_mode: false   # salt okunur kapı — --check'te de değerlendirilir
+  retries: 15
+  delay: 4
+  until: _kume_lb_svc.rc == 0
+  changed_when: false
+
+- name: VIP üzerinden yazma ucu yanıt veriyor
+  ansible.builtin.shell: |
+    timeout 3 bash -c "exec 3<>/dev/tcp/{{ haproxy_vip }}/{{ haproxy_write_port }}" && echo "VIP_OK"
+  register: _kume_vip_ok
+  check_mode: false   # salt okunur kapı — --check'te de değerlendirilir
+  retries: 15
+  delay: 2
+  until: _kume_vip_ok.rc == 0
+  changed_when: false

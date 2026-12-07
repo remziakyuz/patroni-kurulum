@@ -1,0 +1,373 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# ── Başarısız systemd birimleri ──────────────────────────────────────
+- name: Başarısız systemd birimleri
+  ansible.builtin.shell: |
+    set -o pipefail
+    systemctl list-units --state=failed --no-legend --no-pager 2>/dev/null \
+      | awk '{print $1, $2, $3, $4}' || echo "none"
+  register: _failed_units
+  changed_when: false
+
+# ── Zombie prosesler ─────────────────────────────────────────────────
+- name: Zombie proses sayısı
+  ansible.builtin.shell: |
+    set -o pipefail
+    count=$(ps aux | awk '$8=="Z"' | wc -l)
+    echo "count=$count"
+    if [ "$count" -gt 0 ]; then
+      ps aux | awk 'NR==1 || $8=="Z"' | head -11
+    fi
+  register: _zombie_procs
+  changed_when: false
+
+# ── Kernel mesajları ─────────────────────────────────────────────────
+- name: Kernel hata mesajları (dmesg)
+  ansible.builtin.shell: |
+    n={{ health_log_lines }}
+    if dmesg --since "24 hours ago" -l err,crit,alert,emerg 2>/dev/null | head -"$n"; then
+      :
+    else
+      dmesg -l err,crit,alert,emerg 2>/dev/null | tail -"$n" || dmesg | grep -iE '\b(error|critical|panic|oops|fail|corrupt)\b' | tail -"$n"
+    fi
+  register: _dmesg_errors
+  changed_when: false
+  ignore_errors: true
+
+# ── OOM olayları ─────────────────────────────────────────────────────
+- name: OOM olayları (son {{ health_since_hours }} saat)
+  ansible.builtin.shell: |
+    set -o pipefail
+    _n={{ health_log_lines }}
+    result=$(journalctl --since "{{ health_since_hours }} hours ago" -k \
+      --no-pager -n "$_n" \
+      -g "Out of memory|oom-killer|Killed process" 2>/dev/null \
+      | grep -v "^-- ")
+    if [ -z "$result" ]; then echo "no-oom-events"; else echo "$result"; fi
+  register: _oom_events
+  changed_when: false
+
+# ── SELinux ───────────────────────────────────────────────────────────
+- name: SELinux modu ve AVC denial sayısı
+  ansible.builtin.shell: |
+    mode=$(getenforce 2>/dev/null || echo "disabled")
+    echo "mode=$mode"
+    count=$(ausearch -m avc -ts "{{ health_since_hours }} hours ago" 2>/dev/null | grep -c "type=AVC" || true)
+    [ -z "$count" ] && count=0
+    echo "avc_count=$count"
+  register: _selinux_status
+  changed_when: false
+  ignore_errors: true
+
+- name: SELinux AVC denial detayları (son {{ health_since_hours }} saat)
+  ansible.builtin.shell: |
+    ausearch -m avc -ts "{{ health_since_hours }} hours ago" 2>/dev/null \
+      | grep "type=AVC" | tail -30 || echo "no-avc-denials"
+  register: _avc_denials
+  changed_when: false
+  ignore_errors: true
+
+# ── Güvenlik / kimlik doğrulama ───────────────────────────────────────
+- name: SSH başarısız giriş denemeleri (son {{ health_since_hours }} saat)
+  ansible.builtin.shell: |
+    _n={{ health_log_lines }}
+    result=$(journalctl --since "{{ health_since_hours }} hours ago" -u sshd \
+      --no-pager -n "$_n" \
+      -g "Failed password|Failed publickey|Invalid user|authentication failure" 2>/dev/null \
+      | grep -v "^-- ")
+    if [ -z "$result" ]; then
+      result=$(grep -h "Failed\|Invalid user" /var/log/secure /var/log/auth.log 2>/dev/null | tail -"$_n")
+    fi
+    if [ -z "$result" ]; then echo "no-ssh-failures"; else echo "$result"; fi
+  register: _ssh_failures
+  changed_when: false
+  ignore_errors: true
+
+- name: SSH başarısız giriş sayısı
+  ansible.builtin.shell: |
+    count=$(journalctl --since "{{ health_since_hours }} hours ago" -u sshd \
+      --no-pager \
+      -g "Failed password|Failed publickey|Invalid user" 2>/dev/null \
+      | grep -v "^-- " | wc -l)
+    echo "count=$count"
+  register: _ssh_fail_count
+  changed_when: false
+  ignore_errors: true
+
+# ── Servis durumları ─────────────────────────────────────────────────
+- name: Temel servislerin durumu
+  ansible.builtin.shell: |
+    for svc in patroni postgresql etcd haproxy keepalived pgbouncer auditd firewalld; do
+      state=$(systemctl is-active "$svc" 2>/dev/null); [ -z "$state" ] && state="not-installed"
+      enabled=$(systemctl is-enabled "$svc" 2>/dev/null); [ -z "$enabled" ] && enabled="not-installed"
+      echo "$svc state=$state enabled=$enabled"
+    done
+  register: _svc_status
+  changed_when: false
+
+# ── Açık dosya ve proses limitleri ───────────────────────────────────
+- name: Sistem açık dosya limitleri
+  ansible.builtin.shell: |
+    echo "system_max_files=$(cat /proc/sys/fs/file-max)"
+    echo "system_open_files=$(cat /proc/sys/fs/file-nr | awk '{print $1}')"
+    for svc in patroni haproxy pgbouncer; do
+      pid=$(systemctl show -p MainPID $svc 2>/dev/null | cut -d= -f2)
+      if [ -n "$pid" ] && [ "$pid" != "0" ]; then
+        nofile=$(cat /proc/$pid/limits 2>/dev/null | awk '/Max open files/{print $4}')
+        echo "$svc pid=$pid max_open_files=$nofile"
+      fi
+    done
+  register: _file_limits
+  changed_when: false
+  ignore_errors: true
+
+# ── Kernel parametreleri (kritikler) ──────────────────────────────────
+- name: Kritik kernel parametreleri
+  ansible.builtin.shell: |
+    for param in \
+      vm.overcommit_memory vm.swappiness \
+      net.ipv4.tcp_syncookies net.core.somaxconn \
+      net.ipv4.tcp_max_syn_backlog kernel.pid_max \
+      vm.dirty_ratio vm.dirty_background_ratio; do
+      val=$(sysctl -n $param 2>/dev/null || echo "N/A")
+      echo "$param=$val"
+    done
+  register: _kernel_params
+  changed_when: false
+  ignore_errors: true
+
+# ── Swap kullanımı ───────────────────────────────────────────────────
+- name: Swap kullanım detayı
+  ansible.builtin.shell: |
+    set -o pipefail
+    if swapon --show --noheadings 2>/dev/null | grep -q .; then
+      swapon --show
+    else
+      echo "swap-not-active"
+    fi
+  register: _swap_detail
+  changed_when: false
+
+# ── Disk I/O bekleyen I/O (iowait) yüksekse ──────────────────────────
+- name: En yüksek I/O bekleyen prosesler
+  ansible.builtin.shell: |
+    if command -v iotop >/dev/null 2>&1; then
+      iotop -b -n 2 -P | tail -10
+    else
+      # iotop kurulu değil: /proc/*/io üzerinden top 5 I/O prosesi (kümülatif bayt)
+      printf "%-8s %-20s %12s %12s\n" "PID" "COMMAND" "READ_MB" "WRITE_MB"
+      for pid in $(ls /proc | grep -E '^[0-9]+$'); do
+        io_file="/proc/$pid/io"
+        comm_file="/proc/$pid/comm"
+        [ -r "$io_file" ] || continue
+        rchar=$(awk '/^rchar:/{print $2}' "$io_file" 2>/dev/null || echo 0)
+        wchar=$(awk '/^wchar:/{print $2}' "$io_file" 2>/dev/null || echo 0)
+        cmd=$(cat "$comm_file" 2>/dev/null || echo "?")
+        echo "$rchar $wchar $pid $cmd"
+      done 2>/dev/null | sort -rn | head -5 | \
+      while read r w p c; do
+        printf "%-8s %-20s %12s %12s\n" "$p" "$c" "$((r/1048576))" "$((w/1048576))"
+      done || echo "io-stats-not-available"
+    fi
+  register: _io_waiter
+  changed_when: false
+  ignore_errors: true
+
+# =====================================================================
+#  Doğrulama katalogu v2 ek kontrolleri (TIME-01, DISK-03, SEC-CERT-01)
+# =====================================================================
+
+# TIME-01: chrony senkron + drift — etcd raft ve TLS doğrulama için
+# kritik. offset > 100ms uyarı, > 500ms / senkronsuz kritik (failover riski).
+- name: Zaman senkronizasyonu (chrony tracking + seçili kaynak)
+  ansible.builtin.shell: |
+    set -o pipefail
+    if ! command -v chronyc >/dev/null 2>&1; then
+      echo "chrony-not-installed"; exit 0
+    fi
+    LEAP=$(chronyc tracking 2>/dev/null | awk -F': ' '/Leap status/{print $2}')
+    OFFSET=$(chronyc tracking 2>/dev/null | awk '/Last offset/{print $(NF-1)}')
+    SRC=$(chronyc sources 2>/dev/null | grep -c '^\^\*' || true)
+    echo "leap=${LEAP:-unknown}|offset_s=${OFFSET:-?}|selected_source=${SRC:-0}"
+  register: _chrony_sync
+  changed_when: false
+  ignore_errors: true
+
+# MEM-01/MEM-02: bellek geri kazanım sağlığı.
+#  MEM-01 MGLRU durumu — kurum kararı: RHEL 9'da KAPALI olmalı (kswapd
+#         soft lockup ailesi: RH-7113642 / RH-7077348, yöntem KB 7079541).
+#  PSI-01 /proc/pressure etkin mi (kurum kararı: psi=1, KB 5211481)
+#  MEM-02 Geri kazanım sayaçları — vm.min_free_kbytes ve
+#         vm.watermark_scale_factor için KURUM KARARI "PG'de varsayılan"dır
+#         (POSTGRESQL-MEMORY-GUIDE 4.1/4.2). Bu değerleri
+#         yükseltme ihtiyacı TAHMİNLE değil ÖLÇÜMLE belirlenir: direct
+#         reclaim (allocstall) artıyorsa ve pgscan_direct/pgscan_kswapd
+#         oranı yükseliyorsa kswapd geç kalıyor demektir — ancak o zaman
+#         bant genişletilir. Sağlıklı sistemde geri kazanımın ezici
+#         çoğunluğu kswapd tarafındadır.
+- name: Bellek geri kazanım sağlığı (MEM-01 MGLRU / MEM-02 reclaim)
+  ansible.builtin.shell: |
+    set -o pipefail
+    if [ -r /sys/kernel/mm/lru_gen/enabled ]; then
+      ham=$(cat /sys/kernel/mm/lru_gen/enabled 2>/dev/null | tr -d ' ')
+      sade=$(echo "$ham" | sed 's/^0x0*//')
+      if [ -z "$sade" ] || [ "$sade" = "0" ]; then
+        MGLRU="kapali"
+      else
+        MGLRU="ACIK(${ham})"
+      fi
+      BIRIM=$(systemctl is-enabled disable-mglru.service 2>/dev/null || echo yok)
+    else
+      MGLRU=destek-yok
+      BIRIM=yok
+    fi
+    MIN=$(sysctl -n vm.min_free_kbytes 2>/dev/null)
+    WSF=$(sysctl -n vm.watermark_scale_factor 2>/dev/null)
+    MEM=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
+    ORAN=$(awk -v m="$MIN" -v t="$MEM" 'BEGIN{ if (t>0) printf "%.2f", m*100/t; else print "?" }')
+    ALLOC=$(awk '/^allocstall/{s+=$2} END{print s+0}' /proc/vmstat)
+    PDIR=$(awk '/^pgscan_direct /{print $2}' /proc/vmstat)
+    PKSW=$(awk '/^pgscan_kswapd /{print $2}' /proc/vmstat)
+    PAY=$(awk -v d="${PDIR:-0}" -v k="${PKSW:-0}" 'BEGIN{ t=d+k; if (t>0) printf "%.1f", d*100/t; else print "0.0" }')
+    KLOW=$(awk '/^kswapd_low_wmark_hit_quickly/{print $2}' /proc/vmstat)
+    # Ölü cgroup (dying memcg) birikimi:
+    # MGLRU açıkken on binlerce ölü memcg üzerinde geri kazanım serileşir
+    # (sahada soft lockup ile görüldü). Eşikler kanıttan: toplam
+    # >= 50 000 VE MGLRU açık → SAPMA; hız >= 1 000/gün → üretici azaltılmalı.
+    DYING=$(awk '/^nr_dying_descendants/{print $2}' /sys/fs/cgroup/cgroup.stat 2>/dev/null)
+    GUN=$(awk '{print $1/86400}' /proc/uptime)
+    HIZ=$(awk -v d="${DYING:-0}" -v g="$GUN" 'BEGIN{ if (g>0.04) printf "%d", d/g; else print "?" }')
+    DURUM=temiz
+    [ "$MGLRU" = "kapali" ] || [ "$MGLRU" = "destek-yok" ] || DURUM=SAPMA
+    if [ "${DYING:-0}" -ge 50000 ] && [ "$MGLRU" != "kapali" ] && [ "$MGLRU" != "destek-yok" ]; then DURUM=SAPMA; fi
+    [ "$HIZ" != "?" ] && [ "$HIZ" -ge 1000 ] && DURUM=SAPMA
+    if [ -r /proc/pressure/cpu ]; then PSI=etkin; else PSI=KAPALI; fi
+    [ "$PSI" = "etkin" ] || DURUM=SAPMA
+    echo "mglru=${MGLRU}|birim=${BIRIM}|psi=${PSI}|min_free_kbytes=${MIN}(%${ORAN} RAM)|watermark_scale_factor=${WSF}|allocstall=${ALLOC}|direct_reclaim_pay=%${PAY}|kswapd_low_wmark_hit_quickly=${KLOW:-?}|olu_cgroup=${DYING:-?}(${HIZ}/gun)|durum=${DURUM}"
+  register: _mem_reclaim
+  changed_when: false
+  ignore_errors: true
+
+# PKG-01: PAKET SERİ SAPMASI. Kurulum, seri sabitlemesiyle
+# (pkg_version_pins) doğrulanmış seriyi kurar; ancak sonradan elle
+# "dnf update" ya da farklı bir depo görünümü seriyi kaydırabilir.
+# Bu kontrol KURULU sürümü beyan edilen seriyle karşılaştırır — sapma
+# kurulumda değil, ÇALIŞAN sistemde de görünür olsun diye.
+- name: Paket seri sapması (PKG-01)
+  ansible.builtin.shell: |
+    set -o pipefail
+    SAPMA=""
+    for e in $BEKLENEN; do
+      paket=${e%%|*}
+      seri=${e##*|}
+      kurulu=$(rpm -q "$paket" 2>/dev/null | head -1)
+      case "$kurulu" in
+        *"is not installed"*|"") SAPMA="${SAPMA}${paket}:KURULU-DEGIL(beklenen ${seri}) " ; continue ;;
+      esac
+      surum=$(echo "$kurulu" | sed -e "s/^${paket}-//" -e 's/^[0-9]*://' -e 's/-.*$//')
+      n=$(echo "$seri" | grep -o "[.]" | wc -l)
+      n=$((n + 1))
+      bulunan=$(echo "$surum" | cut -d. -f1-"$n")
+      if [ "$bulunan" != "$seri" ]; then
+        SAPMA="${SAPMA}${paket}:kurulu ${surum} != seri ${seri} "
+      fi
+    done
+    if [ -z "$BEKLENEN" ]; then
+      echo "durum=kapsam-disi"
+    elif [ -z "$SAPMA" ]; then
+      echo "durum=temiz|denetlenen=$(echo $BEKLENEN | wc -w)"
+    else
+      echo "durum=SAPMA|${SAPMA}"
+    fi
+  environment:
+    BEKLENEN: >-
+      {%- set out = [] -%}
+      {%- for e in (expected_pkg_major_versions | default([])) -%}
+      {%-   if e.group in group_names -%}
+      {%-     set _ = out.append(e.pkg ~ '|' ~ e.major) -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ out | join(' ') }}
+  register: _pkg_drift
+  changed_when: false
+  ignore_errors: true
+
+# TIME-03: TEK SAAT DÜZENLEYİCİ — saati yalnız
+# chronyd düzenlemelidir. İkinci düzenleyici (systemd-timesyncd, ntpd,
+# hipervizörün qemu-ga 'guest-set-time' RPC'si, Centrify adclient)
+# habersiz periyodik adımlama üretir; gözcü toleransı ttl-5 sn olduğundan
+# lider sıfırlanmasına kadar gider.
+- name: Saat düzenleyici envanteri (tek düzenleyici ilkesi)
+  ansible.builtin.shell: |
+    set -o pipefail
+    TSD=$(systemctl is-enabled systemd-timesyncd 2>/dev/null || echo yok)
+    NTPD=$(rpm -qa 'ntp' 'ntpsec' 'openntpd' 2>/dev/null | tr '\n' ',' | sed 's/,$//')
+    QGA=$(systemctl is-active qemu-guest-agent 2>/dev/null || echo yok)
+    QSET=yok
+    # Dört durum (chrony rolüyle aynı ayrım). Eski
+    # kod allow-rpcs satırında yoksa "engelli" diyordu; hiç liste yoksa
+    # (FILTER_RPC_ARGS tanımsız) qemu-ga TÜM RPC'lere — guest-set-time dahil —
+    # izin verir: bu IZINLI_VARSAYILAN'dır (yanlış "engelli" düzeltildi).
+    if [ -f /etc/sysconfig/qemu-ga ]; then
+      F=/etc/sysconfig/qemu-ga
+      if grep -qE '^[^#]*allow-rpcs=.*guest-set-time' "$F"; then QSET=IZINLI
+      elif grep -qE '^[^#]*block-rpcs=.*guest-set-time' "$F"; then QSET=engelli-blocklist
+      elif grep -qE '^[^#]*allow-rpcs=' "$F"; then QSET=engelli-izinlistesi-disi
+      else QSET=IZINLI_VARSAYILAN
+      fi
+    fi
+    ADC=$(command -v adinfo >/dev/null 2>&1 && echo var || echo yok)
+    # RTC yerel saatte tutuluyorsa: rtcsync ile cekirdek RTC alanina UTC
+    # yazar, kullanici alani yerel sanar; HER ACILISTA saat adimi olusur.
+    # (Kabuk blogunda kesme isareti YOK — arguman ayiricisi bozulur.)
+    RTC=$(timedatectl show -p LocalRTC --value 2>/dev/null || echo bilinmiyor)
+    case "$RTC" in yes|1|true) RTC=YEREL ;; no|0|false) RTC=UTC ;; *) RTC=bilinmiyor ;; esac
+    # leapsectz right/UTC ancak bu dosya varsa is gorur (tzdata).
+    LEAP=$(test -e /usr/share/zoneinfo/right/UTC && echo var || echo YOK)
+    SAPMA=temiz
+    if [ "$TSD" = "enabled" ] || [ -n "$NTPD" ] || { [ "${QSET#IZINLI}" != "$QSET" ] && [ "$QGA" = active ]; } || [ "$ADC" = "var" ] \
+       || [ "$RTC" = "YEREL" ] || [ "$LEAP" = "YOK" ]; then
+      SAPMA=SAPMA
+    fi
+    echo "timesyncd=${TSD}|ntp_pkg=${NTPD:-yok}|qemu_ga=${QGA}|guest_set_time=${QSET}|adclient=${ADC}|rtc=${RTC}|leap_verisi=${LEAP}|durum=${SAPMA}"
+  register: _time_regulator
+  changed_when: false
+  ignore_errors: true
+
+# DISK-03: inode doluluğu — küçük dosya birikimi (log/temp) df -h'de görünmez
+- name: Inode doluluk oranları (> %70 olanlar)
+  ansible.builtin.shell: |
+    set -o pipefail
+    df -Pi | awk 'NR>1 && $5+0 > 70 {print $6"|"$5}' | head -10
+    true
+  register: _inode_usage
+  changed_when: false
+  ignore_errors: true
+
+# SEC-CERT-01: sertifika son kullanma (yalnız TLS açıkken anlamlı) —
+# 30 günden az kalan sertifika rotasyon gerektirir.
+- name: TLS sertifika son kullanma kontrolü
+  ansible.builtin.shell: |
+    set -o pipefail
+    found=0
+    for c in {{ tls_dir_patroni | default('/etc/patroni/tls') }}/server.crt \
+             {{ tls_dir_etcd | default('/etc/etcd/tls') }}/server.crt \
+             {{ tls_dir_haproxy | default('/etc/haproxy/tls') }}/server.crt \
+             {{ tls_dir_pgbouncer | default('/etc/pgbouncer/tls') }}/server.crt \
+             {{ pgbackrest_tls_dir | default('/etc/pgbackrest/tls') }}/server.crt \
+             /etc/pgbackrest/tls-*/server.crt; do
+      # /etc/pgbackrest/tls-<stanza>/: ortak yedek sunucusunda küme başına;
+      # eşleşme yoksa desen olduğu gibi kalır ve aşağıdaki -r denetimi onu atlar.
+      [ -r "$c" ] || continue
+      found=1
+      END=$(openssl x509 -enddate -noout -in "$c" 2>/dev/null | cut -d= -f2)
+      END_EPOCH=$(date -d "$END" +%s 2>/dev/null || echo 0)
+      DAYS=$(( (END_EPOCH - $(date +%s)) / 86400 ))
+      echo "$c|expires=$END|days_left=$DAYS"
+    done
+    [ "$found" -eq 0 ] && echo "tls-disabled-or-no-certs"
+    true
+  register: _cert_expiry
+  changed_when: false
+  ignore_errors: true

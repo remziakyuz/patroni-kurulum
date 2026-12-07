@@ -1,0 +1,21 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# system.conf.d değişikliği PID1'in kendi (Manager) yapılandırmasıdır;
+# birim dosyası reload'u yetmez — daemon-reexec PID1'i yeniden çalıştırır
+# ve watchdog cihazını açar (canlıda RuntimeWatchdogUSec ile doğrulanır).
+- name: systemd daemon-reexec
+  ansible.builtin.systemd_service:
+    daemon_reexec: true
+
+- name: apply sysctl
+  ansible.builtin.command: sysctl --system
+  changed_when: false
+
+- name: reload udev watchdog
+  ansible.builtin.shell: |
+    set -e
+    udevadm control --reload
+    udevadm trigger --subsystem-match=watchdog
+    udevadm settle
+  changed_when: false

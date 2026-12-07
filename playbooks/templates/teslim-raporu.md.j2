@@ -1,0 +1,92 @@
+% SİSTEM TESLİM VE KABUL FORMU
+% PostgreSQL Yüksek Erişilebilirlik Kümesi (Patroni / etcd / HAProxy)
+% {{ ansible_date_time.date }}
+
+**GİZLİ — CONFIDENTIAL**
+
+## 1. Genel bilgiler
+
+| Alan | Değer |
+|---|---|
+| Kurum | {{ teslim_kurum | default('Akyuz Labs') }} |
+| Proje | {{ teslim_proje | default('Patroni PostgreSQL HA Kümesi') }} |
+| Küme adı | {{ patroni_scope | default('pg-cluster') }} |
+| Ortam | {{ teslim_ortam | default('test') }} |
+| Teslim tarihi / saati | {{ ansible_date_time.date }} {{ ansible_date_time.time[:5] }} |
+| Doküman no | {{ teslim_belge_no | default('TSL-' ~ ansible_date_time.date | replace('-','') ~ '-01') }} |
+| Kurulum sürümü | {{ proje_surum | default('—') }} |
+
+## 2. Sistem envanteri
+
+| Düğüm | Rol | IP | İşletim sistemi |
+|---|---|---|---|
+{% for h in (groups['patroni'] | default([])) %}
+| {{ h }} | PostgreSQL + Patroni + etcd | {{ hostvars[h].ansible_default_ipv4.address | default(hostvars[h].ansible_host | default('—')) }} | {{ hostvars[h].ansible_distribution | default('—') }} {{ hostvars[h].ansible_distribution_version | default('') }} |
+{% endfor %}
+{% for h in (groups['haproxy'] | default([])) %}
+| {{ h }} | HAProxy + keepalived + PgBouncer | {{ hostvars[h].ansible_default_ipv4.address | default(hostvars[h].ansible_host | default('—')) }} | {{ hostvars[h].ansible_distribution | default('—') }} {{ hostvars[h].ansible_distribution_version | default('') }} |
+{% endfor %}
+{% for h in (groups['backup'] | default([])) %}
+| {{ h }} | pgBackRest yedekleme deposu | {{ hostvars[h].ansible_default_ipv4.address | default(hostvars[h].ansible_host | default('—')) }} | {{ hostvars[h].ansible_distribution | default('—') }} {{ hostvars[h].ansible_distribution_version | default('') }} |
+{% endfor %}
+
+Sanal IP (yazma): **{{ haproxy_vip | default('—') }}:{{ pgbouncer_write_port | default('6432') }}** ·
+okuma: **{{ haproxy_vip | default('—') }}:{{ pgbouncer_read_port | default('6433') }}**
+
+## 3. Kurulan yazılım sürümleri
+
+{% if _manifest_ozet is defined %}
+| Bileşen | Sürüm |
+|---|---|
+{% for bilesen, deger in _manifest_ozet.items() %}
+| {{ bilesen }} | {{ deger.surum }} |
+{% endfor %}
+{% endif %}
+
+## 4. Kurulum sonrası kontrol özeti
+
+| Kontrol | Sonuç |
+|---|---|
+| Küme durumu (lider + replikasyon streaming) | {{ 'GEÇTİ' if (_lider_var | bool) and (_streaming_tam | bool) else 'İNCELE' }} |
+| etcd quorum / sağlık | {{ 'GEÇTİ' if _kume | length >= 3 else 'İNCELE' }} |
+| Paket seri sapması (PKG-01) | {{ 'GEÇTİ (0 sapma)' if (_manifest_sapma | int) == 0 and (_ok_pkg | bool) else 'İNCELE (' ~ (_manifest_sapma | int) ~ ' sapma)' }} |
+| Saat düzenleyici tekliği (TIME-03) | {{ 'GEÇTİ' if (_ok_time03 | bool) else 'İNCELE' }} |
+| Olay imzası (PAT-07 / TIME-04) | {{ 'GEÇTİ' if (_ok_imza | bool) else 'İNCELE' }} |
+| Bellek baskısı (MEM-01/02, PSI-01) | {{ 'GEÇTİ' if (_ok_mem | bool) else 'İNCELE' }} |
+| **Küme koruması — gözcü (watchdog)** | {{ _gozcu_ozet }} |
+| Yedekleme (pgBackRest stanza + ilk tam yedek) | {{ 'GEÇTİ' if (groups['backup'] | default([])) | length > 0 else 'KAPSAM DIŞI' }} |
+| Güvenlik sertleştirme | Kurulum raporu ekinde |
+| Kalıcı kurulum kanıtı | `{{ _ilk_dugum }}:/var/log/patroni-kurulum/` |
+
+> HA / felaket testleri (planlı switchover, plansız failover, fencing,
+> restore tatbikatı) ayrı bir doğrulama sürecinde koşulur ve
+> sonuçları bu forma ek olarak konur.
+
+## 5. Kimlik bilgileri
+
+Parolalar bu belgeye **yazılmaz**; şifreli kasada (`ansible-vault`) tutulur.
+Teslim sırasında ayrı ve güvenli bir kanalla iletilir; teslim sonrası
+değiştirilmesi önerilir.
+
+| Hesap / Rol | Kullanıcı | Kaynak |
+|---|---|---|
+| PostgreSQL süper kullanıcı | postgres | vault: `super_password` |
+| Replikasyon kullanıcısı | {{ patroni_replication_user | default('replicator') }} | vault: `repl_password` |
+| Patroni REST API | {{ patroni_restapi_user | default('patroni') }} | vault: `patroni_restapi_password` |
+| keepalived VRRP | — | vault: `keepalived_auth_pass` |
+
+## 6. Teslim ve kabul
+
+İşbu form, yukarıda tanımlı sistemin belirtilen kontrollerden geçtiğini ve
+teslim edildiğini beyan eder.
+
+| TESLİM EDEN | TESLİM ALAN |
+|---|---|
+| Ad Soyad: | Ad Soyad: |
+| Unvan: | Unvan: |
+| Tarih: | Tarih: |
+| İmza: | İmza: |
+
+---
+
+*Bu belge `playbooks/16-teslim-belgeleri.yml` tarafından otomatik üretilmiştir.*

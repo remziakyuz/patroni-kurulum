@@ -1,0 +1,206 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  13-stack-manifest.yml — KURULU paket seti (as-built) manifesti
+#
+#  NEDEN: depo içeriği zamanla kayar
+#  (ör. Satellite görünümü senkronlanınca etcd 3.7.1 gelir). "Bu
+#  küme hangi yığınla kuruldu?" sorusunun cevabı, kurulum anında KAYIT
+#  ALTINA alınmazsa sonradan üretilemez. Bu playbook her düğümde gerçekte
+#  KURULU sürümleri toplar, düğüme ve rapor dizinine yazar.
+#
+#  İLKE: bu playbook hiçbir şeyi DEĞİŞTİRMEZ (yalnız rpm sorgusu + dosya
+#  yazımı) ve kurulumu ASLA düşürmez — tüm toplama adımları hatasızdır.
+#
+#  Kullanım:
+#    ansible-playbook playbooks/13-stack-manifest.yml
+#    (patroni-infra-kur.yml sonunda otomatik koşar)
+#  Çıktı:
+#    düğümde   : /etc/patroni-kurulum/stack.json   (zaman damgası YOK →
+#                içerik yalnız YIĞIN DEĞİŞİNCE değişir; "ne zaman" bilgisi
+#                dosyanın mtime değeridir — idempotency korunur)
+#    controller: reports/stack-<damga>.json        (tüm düğümler birleşik)
+# =====================================================================
+
+- name: As-built paket seti — düğümlerden topla
+  hosts: all:!localhost
+  gather_facts: false
+  tags: [stack, manifest]
+  tasks:
+    # rpm -q kullanılır: ağ gerekmez, dnf metaverisi gerekmez.
+    # queryformat KULLANILMAZ — NEVRA satırı ayrıştırılır.
+    - name: Kurulu sürümleri sorgula
+      ansible.builtin.shell: |
+        set -o pipefail
+        for p in $PAKETLER; do
+          if [ "$p" = "kernel" ]; then
+            # As-built = ÇALIŞAN çekirdek. `rpm -q kernel | head -1` kurulu
+            # EN ESKİ çekirdeği verir (güvenlik adımı
+            # yeni çekirdek kurup reboot ettikten sonra manifest hâlâ eski
+            # sürümü yazardı). Kurulu daha yeni bir çekirdek varsa —
+            # yani bekleyen reboot — bu da açıkça belirtilir.
+            satir="kernel-$(uname -r)"
+            enyeni=$(rpm -q kernel 2>/dev/null | tail -1)
+            if [ -n "$enyeni" ] && [ "$enyeni" != "$satir" ]; then
+              satir="$satir (kurulu-en-yeni: $enyeni — bekleyen reboot)"
+            fi
+          else
+            satir=$(rpm -q "$p" 2>/dev/null | head -1)
+          fi
+          case "$satir" in
+            *"is not installed"*|"") satir=yok ;;
+          esac
+          echo "$p|$satir"
+        done
+      environment:
+        PAKETLER: >-
+          {{ (expected_pkg_major_versions
+              | selectattr('group', 'in', group_names)
+              | map(attribute='pkg') | list
+              + stack_manifest_extra_packages) | unique | join(' ') }}
+      register: _stack_raw
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Manifest verisini oluştur
+      ansible.builtin.set_fact:
+        _stack_paketler: >-
+          {{ dict((_stack_raw.stdout_lines | default([]))
+                  | map('split', '|', 1) | list) }}
+
+    # Kurulu seri, beyan edilen seriden farklıysa SAPMA (bilgi kipi —
+    # bu playbook kurulumu durdurmaz; denetim raporda görünür).
+    - name: Seri sapmalarını hesapla
+      ansible.builtin.set_fact:
+        _stack_sapma: >-
+          {%- set out = [] -%}
+          {%- for e in expected_pkg_major_versions -%}
+          {%-   if e.group in group_names -%}
+          {%-     set kurulu = _stack_paketler.get(e.pkg, 'yok') -%}
+          {%-     if kurulu == 'yok' -%}
+          {%-       set _ = out.append(e.pkg ~ ': KURULU DEGIL (beklenen seri ' ~ e.major ~ ')') -%}
+          {%-     else -%}
+          {%-       set ver = kurulu | regex_replace('^' ~ e.pkg ~ '-', '') | regex_replace('-.*$', '') -%}
+          {%-       set n = (e.major | string).split('.') | length -%}
+          {%-       if (ver.split('.')[:n] | join('.')) != (e.major | string) -%}
+          {%-         set _ = out.append(e.pkg ~ ': kurulu ' ~ ver ~ ' != beklenen seri ' ~ e.major) -%}
+          {%-       endif -%}
+          {%-     endif -%}
+          {%-   endif -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: /etc/patroni-kurulum dizini
+      ansible.builtin.file:
+        path: /etc/patroni-kurulum
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: "Düğüm manifesti: /etc/patroni-kurulum/stack.json"
+      ansible.builtin.copy:
+        dest: /etc/patroni-kurulum/stack.json
+        owner: root
+        group: root
+        mode: "0644"
+        # Zaman damgası BİLİNÇLİ olarak yok: dosya yalnız yığın
+        # değiştiğinde 'changed' olur (kayıt zamanı = dosyanın mtime'ı).
+        content: "{{ _stack_manifest | to_nice_json }}\n"
+      vars:
+        _stack_manifest:
+          proje_surum: "{{ proje_surum }}"
+          dugum: "{{ inventory_hostname }}"
+          gruplar: >-
+            {{ group_names | difference(stack_manifest_ignored_groups | default([]))
+               | sort }}
+          beklenen_seriler: >-
+            {{ dict(expected_pkg_major_versions
+                    | selectattr('group', 'in', group_names)
+                    | map(attribute='pkg') | zip(
+                      expected_pkg_major_versions
+                      | selectattr('group', 'in', group_names)
+                      | map(attribute='major'))) }}
+          sabitlemeler: "{{ pkg_version_pins | default({}) }}"
+          kurulu_paketler: "{{ _stack_paketler }}"
+          seri_sapmalari: "{{ _stack_sapma }}"
+
+    - name: "SAPMA — kurulu seri beyan edilenden farklı"
+      ansible.builtin.debug:
+        msg: "SAPMA ({{ inventory_hostname }}): {{ _stack_sapma | join(' ; ') }}"
+      when: _stack_sapma | length > 0
+
+    # Kurulum SONU = as-built taban çizgisi: kurulumun yaptığı tüm /etc
+    # değişiklikleri AIDE tabanına alınır.
+    - name: Kurulum sonu AIDE taban çizgisi
+      ansible.builtin.import_tasks: tasks/aide-taban-guncelle.yml
+      become: true
+
+- name: As-built paket seti — birleşik rapor
+  hosts: localhost
+  gather_facts: false
+  tags: [stack, manifest]
+  tasks:
+    - name: Rapor zaman damgası
+      ansible.builtin.set_fact:
+        _stack_ts: "{{ lookup('pipe', 'date \"+%Y-%m-%d-%H%M\"') }}"
+        _stack_ts_iso: "{{ lookup('pipe', 'date -Is') }}"
+
+    # RAPORLAMA KURULUMU DÜŞÜRMEZ: uzun süren BAŞARILI kurulum, yalnız
+    # controller tarafındaki bu rapor yüzünden "failed" işaretlenmemelidir.
+    # Kalıcı kanıt zaten her düğümde
+    # /etc/patroni-kurulum/stack.json olarak yazılmıştır; buradaki birleşik
+    # dosya kolaylıktır. Bu yüzden blok/rescue ile korunur.
+    - name: Birleşik manifest (hata kurulumu düşürmez)
+      block:
+        - name: reports/ dizini
+          ansible.builtin.file:
+            path: "{{ proje_rapor_dizin }}"
+            state: directory
+            mode: "0755"
+
+        - name: "Birleşik manifest: reports/stack-{{ _stack_ts }}.json"
+          ansible.builtin.copy:
+            dest: "{{ proje_rapor_dizin }}/stack-{{ _stack_ts }}.json"
+            mode: "0644"
+            content: "{{ _toplu | to_nice_json }}\n"
+          vars:
+            _toplu:
+              proje_surum: "{{ proje_surum }}"
+              olusturulma: "{{ _stack_ts_iso }}"
+              dugumler: >-
+                {%- set d = {} -%}
+                {%- for h in groups['all'] | difference(['localhost']) | sort -%}
+                {%-   set _ = d.update({h: {
+                        'gruplar': hostvars[h].group_names | default([])
+                                     | difference(stack_manifest_ignored_groups | default([])) | sort,
+                        'kurulu_paketler': hostvars[h]._stack_paketler | default({}),
+                        'seri_sapmalari': hostvars[h]._stack_sapma | default([])}}) -%}
+                {%- endfor -%}
+                {{ d }}
+
+        # Kalıcı kopya: controller reports/ AWX/EE'de geçicidir
+        - name: Raporu ilk patroni düğümüne yayınla
+          ansible.builtin.include_role:
+            name: rapor_yayin
+          vars:
+            rapor_yayin_dosyalar:
+              - "{{ proje_rapor_dizin }}/stack-{{ _stack_ts }}.json"
+
+        - name: "Manifest hazır"
+          ansible.builtin.debug:
+            msg:
+              - "As-built manifest : {{ proje_rapor_dizin }}/stack-{{ _stack_ts }}.json"
+              - "Kalıcı kopya      : {{ (groups['patroni'] | default(['-']) | sort)[0] }}:/var/log/patroni-kurulum/"
+              - "Düğüm manifestleri: /etc/patroni-kurulum/stack.json"
+      rescue:
+        - name: "SORUN — birleşik manifest YAZILAMADI (kurulum etkilenmedi)"
+          ansible.builtin.debug:
+            msg: >-
+              SORUN: controller tarafındaki birleşik manifest üretilemedi
+              ({{ ansible_failed_result.msg | default('neden bilinmiyor') | truncate(200) }}).
+              Kurulum bundan ETKİLENMEZ: kalıcı kayıt her düğümde
+              /etc/patroni-kurulum/stack.json dosyasındadır ve yazılmıştır.
+              AWX/EE koşumlarında controller tarafı zaten geçicidir.

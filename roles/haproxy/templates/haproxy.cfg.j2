@@ -1,0 +1,190 @@
+{# check-ssl + verifyhost: her backend yalnız KENDİ
+   sertifikasıyla kabul edilir. Eski gerekçe ("SAN'da IP değil hostname var,
+   verifyhost yapılamaz") YANLIŞTI — SAN hem FQDN hem IP taşır (örnek:
+   DNS:patroni01.example.com, IP:10.10.0.44, IP:10.20.0.54,
+   IP:127.0.0.1). verifyhost SAN'daki DNS adıyla eşleştirilir; FQDN, nodes
+   listesinden backend IP'siyle bulunur. Yalnız CA doğrulaması, aynı CA'dan
+   sertifikası olan HERHANGİ bir düğümün backend yerine geçmesine izin verirdi. #}
+{# Sunucu başına bağlantı tavanı: HAProxy, PG'ye LB
+   üzerinden giden TÜM bağlantıların SERT tavanıdır — PgBouncer havuz sayısı
+   (joker [databases] ile her db/kullanıcı çifti ayrı havuz açar) ve PgBouncer'ı
+   atlayan doğrudan 5432/5433 istemcileri ne olursa olsun PG dolmaz. Tavan =
+   PgBouncer instance bütçesi: (max_connections − superuser_reserved −
+   headroom) / LB sayısı; headroom LB DIŞI doğrudan bağlantılara (Patroni,
+   izleme, pgBackRest) kalır. Tavan dolunca yeni bağlantı HATA ALMAZ, en
+   çok 'timeout queue' kadar kuyrukta bekler. #}
+{% set _srv_maxconn = haproxy_server_maxconn | default(((pg_max_connections | int) - (pg_superuser_reserved_connections | default(5) | int) - (auto_tune_pgbouncer_headroom | default(10) | int)) // ([groups['haproxy'] | default([]) | length, 1] | max)) %}
+{# LB başına toplam = PgBouncer kotası + doğrudan kota. #}
+{% set _direct_maxconn = haproxy_direct_maxconn | default(10) | int %}
+{% set _pgb_maxconn = [(_srv_maxconn | int) - _direct_maxconn, 1] | max %}
+{% set _checkssl = (' check-ssl verify required ca-file ' ~ tls_dir_haproxy ~ '/ca.crt') if (infra_tls_enabled | bool) else '' %}
+global
+    maxconn {{ haproxy_maxconn | default(10000) }}
+    nbthread {{ haproxy_nbthread | default(4) }}
+    log /dev/log local0
+    log /dev/log local1 notice
+    chroot /var/lib/haproxy
+    stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+    # İzleme soketi: PCP haproxy PMDA'sı yalnız
+    # 'show stat/info' okur — admin yetkisi gerekmez. level user: sunucu
+    # kapatma/ağırlık değiştirme gibi komutlar reddedilir. Sahip/grup
+    # DEĞİŞTİRİLMEZ (mode 600, root): 'group haproxy' chown ister ve
+    # sertleştirilmiş birimde CAP_CHOWN yok → yeni worker bağlanamaz,
+    # reload sessizce eski yapılandırmada kalır.
+    stats socket {{ pcp_haproxy_socket }} mode 600 level user
+    user haproxy
+    group haproxy
+    # Reload sonrası ESKİ worker'ın azami ömrü. Tanımsızken
+    # eski worker'lar açık oturumlar bitene dek GÜNLERCE yaşar:
+    # eski yapılandırmayla denetim yapar, admin
+    # soketine yanıt verir, sunucu maxconn tavanı her worker'da AYRI sayılır.
+    # Süre dolunca eski worker'ın kalan oturumları kapatılır. 8h = veri
+    # düzlemi timeout client/server politikası (uzun sessiz pg_dump/CREATE
+    # INDEX reload yüzünden kesilmez). CAP_KILL ile eski
+    # worker yumuşak durdurmaya girer ve oturumları bitince zaten çıkar;
+    # bu satır yalnız üst sınırdır.
+    hard-stop-after {{ haproxy_hard_stop_after | default('8h') }}
+    # 'daemon' YOK: systemd birimi haproxy'yi -Ws (master-worker, foreground)
+    # ile başlatır. HAProxy 3.x'te 'daemon' + -Ws çakışır ve her başlatmada
+    # "'daemon' is not compatible with -Ws ... ignoring" uyarısı üretir
+    # (pgdg-rhel9-extras HAProxy 3.4.2'ye yükseltme sonrası görüldü).
+{% if infra_tls_enabled | bool %}
+    # Modern TLS varsayılanları (stats HTTPS ve check-ssl için)
+    ssl-default-bind-options ssl-min-ver TLSv1.2 no-tls-tickets
+    ssl-default-server-options ssl-min-ver TLSv1.2 no-tls-tickets
+{% endif %}
+
+defaults
+    log global
+    mode tcp
+    option tcplog
+    option dontlognull
+    option tcp-check
+    # tcpka: istemci+sunucu yönünde kernel TCP keepalive — ölü uçlar (çöken
+    # istemci, kopan ağ) keepalive'la tespit edilir; böylece yüksek
+    # client/server timeout'u güvenle kullanılabilir. Sessiz-uzun DB
+    # işlemleri (CREATE INDEX, pg_dump, uzun txn) 5m'de kesiliyordu.
+    option tcpka
+    timeout connect {{ haproxy_timeout_connect | default('5s') }}
+    timeout client  {{ haproxy_timeout_client  | default('8h') }}
+    timeout server  {{ haproxy_timeout_server  | default('8h') }}
+    # Sağlık denetimi OKUMA zaman aşımı. Tanımsızken
+    # HAProxy denetimin tamamına 'inter'i (500 ms; geçişte fastinter 250 ms)
+    # uygular: yük altında Patroni REST 250-500 ms'yi aşınca sağlıklı birincil
+    # DOWN → shutdown-sessions tüm yazma oturumlarını keser → rise 1 ile UP →
+    # yükün kendi ürettiği kesinti döngüsü. 'timeout check' tanımlıyken
+    # BAĞLANTI zaman aşımı min(timeout connect, inter) olarak kalır (ölü/
+    # kapalı düğüm tespiti hızı DEĞİŞMEZ); yalnız yanıt bekleme süresi uzar.
+    timeout check   {{ haproxy_timeout_check | default('2s') }}
+    # Sunucu maxconn doluyken bağlantının kuyrukta en çok bekleme süresi.
+    timeout queue   {{ haproxy_timeout_queue | default('5s') }}
+    retries 3
+
+# ── Yazma trafiği → sadece primary ─────────────────────────────────
+# VERİ DÜZLEMİ: mode tcp PASS-THROUGH. TLS açıkken PostgreSQL kendi TLS'ini
+# uçtan uca yapar; HAProxy şifreli baytları açmadan yönlendirir (server
+# satırında 'ssl' YOK). KONTROL DÜZLEMİ: health-check Patroni REST'e (8008);
+# REST HTTPS olunca 'check-ssl' ile TLS üzerinden doğrulanır.
+# /patroni endpoint'i her nodda HTTP 200 döndürür; body'deki "role" alanı
+# ile rol belirlenir → 503 RST sorunu tamamen ortadan kalkar.
+# Yazma tavanı ÖN UÇLARDA: sunucu satırında maxconn +
+# 'balance first' birlikte kullanılamaz — ilk sunucu dolunca 'first'
+# sıradaki UP sunucuya taşar; iki düğüm "primary" görünürse (bkz.
+# pg_primary 'balance first' notu) yazmalar ikincisine gider. Ön uç tavanında fazlası çekirdek
+# backlog'unda bekler, sunucu seçimi etkilenmez.
+# İki ön uç, iki kota: PgBouncer yalnız yerel pgb_write'tan gelir.
+frontend pgb_write
+    bind 127.0.0.1:{{ haproxy_pgb_write_port }}
+    maxconn {{ _pgb_maxconn }}
+    default_backend pg_primary
+
+# Doğrudan (PgBouncer dışı) yazma — kaynak listesi güvenlik duvarında.
+frontend pg_write
+    bind *:{{ haproxy_write_port }}
+    # HIZLI RET: ön uç 'maxconn 10' ile dolunca yeni
+    # bağlantı çekirdek backlog'unda bekliyordu — el sıkışması tamam
+    # görünen istemci (connect_timeout'suz libpq) SÜRESİZ asılıyordu;
+    # 'timeout queue' burada hiç devreye girmez. Artık
+    # kota aşan bağlantı ANINDA kapatılır; maxconn yalnız üst emniyet.
+    maxconn {{ _direct_maxconn + 50 }}
+    tcp-request connection reject if { fe_conn gt {{ _direct_maxconn }} }
+    default_backend pg_primary
+
+backend pg_primary
+    # balance first: yazma trafiği HER ZAMAN tek sunucuya.
+    # Varsayılan roundrobin'de iki düğüm aynı anda "primary" görünürse (pause
+    # altında elle promote, başarısız demote) yazmalar İKİSİNE dağılırdı →
+    # split-brain yazma. 'first' ile ikinci "primary" yalnız birincisi DOWN
+    # olunca trafik alır. Seçim gövdedeki role (pg_is_in_recovery) iledir —
+    # lider kilidi DEĞİL; bu satır o durumda tek hedef garantisidir.
+    balance first
+    option httpchk
+    http-check send meth GET uri /patroni ver HTTP/1.1 hdr Connection close
+    http-check expect min-recv -1 string "role\": \"primary\""
+    # state de doğrulanır: /patroni her durumda 200 döner; role eşleşse bile
+    # PG çalışmıyorsa (starting/stopped/crashed) düğüm havuzdan düşmeli.
+    http-check expect min-recv -1 string "state\": \"running\""
+{% for node in patroni_nodes %}
+    server {{ node.name }} {{ node.ip }}:{{ patroni_pg_port }} check port {{ patroni_rest_port }}{{ _checkssl }}{{ (' verifyhost ' ~ (nodes | selectattr('public_ip', 'equalto', node.ip) | map(attribute='name') | first | default(node.name))) if (infra_tls_enabled | bool) else '' }} inter {{ haproxy_check_interval | default('500ms') }} downinter {{ haproxy_check_downinter | default('250ms') }} fastinter {{ haproxy_check_fastinter | default('250ms') }} rise {{ haproxy_check_rise | default(1) }} fall {{ haproxy_check_fall | default(2) }}{{ ' on-marked-down shutdown-sessions' if (haproxy_check_shutdown_sessions | default(true) | bool) else '' }}
+{% endfor %}
+
+# ── Okuma trafiği → replikalar ──────────────────────────────────────
+# /patroni endpoint'i; body'de "role":"replica" eşleşmesi → UP
+# Yük dengeleme: leastconn (en az bağlantılı sunucuya)
+frontend pgb_read
+    bind 127.0.0.1:{{ haproxy_pgb_read_port }}
+    maxconn {{ _pgb_maxconn }}
+    default_backend pg_replicas
+
+frontend pg_read
+    bind *:{{ haproxy_read_port }}
+    # HIZLI RET: ön uç 'maxconn 10' ile dolunca yeni
+    # bağlantı çekirdek backlog'unda bekliyordu — el sıkışması tamam
+    # görünen istemci (connect_timeout'suz libpq) SÜRESİZ asılıyordu;
+    # 'timeout queue' burada hiç devreye girmez. Artık
+    # kota aşan bağlantı ANINDA kapatılır; maxconn yalnız üst emniyet.
+    maxconn {{ _direct_maxconn + 50 }}
+    tcp-request connection reject if { fe_conn gt {{ _direct_maxconn }} }
+    default_backend pg_replicas
+
+backend pg_replicas
+    balance leastconn
+    option httpchk
+    http-check send meth GET uri /patroni ver HTTP/1.1 hdr Connection close
+    http-check expect min-recv -1 string "role\": \"replica\""
+    # state: PG süreç durumu (starting/stopped/crashed replika UP kalmasın).
+    http-check expect min-recv -1 string "state\": \"running\""
+    # replication_state: 'state: running' REPLİKASYONU
+    # göstermez — WAL bağlantısı kopmuş ("in archive recovery") replika PG
+    # çalıştığı için running kalır ve bayat veri sunar. Lag-guard streaming
+    # olmayanı 'unknown' sayıp "health-check düşürür" diye dokunmaz; bu
+    # denetim olmasa iki katman da yakalamazdı. Replikada "replication_state":
+    # "streaming" alanı mevcut (Patroni 4.1.5). Lag eşiği lag-guard'ındır.
+    http-check expect min-recv -1 string "replication_state\": \"streaming\""
+{% for node in patroni_nodes %}
+    server {{ node.name }} {{ node.ip }}:{{ patroni_pg_port }} check port {{ patroni_rest_port }}{{ _checkssl }}{{ (' verifyhost ' ~ (nodes | selectattr('public_ip', 'equalto', node.ip) | map(attribute='name') | first | default(node.name))) if (infra_tls_enabled | bool) else '' }} inter {{ haproxy_check_interval | default('500ms') }} downinter {{ haproxy_check_downinter | default('250ms') }} fastinter {{ haproxy_check_fastinter | default('250ms') }} rise {{ haproxy_check_rise | default(1) }} fall {{ haproxy_check_fall | default(2) }} maxconn {{ _srv_maxconn }}{{ ' on-marked-down shutdown-sessions' if (haproxy_check_shutdown_sessions | default(true) | bool) else '' }}
+{% endfor %}
+
+# ── İstatistik paneli ───────────────────────────────────────────────
+# Erişim: http{{ 's' if (infra_tls_enabled | bool) else '' }}://{{ haproxy_vip }}:{{ haproxy_stats_port }}/
+# Kullanıcı: {{ haproxy_stats_user }} / vault_haproxy_stats_pass
+listen stats
+    bind *:{{ haproxy_stats_port }}{% if infra_tls_enabled | bool %} ssl crt {{ tls_dir_haproxy }}/stats.pem{% endif %}
+
+    mode http
+    # Log hijyeni: keepalived chk_haproxy panele 2 sn'de bir
+    # istek atar — her biri bir log satırıydı (LB başına ~43.000 satır/gün).
+    # Yalnız hatalı/anormal istekler loglanır.
+    option dontlog-normal
+    # HTTP panel: defaults'taki 8h veri-düzlemi timeout'u burada gereksiz —
+    # boşta kalan tarayıcı oturumları 10 dakikada kapansın.
+    timeout client 10m
+    timeout server 10m
+    stats enable
+    stats uri /
+    stats refresh 5s
+    stats show-legends
+    stats show-node
+    stats show-desc "Patroni pg-cluster — HAProxy"
+    stats auth {{ haproxy_stats_user }}:{{ haproxy_stats_pass }}
+    stats admin if TRUE

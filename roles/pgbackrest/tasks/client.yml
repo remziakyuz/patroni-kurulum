@@ -1,0 +1,214 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  pgBackRest İSTEMCİ kurulumu (patroni grubu)
+#  Arşiv/yedek süreçleri postgres kullanıcısıyla koşar (PGDATA erişimi).
+# =====================================================================
+
+# libssh2 (pgbackrest bağımlılığı) EPEL'den gelir; setup_repos: auto →
+# mevcut depolardan (ör. Satellite) sağlanabiliyorsa harici depo kurulmaz.
+- name: EPEL deposunu gerekiyorsa kur (repo_setup)
+  ansible.builtin.include_role:
+    name: repo_setup
+  vars:
+    repo_setup_pgdg: false
+    repo_setup_epel: true
+    repo_probe_packages:
+      - pgbackrest
+      - libssh2
+
+- name: pgbackrest paketi (PGDG deposu common rolüyle zaten kurulu)
+  ansible.builtin.dnf:
+    name: "{{ (pkg_spec | default({})).pgbackrest | default('pgbackrest') }}"
+    state: present
+
+# pgBackRest istemci ile depo sunucusu arasında AYNI sürümü ister (uzak
+# protokol karşılaşmasında sürüm denetlenir); tutmazsa archive-push hata
+# verir ve pg_wal birikir. Ortak yedek sunucusu başka bir kümenin kurulduğu
+# günkü sürümde kalabilir: farkı kurulumda yakala.
+- name: pgBackRest sürümü (düğüm ve yedek sunucusu)
+  ansible.builtin.command: pgbackrest version
+  register: _pgb_surum_dugum
+  changed_when: false
+  check_mode: false   # salt okunur yoklama
+
+- name: pgBackRest sürümü (yedek sunucusu)
+  ansible.builtin.command: pgbackrest version
+  register: _pgb_surum_depo
+  changed_when: false
+  check_mode: false   # salt okunur yoklama
+  delegate_to: "{{ groups['backup'][0] }}"
+  run_once: true
+
+- name: pgBackRest sürümü düğümde ve yedek sunucusunda aynı
+  ansible.builtin.assert:
+    that: (_pgb_surum_dugum.stdout | trim) == (_pgb_surum_depo.stdout | trim)
+    fail_msg: >-
+      Sürüm uyuşmuyor: düğüm '{{ _pgb_surum_dugum.stdout | trim }}', yedek
+      sunucusu '{{ _pgb_surum_depo.stdout | trim }}'. Arşivleme çalışmaz.
+      Yedek sunucusu ortaksa sürüm ortak bakımda (bütün kümeler birlikte)
+      yükseltilir; ya da bu kümede pkg_version_pins ile aynı sürüm sabitlenir.
+    quiet: true
+
+- name: Yapılandırma, log ve spool dizinleri
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ pgbackrest_client_user }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: /etc/pgbackrest, owner: root, mode: "0750" }
+    - { path: /var/log/pgbackrest, owner: "{{ pgbackrest_client_user }}", mode: "0750" }
+    # spool: async arşiv durum dizini (yalnız pgbackrest_archive_async=true iken kullanılır)
+    - { path: "{{ pgbackrest_spool_path }}", owner: "{{ pgbackrest_client_user }}", mode: "0750" }
+  loop_control:
+    label: "{{ item.path }}"
+
+# ── TLS sertifikaları (postgres grubu paket kurulumundan beri mevcut) ─
+- name: TLS sertifikaları
+  ansible.builtin.include_tasks: certs.yml
+
+# ── Yapılandırma ─────────────────────────────────────────────────────
+- name: pgbackrest.conf (istemci)
+  ansible.builtin.template:
+    src: pgbackrest-client.conf.j2
+    dest: /etc/pgbackrest/pgbackrest.conf
+    owner: root
+    group: "{{ pgbackrest_client_user }}"
+    mode: "0640"
+  notify: restart pgbackrest tls-server
+
+# Repo host'un backup-standby/check için düğüme bağlanabilmesi: her PG
+# düğümü de TLS server çalıştırır ([K9] "Setup TLS Server").
+- name: pgbackrest TLS server systemd unit (postgres kullanıcısı)
+  ansible.builtin.template:
+    src: pgbackrest-tls-server.service.j2
+    dest: /etc/systemd/system/pgbackrest-tls-server.service
+    owner: root
+    group: root
+    mode: "0644"
+  vars:
+    pgbackrest_service_user: "{{ pgbackrest_client_user }}"
+  notify: restart pgbackrest tls-server
+
+- name: pgbackrest TLS server etkin ve çalışıyor
+  ansible.builtin.systemd:
+    name: pgbackrest-tls-server
+    state: started
+    enabled: true
+    daemon_reload: true
+
+- name: "Firewalld: {{ pgbackrest_tls_port }}/tcp yalnız repo host'tan"
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule family="ipv4" source address="{{ pgbackrest_repo_host }}/32"
+      port port="{{ pgbackrest_tls_port }}" protocol="tcp" accept
+    permanent: true
+    immediate: true
+    state: enabled
+
+# SEÇENEK 3 (repo2): merkezi sunucu backup-standby/check için düğümün
+# tls-server'ına bağlanır → kaynak IP izni. firewalld rich rule hostname
+# kabul etmez — pgbackrest_repo2_host IPv4 OLMALI (preflight zorlar;
+# FQDN kullanılacaksa IP'sini yazın — paket README'sinde belirtilir).
+- name: "Firewalld: {{ pgbackrest_tls_port }}/tcp merkezi repo2 sunucusundan"
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule family="ipv4" source address="{{ pgbackrest_repo2_host }}/32"
+      port port="{{ pgbackrest_tls_port }}" protocol="tcp" accept
+    permanent: true
+    immediate: true
+    state: enabled
+  when:
+    - pgbackrest_repo2_enabled | bool
+    - pgbackrest_repo2_host is match('^\d{1,3}(\.\d{1,3}){3}$')
+
+- name: logrotate — pgbackrest (istemci logları)
+  ansible.builtin.copy:
+    dest: /etc/logrotate.d/pgbackrest
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # pgBackRest log rotasyonu — ansible tarafından yönetilir (pgbackrest rolü)
+      /var/log/pgbackrest/*.log {
+          su {{ pgbackrest_client_user }} {{ pgbackrest_client_user }}
+          weekly
+          rotate 8
+          maxsize 100M
+          missingok
+          notifempty
+          compress
+          delaycompress
+          copytruncate
+      }
+
+# -- WAL arşiv bekçisi ------------------------------------
+# Toplu kapanma/açılış ya da lider değişiminden sonra eski zaman çizgisi
+# parçasında takılan arşivleyiciyi kendiliğinden açar (lab: 12 gün arşivsiz
+# kalındı, kimse görmedi). YÜK: tur başına yerel tek SQL; ortak yük yok.
+# GEÇİŞ ANI: birim ilk kez başlarken tek bir SQL koşar; 2000 VM'ye aynı anda
+# uygulansa da her düğüm yalnız kendi yereline dokunur.
+- name: pg-arsiv-bekcisi betiği
+  ansible.builtin.template:
+    src: pg-arsiv-bekcisi.sh.j2
+    dest: /usr/local/sbin/pg-arsiv-bekcisi.sh
+    owner: root
+    group: root
+    mode: "0755"
+  notify: restart pg-arsiv-bekcisi
+
+- name: pg-arsiv-bekcisi systemd birimi (sürekli süreç, postgres kullanıcısı)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/pg-arsiv-bekcisi.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # ansible tarafından yönetilir (pgbackrest rolü) - elle düzenlemeyin
+      [Unit]
+      Description=WAL arsiv bekcisi (takili arsivleyiciyi fark eder, bilinen sinifi onarir)
+      After=network-online.target patroni.service
+
+      [Service]
+      Type=simple
+      User={{ pgbackrest_client_user }}
+      Group={{ pgbackrest_client_user }}
+      RuntimeDirectory=pg-arsiv-bekcisi
+      RuntimeDirectoryMode=0755
+      ExecStart=/usr/local/sbin/pg-arsiv-bekcisi.sh
+      Restart=on-failure
+      RestartSec=30
+      # HA düğümünde her ek servis sınırlı çalışır
+      CPUQuota=10%
+      MemoryMax=128M
+      OOMScoreAdjust=800
+      Nice=10
+
+      [Install]
+      WantedBy=multi-user.target
+  register: _bekci_birim
+  notify: restart pg-arsiv-bekcisi
+
+# Kuru koşuda birim dosyası henüz yazılmamışsa systemd modülü "servis yok"
+# diye düşer; yalnız o durumda atlanır (kurulu sistemde kuru koşu denetler).
+- name: pg-arsiv-bekcisi etkin ve çalışıyor
+  ansible.builtin.systemd:
+    name: pg-arsiv-bekcisi.service
+    enabled: true
+    state: started
+    daemon_reload: true
+  when:
+    - pgbackrest_arsiv_bekcisi_enabled | bool
+    - not (ansible_check_mode and _bekci_birim is changed)
+
+- name: pg-arsiv-bekcisi devre dışı (pgbackrest_arsiv_bekcisi_enabled=false)
+  ansible.builtin.systemd:
+    name: pg-arsiv-bekcisi.service
+    enabled: false
+    state: stopped
+  # Birim hiç kurulmamışsa (ilk koşuda kapalı) systemd modülü "servis yok" der
+  failed_when: false
+  when: not (pgbackrest_arsiv_bekcisi_enabled | bool)

@@ -1,0 +1,47 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# ipa_auth rolü giriş sözleşmesi (enterprise arg validation deseni —
+# auto_tune/os_tune/meta ile aynı yaklaşım). Yalnızca en kritik/örneklenen
+# değişkenler doğrulanır; tam liste defaults/main.yml'dedir.
+argument_specs:
+  main:
+    short_description: FreeIPA/IdM tabanlı PAM/SSSD kimlik doğrulaması
+    description:
+      - Çalışan Patroni + PgBouncer kümesinde uygulama servis hesaplarını
+        ve insan kullanıcıları merkezi olarak FreeIPA'dan doğrular.
+      - superuser/replicator daima yerel scram kalır; rol o satırlara dokunmaz.
+      - Ana kuruluma dahil değildir; ayrı playbook ile devreye alınır.
+    options:
+      ipa_auth_enabled:
+        type: bool
+        default: false
+        description: Ana anahtar — false iken playbook fail-fast eder, hiçbir değişiklik yapılmaz
+      ipa_auth_realm:
+        type: str
+        default: "domain_suffix | upper (ör. EXAMPLE.COM)"
+        description: Beklenen IPA Kerberos realm'i (kayıt doğrulaması için)
+      ipa_auth_umbrella_role:
+        type: str
+        default: "ipa_login"
+        description: pg_hba'nın (+role) eşleştiği NOLOGIN umbrella grup rolü
+      ipa_auth_pg_source_cidrs:
+        type: list
+        elements: str
+        required: false
+        description: IPA bağlantılarının geldiği kaynak ağ(lar); boşsa assert uyarır
+      ipa_auth_service_accounts:
+        type: list
+        elements: dict
+        required: false
+        description: Uygulama servis hesapları ({name, grants}) — LOGIN, umbrella üyesi
+      ipa_auth_group_roles:
+        type: list
+        elements: dict
+        required: false
+        description: İnsan yetki grupları ({name, grants}) — NOLOGIN, yetki mirası
+      ipa_auth_human_users:
+        type: list
+        elements: dict
+        required: false
+        description: İnsan LOGIN rolleri ({name, group, options?})

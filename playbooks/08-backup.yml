@@ -1,0 +1,421 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  08-backup.yml — pgBackRest yedekleme altyapısı (OPSİYONEL, ÇİFT YÖNLÜ)
+#
+#  MOD SEÇİMİ (sıfırdan kurulum ve mevcut küme — her ikisi de yakınsar):
+#    YEDEKLİ   : inventory'de 'backup' grubu tanımlı (+ VM açık).
+#                → repo host kurulur, Patroni'de arşivleme AÇILIR.
+#    YEDEKSİZ  : backup grubunu inventory'den çıkarın/yorumlayın (önerilen)
+#                VEYA -e backup_enabled=false geçin.
+#                → backup host'a HİÇ dokunulmaz (dinamik boş grup),
+#                  mevcut kümede arşivleme KAPATILIR (çift yönlü yakınsama).
+#    ÖLÜ HOST  : grup tanımlı ama VM kapalıysa 00-preflight kurulumu
+#                BAŞLAMADAN durdurur (ölü repoya arşiv = pg_wal dolar).
+#                Bilinçli devam: -e backup_enabled=false
+#                [+ hosts:all play'leri için --limit 'all:!backup'].
+#
+#  Akış: repo host → PG istemcileri → Patroni arşiv yakınsaması →
+#        stanza-create + check + İLK FULL yedek.
+#
+#  Kullanım:
+#    ansible-playbook playbooks/08-backup.yml
+#    ansible-playbook playbooks/08-backup.yml --tags pgbackrest   # yalnız kurulum
+#    ansible-playbook playbooks/08-backup.yml --tags stanza       # stanza+yedek
+#    ansible-playbook playbooks/08-backup.yml -e backup_enabled=false  # kapat
+#
+#  Plan/tatbikat runbook: docs/tr/yedekleme-pgbackrest-plani.md
+# =====================================================================
+
+# --- 0) Mod bildirimi + dinamik hedef grubu ---------------------------
+#  backup_active: yalnız backup_enabled=true iken dolan dinamik grup.
+#  Devre dışıyken sonraki play'ler "no hosts matched" ile TEMİZ atlanır —
+#  backup host'a bağlantı bile denenmez (ölü VM koşuyu bozamaz).
+# AIDE onaylı değişiklik aralığının başı (yalnız denetleyicide değişken)
+- name: AIDE onaylı değişiklik aralığı başlangıcı
+  ansible.builtin.import_playbook: ortak/aide-onay-baslangic.yml
+
+- name: Yedekleme modu ve hedef grubu
+  hosts: localhost
+  gather_facts: false
+  tags: [always]
+  tasks:
+    - name: Yedekleme yapılandırması
+      ansible.builtin.debug:
+        msg: >-
+          {{ "YEDEKLİ mod: backup grubu (" ~ (groups['backup'] | join(', ')) ~ ")
+             → mimari pgBackRest yedeklemesiyle yakınsanacak."
+             if backup_enabled | bool
+             else "YEDEKSİZ mod (backup grubu yok veya backup_enabled=false)
+             → backup host'a dokunulmaz; kümede arşivleme kapalı tutulur.
+             PITR yok — docs/tr/yedekleme-pgbackrest-plani.md §0." }}
+
+    - name: backup_active dinamik grubunu doldur
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: backup_active
+      loop: "{{ (groups['backup'] | default([])) if (backup_enabled | bool) else [] }}"
+      changed_when: false
+
+# --- 1) Repo host ön kontrol ------------------------------------------
+- name: Repo host ön kontrolleri
+  hosts: backup_active
+  gather_facts: false
+  tags: [always]
+  tasks:
+    # gather_facts kapalı + ignore_unreachable: erişilemeyen host kriptik
+    # "UNREACHABLE" yerine eyleme dönük mesajla raporlanır (preflight'ı
+    # atlayarak 08'i tek başına koşanlar için savunma katmanı).
+    - name: SSH erişimini doğrula
+      ansible.builtin.ping:
+      ignore_unreachable: true
+      register: _backup_ping
+
+    # Saat dilimi hizası — tek doğruluk kaynağı: roles/timezone
+    - name: Saat dilimi hizası
+      ansible.builtin.include_role:
+        name: timezone
+      when: _backup_ping is not failed
+
+    # Zaman senkronu — tek doğruluk kaynağı: roles/chrony (
+    # yedek damgaları/retention hesapları için repo host da senkron olmalı)
+    - name: Zaman senkronu (chrony)
+      ansible.builtin.include_role:
+        name: chrony
+      when: _backup_ping is not failed
+
+    # Ad çözümleme — tek doğruluk kaynağı: roles/resolver
+    - name: Ad çözümleme (resolver)
+      ansible.builtin.include_role:
+        name: resolver
+      when: _backup_ping is not failed
+
+    # Log yönetimi — journald tavanları + kalıcı depolama (repo host
+    # logging rolünü almazsa journald RHEL varsayılanıyla (~%10) koşar
+    # ve kanıt penceresi kısa kalır. Yedek olaylarının kök neden analizi
+    # için repo host da kapsamdadır.)
+    # Kurum kararları: MGLRU kapalı (KB 7079541) + PSI açık (KB 5211481)
+    - name: Çekirdek düzeyi kurum kararları (MGLRU / PSI)
+      ansible.builtin.include_role:
+        name: kernel_tune
+      when: _backup_ping is not failed
+
+    - name: Log yönetimi (journald + logrotate)
+      ansible.builtin.include_role:
+        name: logging
+      when: _backup_ping is not failed
+
+    - name: Repo host erişilemez — net hata
+      ansible.builtin.fail:
+        msg: >-
+          '{{ inventory_hostname }}' SSH ile erişilemiyor. SEÇENEKLER:
+          (1) VM'i açın, (2) yedeksiz kurulum için inventory'de backup
+          grubunu yorumlayın, (3) -e backup_enabled=false ile koşun.
+      when: _backup_ping.unreachable | default(false)
+
+    - name: node_public_ip tanımlı olmalı
+      ansible.builtin.assert:
+        that: node_public_ip is defined
+        fail_msg: >-
+          '{{ inventory_hostname }}' için node_public_ip tanımlanmamış —
+          inventory backup grubuna ekleyin (yedek trafiği public ağda akar).
+
+# --- 2) Repo host kurulumu --------------------------------------------
+- name: pgBackRest repo host kurulumu
+  hosts: backup_active
+  become: false
+  gather_facts: false
+  tags: pgbackrest
+  roles:
+    - pgbackrest
+
+# --- 3) PG düğümleri: istemci kurulumu --------------------------------
+#  Rol içi guard: backup_enabled=false iken hiçbir şey yapmaz.
+- name: pgBackRest istemci kurulumu (PG düğümleri)
+  hosts: patroni
+  become: false
+  gather_facts: false
+  tags: pgbackrest
+  roles:
+    - pgbackrest
+
+# --- 3b) Donanım bazlı hesap (01-patroni.yml ve 10-dcs-guncelle.yml ile aynı)
+#  Aşağıdaki play patroni.yml dosyasını yeniden üretir.
+#  Bu hesap koşmadan (08 tek başına ya da --tags patroni_archive ile
+#  koşulduğunda) şablon vars.yml'deki yedek değerlerle (ör. shared_buffers
+#  16GB) yazılıyordu; yerel dosyanın bootstrap.dcs bölümü kirleniyor ve
+#  gereksiz reload oluyordu (çalışan küme ve DCS etkilenmez).
+#  Etiket bilinçli olarak 'always' DEĞİL: hesap yalnız şablonu üreten
+#  play ile birlikte koşar (--tags stanza / pgbackrest / repo2 koşularında
+#  PG düğümlerine bağlanılmaz).
+#  Yük: PG düğümü başına bir olgu toplama (setup) ve bir
+#  'SHOW max_connections' sorgusu (kuru koşuda da); yalnız okur. Küme
+#  başına 3 düğüm; çok kümeli toplu koşuda eşzamanlılık forks ile sınırlıdır.
+- name: Donanım bazlı otomatik tuning - PostgreSQL parametreleri
+  hosts: patroni
+  become: false
+  gather_facts: true
+  tags: [patroni_archive, auto_tune]
+  roles:
+    - auto_tune
+
+# --- 4) Patroni arşiv yakınsaması (ÇİFT YÖNLÜ) ------------------------
+#  YEDEKLİ  → archive_mode=on + archive/restore_command (repo kapısıyla)
+#  YEDEKSİZ → DCS'te arşiv açıksa KAPATIR (mod değişimi mevcut kümede
+#             her iki yönde yakınsar). patroni.yml her iki modda yeniden
+#             render edilir (create_replica_methods dahil).
+- name: Patroni arşivleme yakınsaması
+  hosts: patroni
+  become: false
+  gather_facts: false
+  tags: patroni_archive
+  tasks:
+    - name: Patroni kurulu mu? (standalone koşu koruması)
+      ansible.builtin.stat:
+        path: /etc/patroni/patroni.yml
+      register: _patroni_cfg
+
+    - name: Patroni henüz kurulmamış — bu play atlanıyor
+      ansible.builtin.debug:
+        msg: "01-patroni.yml henüz koşmamış — arşiv yakınsaması atlandı."
+      when: not _patroni_cfg.stat.exists
+      run_once: true
+
+    - name: Arşiv yakınsaması
+      when: _patroni_cfg.stat.exists
+      block:
+        # KAPI: yedek sunucusunda aynı adlı stanza BAŞKA bir kümeye
+        # (eski system-id) aitse stanza-create kimlik uyuşmazlığıyla düşer;
+        # o ana kadar arşiv açılmış olur, archive_command başarısız kalır ve
+        # WAL pg_wal'da birikir. Bu yüzden denetim patroni.yml yazılmadan ve
+        # arşiv açılmadan ÖNCE yapılır (yalnız okur; ayrıntı görev dosyasında).
+        # Not: yedek sunucusu ve istemci kurulumu (2. ve 3. play) bu noktada
+        # koşmuştur; kapı yalnız patroni.yml, DCS ve arşiv değişikliğini önler.
+        - name: "KAPI: stanza kimliği ön denetimi"
+          ansible.builtin.include_role:
+            name: pgbackrest
+            tasks_from: stanza_kimlik_denetimi
+          when:
+            - backup_enabled | bool
+            - pgbackrest_stanza_kimlik_denetimi | default(true) | bool
+
+        # patroni.yml (local): iki modda da doğru render — pgbackrest
+        # replika yöntemi eklenir/çıkarılır; reload kesintisizdir.
+        - name: "patroni.yml güncelle — mod: {{ 'YEDEKLİ' if backup_enabled | bool else 'YEDEKSİZ' }}"
+          ansible.builtin.template:
+            src: "{{ proje_kok }}/roles/patroni/templates/patroni.yml.j2"
+            dest: /etc/patroni/patroni.yml
+            owner: postgres
+            group: postgres
+            mode: "0600"
+          no_log: true          # süper/replikasyon parolaları içerir
+          register: _patroni_yml
+
+        # Handler DEĞİL: handler play sonunda koşar; reload, aşağıdaki DCS
+        # işlemlerinden ÖNCE tamamlanmak zorunda (bilinçli sıralama).
+        - name: Patroni yapılandırmasını yeniden yükle (SIGHUP — kesintisiz)  # noqa: no-handler
+          ansible.builtin.command: >-
+            patronictl -c /etc/patroni/patroni.yml reload {{ patroni_scope }}
+            {{ node_name }} --force
+          when: _patroni_yml.changed
+          changed_when: true
+
+        - name: Mevcut DCS yapılandırmasını oku
+          ansible.builtin.command: >-
+            patronictl -c /etc/patroni/patroni.yml show-config
+          register: _dcs_config
+          changed_when: false
+          run_once: true
+
+        # Yakınsama, FİİLÎ çalışan değere göre kararlaştırılır (DCS metin
+        # ayrıştırması değil: patronictl 'on'u bool true'ya çevirir, bootstrap
+        # string 'on' bırakır — iki gösterim de var; SHOW tek gerçektir).
+        - name: Fiilî archive_mode oku
+          ansible.builtin.command: >-
+            su -s /bin/bash -c "psql -tAc 'SHOW archive_mode;'" postgres
+          register: _am_now
+          changed_when: false
+          run_once: true
+
+        # ── YEDEKLİ yön ─────────────────────────────────────────────
+        # KAPI: arşivi açmadan önce repo tls-server erişilebilir OLMALI.
+        # Ölü repoya archive_command → arşivlenemeyen WAL pg_wal'da
+        # birikir (max_wal_size bekleyenleri silemez) → disk dolar.
+        - name: "KAPI: repo host {{ pgbackrest_repo_host }}:{{ pgbackrest_repo_tls_port }} erişilebilir mi?"
+          ansible.builtin.wait_for:
+            host: "{{ pgbackrest_repo_host }}"
+            port: "{{ pgbackrest_repo_tls_port }}"
+            timeout: 15
+          run_once: true
+          when: backup_enabled | bool
+
+        - name: "DCS'e arşiv parametrelerini yaz (patronictl edit-config)"
+          ansible.builtin.shell: >-
+            set -o pipefail;
+            patronictl -c /etc/patroni/patroni.yml edit-config --force
+            -s "postgresql.parameters.archive_mode=on"
+            -s "postgresql.parameters.archive_command=pgbackrest --stanza={{ pgbackrest_stanza }} archive-push %p"
+            -s "postgresql.parameters.archive_timeout={{ pgbackrest_archive_timeout }}"
+            -s "postgresql.parameters.restore_command=pgbackrest --stanza={{ pgbackrest_stanza }} archive-get %f \"%p\""
+          # NOT: patronictl 'on' değerini YAML bool'a çevirip 'archive_mode: true'
+          # saklar — koşul bu yüzden archive_command dizesine bakar.
+          when:
+            - backup_enabled | bool
+            - >-
+              'archive-push' not in _dcs_config.stdout
+              or (_am_now.stdout | trim) != 'on'
+          run_once: true
+          changed_when: true
+          register: _dcs_enable
+
+        # ── YEDEKSİZ yön (çift yönlü yakınsama) ─────────────────────
+        - name: "DCS'te arşivlemeyi KAPAT (yedeksiz mod yakınsaması)"
+          ansible.builtin.command: >-
+            patronictl -c /etc/patroni/patroni.yml edit-config --force
+            -s "postgresql.parameters.archive_mode=off"
+          when:
+            - not backup_enabled | bool
+            - (_am_now.stdout | trim) != 'off'
+          run_once: true
+          changed_when: true
+          register: _dcs_disable
+
+        # archive_mode değişimi restart ister → pending-restart üyeleri
+        # SIRAYLA yeniden başlat. Paylaşılan betik (10-dcs-guncelle.yml
+        # ile ortak — üç bug düzeltilerek betiğe taşındı):
+        #  1) YARIŞ: 'Pending restart' bayrağı edit-config'ten ancak bir
+        #     HA döngüsü (loop_wait=10s) sonra görünür → DCS değiştiyse
+        #     bayrak BEKLENİR (--bayrak-bekle).
+        #  2) SIRA: controldata-bağlı parametre (max_connections vb.)
+        #     DÜŞÜYORSA leader ÖNCE (replika bayrağı leader restart olmadan
+        #     temizlenEMEZ); aksi halde replikalar önce, leader EN SON.
+        #  3) HATA GÖRÜNÜRLÜĞÜ: eski gömülü desende sondaki echo, python
+        #     zaman aşımını yutuyordu; betik sıfır-olmayan kodla düşürür.
+        #  İNVARYANT: bekleyen bayrak kalmayana dek (10 dk tavan, üye
+        #  başına 2 restart); bekleyen yoksa no-op (idempotent).
+        - name: Pending-restart üyeleri sırayla yeniden başlat (yakınsayana dek)
+          ansible.builtin.script:
+            cmd: >-
+              {{ proje_kok }}/roles/patroni/files/patroni-rolling-restart.py
+              --scope {{ patroni_scope }}
+              --devir-zaman-asimi {{ (patroni_timeout_stop_sec | int) + 60 }}
+              --zaman-asimi {{ 600 + (patroni_timeout_stop_sec | int) + 60 }}
+              {{ '--bayrak-bekle' if ((_dcs_enable.changed | default(false))
+                 or (_dcs_disable.changed | default(false))) else '' }}
+          register: _rolling_restart
+          run_once: true
+          changed_when: "'yeniden başlatılıyor' in _rolling_restart.stdout or 'SWITCHOVER=' in _rolling_restart.stdout"
+
+        - name: Küme durumu (restart sırası + son hal)
+          ansible.builtin.debug:
+            # Kuru koşuda betik atlanır (çıktı yok)
+            msg: "{{ _rolling_restart.stdout_lines | default(['kuru koşu: rolling restart atlandı']) }}"
+          run_once: true
+
+        # Yakınsama KANITI: fiilî çalışan değer istenen modla eşleşmeli.
+        # (Bayrak/restart zincirinde sessiz bir kopukluk varsa burada durur —
+        # stanza aşamasında kriptik 'archive_mode must be enabled' yerine.)
+        - name: "Fiilî archive_mode doğrula (beklenen: {{ 'on' if backup_enabled | bool else 'off' }})"
+          ansible.builtin.command: >-
+            su -s /bin/bash -c "psql -tAc 'SHOW archive_mode;'" postgres
+          register: _am_effective
+          changed_when: false
+          run_once: true
+          failed_when: >-
+            (_am_effective.stdout | trim)
+            != ('on' if backup_enabled | bool else 'off')
+
+# --- 4b) SEÇENEK 3: Merkezi yedekleme (repo2) teslim paketi -----------
+#  Controller'da paket üretir (sunuculara dokunmaz). Kullanım:
+#    ansible-playbook playbooks/08-backup.yml --tags repo2 \
+#      -e pgbackrest_repo2_enabled=true \
+#      -e pgbackrest_repo2_host=<IPv4> -e pgbackrest_repo2_host_cn=<CN>
+#  (veya vars.yml BÖLÜM G / SEÇENEK 3'te kalıcı tanımlayın)
+- name: Merkezi yedekleme (repo2) teslim paketi
+  hosts: localhost
+  gather_facts: false
+  tags: repo2
+  tasks:
+    - name: repo2 devre dışı — paket üretilmiyor
+      ansible.builtin.debug:
+        msg: >-
+          pgbackrest_repo2_enabled=false — merkezi yedekleme paketi
+          atlandı. Üretmek için: --tags repo2 -e pgbackrest_repo2_enabled=true
+          (host/cn ile). Bkz. vars.yml BÖLÜM G / SEÇENEK 3.
+      when: not pgbackrest_repo2_enabled | default(false) | bool
+
+    - name: Teslim paketini üret
+      ansible.builtin.include_role:
+        name: pgbackrest
+        tasks_from: repo2_paket
+      when: pgbackrest_repo2_enabled | default(false) | bool
+
+# --- 5) Stanza + ilk yedek (repo host) ---------------------------------
+- name: pgBackRest stanza ve ilk yedek
+  hosts: backup_active
+  become: false
+  gather_facts: false
+  tags: stanza
+  tasks:
+    # Bu play rolsüz — rol varsayılanları (pgbackrest_repo_user vb.) tek
+    # kaynaktan yüklenir (kopyalamak yerine; değer değişirse tek yer).
+    - name: pgbackrest rol varsayılanlarını yükle
+      ansible.builtin.include_vars:
+        file: "{{ proje_kok }}/roles/pgbackrest/defaults/main.yml"
+
+    - name: Stanza kurulumu ve ilk yedek
+      when: pgbackrest_run_stanza_setup | bool
+      block:
+        - name: "stanza-create ({{ pgbackrest_stanza }})"
+          ansible.builtin.command: >-
+            sudo -u {{ pgbackrest_repo_user }}
+            pgbackrest --stanza={{ pgbackrest_stanza }} stanza-create
+          register: _stanza_create
+          changed_when: "'already exists' not in (_stanza_create.stdout ~ _stanza_create.stderr)"
+
+        # check: arşiv zinciri uçtan uca doğrulanır (WAL push → repo)
+        - name: "check — arşivleme uçtan uca doğrulama"
+          ansible.builtin.command: >-
+            sudo -u {{ pgbackrest_repo_user }}
+            pgbackrest --stanza={{ pgbackrest_stanza }} check
+          register: _pgb_check
+          changed_when: false
+          retries: 3
+          delay: 10
+          until: _pgb_check.rc == 0
+
+        - name: Mevcut yedek var mı?
+          ansible.builtin.shell: |
+            set -o pipefail
+            sudo -u {{ pgbackrest_repo_user }} pgbackrest --stanza={{ pgbackrest_stanza }} info --output=json | \
+              python3 -c 'import sys,json; d=json.load(sys.stdin); print(len(d[0]["backup"]) if d else 0)'
+          register: _backup_count
+          changed_when: false
+
+        - name: "İLK FULL yedek (backup-standby — replikadan)"
+          ansible.builtin.command: >-
+            sudo -u {{ pgbackrest_repo_user }}
+            pgbackrest --stanza={{ pgbackrest_stanza }} --type=full backup
+          when: _backup_count.stdout | int == 0
+          register: _first_backup
+          changed_when: true
+
+        - name: Yedek envanteri
+          ansible.builtin.command: >-
+            sudo -u {{ pgbackrest_repo_user }}
+            pgbackrest --stanza={{ pgbackrest_stanza }} info
+          register: _pgb_info
+          changed_when: false
+
+        - name: pgBackRest durumu
+          ansible.builtin.debug:
+            msg: "{{ _pgb_info.stdout_lines }}"
+
+# Bu playbook /etc ya da /usr altını değiştirir; gece AIDE taraması
+# tabanı bu işarete göre ek okuma yapmadan günceller (playbooks/ortak/aide-onay-isareti.yml).
+- name: AIDE onaylı değişiklik işareti
+  ansible.builtin.import_playbook: ortak/aide-onay-isareti.yml
+  vars:
+    aide_onay_hedef: patroni:backup_active
+    aide_onay_kaynak: 08-backup

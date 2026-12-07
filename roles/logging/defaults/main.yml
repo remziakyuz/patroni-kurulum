@@ -1,0 +1,73 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  logging — journald + rsyslog + logrotate yönetimi  — v1.0
+#
+#  Amaç: uzun vadeli (2+ yıl) yüksek yük altında log kaynaklı disk
+#  dolması İMKÂNSIZ olmalı; loglar kalıcı, sınırlı ve döndürülür olmalı.
+#
+#  Katmanlar:
+#    1. journald : kalıcı depolama (/var/log/journal) + SystemMaxUse tavanı
+#                  + rate limit (patroni/etcd/pgbouncer journald'a yazar)
+#    2. rsyslog  : HAProxy local0/local1 trafiği AYRI dosyaya + stop
+#                  (yoksa 5000 conn/s tcplog /var/log/messages'ı taşırır)
+#    3. logrotate: haproxy + pgbouncer dosya logları için boyut destekli
+#                  rotasyon; logrotate.timer doğrulaması
+# =====================================================================
+
+logging_enabled: true
+
+# ── journald ─────────────────────────────────────────────────────────
+logging_journald_storage: persistent
+# Tavanlar ALAN BOYUTUNDAN türetilir; sabit değer yoktur.
+#  • /var/log/journal KENDİ LV'sindeyse (adanmış): %85 kullan / %10 boş
+#    bırak (zaman üst sınırı da yazılır — aşağıya bakın).
+#  • Alan paylaşımlıysa (/var/log, /var ya da /): journal misafirdir —
+#    %10 pay (mutlak tavan 2048 MiB) / %15 boş bırak + zaman sınırı.
+#    Bu, systemd varsayılan politikasının şekliyle aynıdır (%10/%15).
+logging_journald_dedicated_pct: 70
+logging_journald_keep_free_pct: 25
+logging_journald_shared_pct: 10
+logging_journald_shared_keep_free_pct: 15
+logging_journald_shared_max_mb: 2048
+logging_journald_min_mb: 64            # alt sınır (çok küçük alanlarda)
+logging_journald_uyari_mb: 256         # bunun altında SORUN raporlanır
+# SAKLAMA: EN AZ 8 gün zorunlu; alan
+# yetiyorsa 28 gün. Üst sınır HER İKİ kipte (adanmış LV ve paylaşımlı
+# alan) yazılır.
+# Alt sınır ölçümle doğrulanır: günlük büyüme × 8 gün tavana sığmıyorsa
+# koşu düşer (tavan boyuttan türediği için journald sessizce kısaltırdı).
+logging_journald_min_retention_days: 8
+logging_journald_max_retention_days: 28
+logging_journald_max_retention: "{{ logging_journald_max_retention_days }}day"
+# Her gün ayrı dosya: saklama gün sınırında tam dosya siler (tek dosya
+# haftalarca açık kalıp süreyi aşmaz) ve önceki gün kapalı bir dosyadır.
+logging_journald_max_file_sec: "1day"
+# Rate limit: pencere başına mesaj. Patroni heartbeat + PG stderr yoğun
+# üretir; agresif limit log KAYBI demektir (sessiz kayıp — kabul edilemez).
+logging_journald_rate_interval_sec: 30
+logging_journald_rate_burst: 50000
+
+# ── HAProxy log ayrıştırma (yalnız haproxy grubunda uygulanır) ──────
+logging_haproxy_log_dir: /var/log/haproxy
+logging_haproxy_rotate_keep: 14
+logging_haproxy_maxsize: "500M"
+
+# ── PgBouncer logrotate (yalnız haproxy grubunda uygulanır) ─────────
+logging_pgbouncer_rotate_keep: 14
+logging_pgbouncer_maxsize: "200M"
+
+# ── PostgreSQL log / denetim dizini budama ───────────────────────────
+# log_filename günlük dosya üretir ve PG bu dosyaları SİLMEZ; dizin
+# PGDATA dosya sistemindeyse dolması PostgreSQL'i durdurur. Saklama
+# süresi KVKK/denetim gereksinimine göre belirlenir.
+logging_pg_log_purge_enabled: true
+logging_pg_log_retention_days: 14
+
+# ── systemd-rc-local-generator gürültüsü (KB 7047932) ───────────────
+# RHEL 9 /etc/rc.d/rc.local dosyasını 0644 gönderir; üreteç her
+# daemon-reload/reboot sonrası "not marked executable" uyarısı basar.
+# Resmî çözüm: /etc/systemd/system-generators altında aynı adlı BOŞ
+# dosyayla stok üreteci gölgelemek. rc.local zaten çalışmıyordu.
+logging_rc_local_sessizlik: true

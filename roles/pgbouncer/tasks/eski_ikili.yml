@@ -1,0 +1,52 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  eski_ikili.yml - paket güncellendikten sonra eski ikiliyle çalışan birim
+#  Çağıran: roles/pgbouncer/tasks/main.yml ve playbooks/24-pgbouncer-guncelle.yml
+# =====================================================================
+# --- Paket değişti ama süreç eski ikiliyle çalışıyor mu ----------------
+# pgbouncer paketi güncellenince RPM betiği yalnız pgbouncer.service birimini
+# yeniden başlatır; bu rolün kendi birimi pgbouncer-ro eski (diskten silinmiş)
+# ikiliyle çalışmayı sürdürür. Lab vakası: 1.25.2'den 1.26.1'e yükseltmede yazma
+# havuzu yeni sürüme geçti, okuma havuzu elle yeniden başlatılana kadar 1.25.2
+# olarak kaldı ve hiçbir denetim bunu göstermedi. Paketi hangi görevin
+# güncellediğine bakılmaz (tls rolü de kurabilir); çalışan sürecin ikilisine bakılır.
+# Yük: yalnız okur; birim başına bir systemctl sorgusu ve bir /proc/<pid>/exe
+# bağlantı okuması (smaps OKUNMAZ).
+# UYARI (etki): eski ikiliyle çalışan birim YENİDEN BAŞLATILIR; o yük
+# dengeleyicide o havuzun açık istemci bağlantıları kopar. Lab ölçümü: kapının
+# yeni bağlantı kabul etmediği süre 0,4 sn'nin altında; açık bağlantıların
+# kopmasının uygulamaya etkisi ölçülmedi. Bu yüzden yükseltme yük
+# dengeleyicilerde sırayla yapılır (önce VIP sahibi olmayan, --limit ile).
+# Kapatmak: -e pgbouncer_eski_ikili_yeniden_baslat=false (yalnız uyarır).
+- name: PgBouncer süreçleri güncel ikiliyle mi çalışıyor (salt okunur)
+  ansible.builtin.shell: |
+    set -o pipefail
+    for u in pgbouncer pgbouncer-ro; do
+      p=$(systemctl show "$u" -p MainPID --value 2>/dev/null || true)
+      case "$p" in ""|0) continue ;; esac
+      e=$(readlink "/proc/$p/exe" 2>/dev/null || true)
+      case "$e" in *"(deleted)") echo "$u" ;; esac
+    done
+  register: _pgb_eski_ikili
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: "PgBouncer birimini yeniden başlat (paket güncellendi, süreç eski ikiliyle çalışıyor)"
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: restarted
+  loop: "{{ _pgb_eski_ikili.stdout_lines | default([]) }}"
+  when: pgbouncer_eski_ikili_yeniden_baslat | default(true) | bool
+
+- name: "UYARI — PgBouncer eski ikiliyle çalışıyor (yeniden başlatma kapalı)"
+  ansible.builtin.debug:
+    msg: >-
+      Bu birimler güncellenmiş paketin eski (silinmiş) ikilisiyle çalışıyor ve yeniden başlatma
+      kapalı (pgbouncer_eski_ikili_yeniden_baslat=false): {{ _pgb_eski_ikili.stdout_lines | join(', ') }}.
+      Yeni sürüm ancak 'systemctl restart <birim>' sonrası devreye girer (o havuzun bağlantıları kopar).
+  when:
+    - not (pgbouncer_eski_ikili_yeniden_baslat | default(true) | bool)
+    - (_pgb_eski_ikili.stdout_lines | default([])) | length > 0

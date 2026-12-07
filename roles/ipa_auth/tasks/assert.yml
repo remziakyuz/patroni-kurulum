@@ -1,0 +1,69 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  ipa_auth — fail-fast giriş doğrulaması
+#  (ana anahtar + IPA kaydı + SSSD canlılığı)
+# =====================================================================
+
+- name: "ipa_auth: ana anahtar açık mı"
+  ansible.builtin.assert:
+    that:
+      - ipa_auth_enabled | bool
+    fail_msg: >-
+      ipa_auth devre dışı. Bu playbook, sistem kurulup TEST edildikten SONRA
+      elle devreye alınır. Etkinleştirmek için: -e ipa_auth_enabled=true
+    success_msg: "ipa_auth etkin — devam ediliyor."
+    quiet: true
+
+# PostgreSQL "pg_" önekli rol adlarını rezerve eder — CREATE ROLE çalışma
+# anında reddedilir (--check bunu yakalayamaz).
+- name: "ipa_auth: rol adları pg_ rezerve önekiyle çakışmıyor mu"
+  ansible.builtin.assert:
+    that:
+      - >-
+        (ipa_auth_group_roles | map(attribute='name') | list +
+         ipa_auth_service_accounts | map(attribute='name') | list +
+         ipa_auth_human_users | map(attribute='name') | list +
+         [ipa_auth_umbrella_role])
+        | select('match', '^pg_') | list | length == 0
+    fail_msg: >-
+      pg_ önekli rol adı kullanılamaz (PostgreSQL rezervesi): grup/servis/
+      insan rol adlarını pg_ dışında bir önekle adlandırın (örn. ipa_dba).
+      Rezerve öneke çarpan adlar provizyonda 'role name is reserved'
+      hatasıyla düşer.
+    quiet: true
+
+- name: "ipa_auth: IPA istemci yapılandırması mevcut mu"
+  ansible.builtin.stat:
+    path: /etc/ipa/default.conf
+  register: _ipa_conf
+
+- name: "ipa_auth: IPA yapılandırmasını oku"
+  ansible.builtin.slurp:
+    src: /etc/ipa/default.conf
+  register: _ipa_conf_content
+  when: _ipa_conf.stat.exists
+
+- name: "ipa_auth: host IPA'ya kayıtlı ve realm {{ ipa_auth_realm }} mı"
+  ansible.builtin.assert:
+    that:
+      - _ipa_conf.stat.exists
+      - (_ipa_conf_content.content | b64decode) is search('realm\s*=\s*' ~ (ipa_auth_realm | regex_escape))
+    fail_msg: >-
+      Host IPA'ya kayıtlı değil ya da realm != {{ ipa_auth_realm }}.
+      Önce ipa-client-install ile kaydedin (bu rolün kapsamı DIŞINDA).
+    success_msg: "IPA kaydı doğrulandı (realm {{ ipa_auth_realm }})."
+    quiet: true
+
+- name: "ipa_auth: servis durumlarını topla"
+  ansible.builtin.service_facts:
+
+- name: "ipa_auth: sssd çalışıyor mu"
+  ansible.builtin.assert:
+    that:
+      - "'sssd.service' in ansible_facts.services"
+      - ansible_facts.services['sssd.service'].state == 'running'
+    fail_msg: "sssd çalışmıyor — PAM/SSSD doğrulaması yapılamaz (systemctl status sssd)."
+    success_msg: "sssd aktif."
+    quiet: true

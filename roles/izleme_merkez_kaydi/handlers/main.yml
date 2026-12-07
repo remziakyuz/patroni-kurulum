@@ -1,0 +1,54 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+- name: prometheus yeniden yukle (izleme kaydi)
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ izleme_merkez_prom_port }}/-/reload"
+    method: POST
+    status_code: [200]
+
+# Provizyon dosyası (pano sağlayıcısı, alarm kuralları) değişince Grafana
+# önce YENİDEN OKUTULUR (yönetim API'si; servis durmaz, arayüz ve alarm değerlendirmesi kesilmez).
+# Önceden her kayıtta Grafana yeniden başlatılıyordu: yüzlerce küme sırayla kaydedilirken yüzlerce
+# yeniden başlatma olurdu. Yeniden okutma başarısız olursa (API yanıt vermedi, yönetici parolası
+# arayüzden değiştirilmiş) eski yola düşülür: yeniden başlatma.
+# Yönetici parolası izleme sunucusundaki grafana.ini dosyasından SUNUCUDA okunur; ekrana ve
+# günlüğe yazılmaz (no_log), komut satırına verilmez.
+# İki işleyici aynı bildirime (listen) bağlıdır ve bu sırayla çalışır.
+- name: grafana provizyonu yeniden okut (izleme kaydi)
+  ansible.builtin.shell: |
+    {{ ansible_python_interpreter | default('/usr/bin/python3') }} - <<'PY'
+    import base64, re, sys, urllib.request
+    try:
+        ini = open("{{ izleme_merkez_gf_ini | default('/etc/grafana/grafana.ini') }}", encoding="utf-8").read()
+        guvenlik = ini.split("[security]", 1)[1].split("\n[", 1)[0]
+        kullanici = (re.search(r"^admin_user\s*=\s*(.+)$", guvenlik, re.M) or [None, "admin"])[1].strip()
+        parola = re.search(r"^admin_password\s*=\s*(.+)$", guvenlik, re.M).group(1).strip()
+        kimlik = base64.b64encode(("%s:%s" % (kullanici, parola)).encode()).decode()
+        for uc in ("dashboards", "alerting"):
+            istek = urllib.request.Request(
+                "http://127.0.0.1:3000/api/admin/provisioning/%s/reload" % uc, method="POST",
+                headers={"Authorization": "Basic " + kimlik})
+            with urllib.request.urlopen(istek, timeout=60) as y:
+                if y.status != 200:
+                    sys.exit(3)
+    except Exception as e:
+        print("yeniden okutma basarisiz: %s" % type(e).__name__)
+        sys.exit(3)
+    print("YENIDEN_OKUTULDU")
+    PY
+  register: _mrk_gf_okut
+  failed_when: false
+  changed_when: "'YENIDEN_OKUTULDU' in (_mrk_gf_okut.stdout | default(''))"
+  no_log: true
+  listen: grafana yeniden baslat (izleme kaydi)
+  when: (_mrk_gf_durum.stdout | default('active') | trim) == 'active'   # pasif sunucuda Grafana çalışmaz
+
+- name: grafana yeniden baslat - yeniden okutma olmadiysa (izleme kaydi)
+  ansible.builtin.systemd:
+    name: "{{ izleme_merkez_gf_servis }}"
+    state: restarted
+  listen: grafana yeniden baslat (izleme kaydi)
+  when:
+    - (_mrk_gf_durum.stdout | default('active') | trim) == 'active'   # pasif sunucuda başlatılmaz
+    - "'YENIDEN_OKUTULDU' not in (_mrk_gf_okut.stdout | default(''))"

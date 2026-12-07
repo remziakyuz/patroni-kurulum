@@ -1,0 +1,26 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+- name: restart systemd-journald
+  ansible.builtin.systemd:
+    name: systemd-journald
+    state: restarted
+
+# Kalıcı depolamaya geçişte runtime (/run/log/journal) logları diske taşınır.
+# --sync: flush sonrası bekleyen kayıtlar
+# diske indirilir — restart tek başına /run/log/journal'daki kayıtları kalıcı
+# alana taşımaz, flush de yazımı eşzamansız bırakabilir.
+- name: flush journal to persistent storage
+  ansible.builtin.shell: journalctl --flush && journalctl --sync
+  changed_when: false
+
+- name: restart rsyslog
+  # Önce TÜM yapılandırma denetlenir. Parça doğrulaması
+  # (validate: rsyslogd -N1 -f %s) dosyalar arası hatayı görmez; rsyslog
+  # 8.2510 (RHEL 9.8) aynı modülün ikinci yüklemesini HATA sayar
+  # ("module 'imuxsock' already in this config"). Bozuksa yeniden
+  # başlatılmaz — çalışan rsyslog eski yapılandırmayla kalır (fail-loud).
+  ansible.builtin.shell: |
+    rsyslogd -N1 || { echo "rsyslog yapilandirmasi GECERSIZ — yeniden baslatilmadi. Baska proje parcasi olabilir (/etc/rsyslog.d/49-haproxy.conf vb.): once 03-security.yml (yabanci_iz_temizle) kosun, sonra bu adimi yineleyin."; exit 1; }
+    systemctl restart rsyslog
+  changed_when: true

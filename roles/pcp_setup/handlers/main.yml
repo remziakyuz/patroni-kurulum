@@ -1,0 +1,52 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+- name: restart pmcd
+  ansible.builtin.service:
+    name: pmcd
+    state: restarted
+
+- name: restart pmlogger
+  ansible.builtin.shell: |
+    systemctl stop pmlogger 2>/dev/null || true
+    sleep 2
+    pkill -9 -x pmlogger 2>/dev/null || true
+    find /var/lib/pcp/tmp/pmlogger/ -maxdepth 1 -type f -delete 2>/dev/null || true
+    systemctl reset-failed pmlogger 2>/dev/null || true
+    systemctl start pmlogger 2>&1
+    sleep 5
+    systemctl is-active --quiet pmlogger && echo "RESTARTED_OK" || echo "RESTART_FAILED"
+  register: _pmlogger_handler_result
+  changed_when: "'RESTARTED_OK' in _pmlogger_handler_result.stdout"
+  failed_when: false
+  ignore_errors: true
+
+- name: restart pmproxy
+  ansible.builtin.service:
+    name: pmproxy
+    state: restarted
+  ignore_errors: true
+
+- name: reload pmcd
+  ansible.builtin.service:
+    name: pmcd
+    state: reloaded
+
+# hotproc.conf değişince pmcd restart GEREKMEZ: pmstore ile canlı reload
+# (pmdaproc(1) DYNAMIC CONFIGURATION). refresh de yeniden basılır — reload
+# PMDA içinde predicate'i tazeler, refresh süresi ayrı kontrol metriğidir.
+# pmcd henüz başlamadıysa (02 → 06 arası) flush 06'da yapılır; yine de
+# erişilemezse kurulum akışını bozmasın diye failed_when: false.
+- name: reload hotproc config
+  ansible.builtin.shell: |
+    pmstore hotproc.control.reload_config 1 && \
+    pmstore hotproc.control.refresh {{ pcp_hotproc_refresh }}
+  register: _hotproc_reload
+  changed_when: "'new value' in _hotproc_reload.stdout"
+  failed_when: false
+
+- name: restart pmlogger-ad-yakala
+  ansible.builtin.systemd:
+    name: pmlogger-ad-yakala.service
+    state: restarted
+    daemon_reload: true

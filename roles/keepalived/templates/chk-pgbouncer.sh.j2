@@ -1,0 +1,31 @@
+#!/bin/bash
+# =====================================================================
+#  chk-pgbouncer — keepalived vrrp_script (Ansible yönetir: roles/keepalived)
+#
+#  NEDEN: VIP yalnız HAProxy'ye bağlıydı; VIP sahibindeki
+#  PgBouncer (yazma, {{ pgbouncer_write_port }}) asılı/çökükken VIP yerinde kalıyor,
+#  uygulamanın yazma yolu kesiliyordu.
+#
+#  Neden çıplak TCP değil: asılı (tek iş parçacıklı, olay döngüsü takılmış)
+#  PgBouncer'da bile bağlantıyı ÇEKİRDEK kabul eder (listen backlog). Denetim
+#  PgBouncer'ın KENDİSİNİN yanıt vermesini ister:
+#   * TLS açık : PostgreSQL STARTTLS + tam TLS el sıkışması. Yarım bırakılan
+#                SSLRequest her denemede "TLS handshake error" logluyordu
+#                (sınandı); tam el sıkışma SESSİZDİR (log hijyeni).
+#   * TLS kapalı: SSLRequest → PgBouncer 'N' yanıtı (kimlik doğrulama yok).
+#  Kimlik bilgisi KULLANILMAZ (argv'de sır yok).
+#  Ölçüt "yanıt YOK"tur, "yavaş yanıt" değil: tepe yükte tek iş
+#  parçacıklı PgBouncer'da el sıkışma gecikebilir; kısa eşik sağlıklı ama
+#  yavaş LB'yi FAULT'a düşürüp VIP ping-pong'u ve yeniden bağlanma
+#  fırtınası üretirdi. 3 sn eşik × keepalived fall 3 (interval 5) ≈ 15 sn.
+# =====================================================================
+{% if infra_tls_enabled | bool %}
+exec /usr/bin/timeout 3 /usr/bin/openssl s_client -starttls postgres \
+  -connect 127.0.0.1:{{ pgbouncer_write_port }} -brief </dev/null >/dev/null 2>&1
+{% else %}
+exec /usr/bin/timeout 3 /bin/bash -c '
+exec 3<>/dev/tcp/127.0.0.1/{{ pgbouncer_write_port }} || exit 1
+printf "\x00\x00\x00\x08\x04\xd2\x16\x2f" >&3
+IFS= read -r -t 3 -n 1 c <&3 || exit 1
+[ "$c" = "N" ] || [ "$c" = "S" ]' 
+{% endif %}

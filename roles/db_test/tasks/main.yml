@@ -1,0 +1,275 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# db_test — pgbench ile HAProxy PostgreSQL yük testi  — v1.0
+- name: pgbench binary yolunu bul
+  ansible.builtin.shell: |
+    set -o pipefail
+    ls /usr/pgsql-*/bin/pgbench 2>/dev/null | sort -V | tail -1 ||
+    which pgbench 2>/dev/null
+  register: _pgbench_bin
+  changed_when: false
+  failed_when: _pgbench_bin.stdout | trim == ""
+
+- name: psql binary yolunu bul
+  ansible.builtin.shell: |
+    set -o pipefail
+    ls /usr/pgsql-*/bin/psql 2>/dev/null | sort -V | tail -1 ||
+    which psql 2>/dev/null
+  register: _psql_bin
+  changed_when: false
+
+- name: "Binary yolları (pgbench, psql)"
+  ansible.builtin.debug:
+    msg: "pgbench={{ _pgbench_bin.stdout | trim }} | psql={{ _psql_bin.stdout | trim }}"
+
+# ── Kimlik: geçici pgpass ───────────────────
+# Eskiden her görev PGPASSWORD ortam değişkeni taşıyordu: -vvv'de uzak
+# komut satırında, AWX iş çıktısında görünür ve süreç ortamından
+# (/proc/<pid>/environ) okunabilirdi. no_log çözüm DEĞİLDİ — pgbench
+# çıktısı ve hata iletileri rapor/teşhis için görünür kalmalı. Parola
+# 0600 geçici pgpass'ta durur; görevler yalnız dosya YOLUNU taşır.
+# block/always: rol yarıda düşse bile dosya silinir.
+# Tek geçici DİZİN (0700): pgpass + HTML rapor; /tmp/<sabit ad> yok (T7).
+# pgpass satırı şablon DOSYASINDA üretilir: satır-içi Jinja'da Ansible
+# ters bölüleri kendisi katladığından ':' ve '\' kaçışı bozuluyordu
+# (yerel render ile kanıtlı).
+# check_mode: false — tempfile --check'i desteklemez; dizin yaratılmazsa
+# yol tanımsız kalır. Dizin always'te her kipte silinir.
+- name: Geçici çalışma dizini oluştur
+  ansible.builtin.tempfile:
+    state: directory
+    suffix: .dbtest
+  check_mode: false
+  register: _db_test_tmp
+
+- name: Geçici pgpass (0600)
+  ansible.builtin.template:
+    src: pgpass.j2
+    dest: "{{ _db_test_tmp.path }}/pgpass"
+    mode: "0600"
+  check_mode: false
+  no_log: true
+
+- name: pgbench yük testi (geçici dizin her durumda silinir)
+  block:
+    # ── Veritabanı hazırlık ───────────────────────────────────────────────
+
+    - name: Önceki test DB'yi sil
+      ansible.builtin.command: >
+        {{ _psql_bin.stdout | trim }}
+        -h {{ db_test_haproxy_host }} -p {{ db_test_write_port }}
+        -U {{ db_test_db_user }}
+        -c "DROP DATABASE IF EXISTS {{ db_test_db_name }} WITH (FORCE)"
+        postgres
+      environment:
+        PGPASSFILE: "{{ _db_test_tmp.path }}/pgpass"
+      changed_when: true
+
+    - name: Test DB oluştur (write port → master)
+      ansible.builtin.command: >
+        {{ _psql_bin.stdout | trim }}
+        -h {{ db_test_haproxy_host }} -p {{ db_test_write_port }}
+        -U {{ db_test_db_user }}
+        -c "CREATE DATABASE {{ db_test_db_name }}"
+        postgres
+      environment:
+        PGPASSFILE: "{{ _db_test_tmp.path }}/pgpass"
+      changed_when: true
+
+    # ── Veri yükleme ─────────────────────────────────────────────────────
+
+    - name: "pgbench init — scale={{ db_test_scale }} (~{{ db_test_scale | int * 16 }}MB)"
+      ansible.builtin.command: >
+        {{ _pgbench_bin.stdout | trim }}
+        -h {{ db_test_haproxy_host }} -p {{ db_test_write_port }}
+        -U {{ db_test_db_user }}
+        -s {{ db_test_scale }} --initialize --foreign-keys
+        {{ db_test_db_name }}
+      environment:
+        PGPASSFILE: "{{ _db_test_tmp.path }}/pgpass"
+      register: _pgbench_init
+      changed_when: true
+
+    - name: Init çıktısı
+      ansible.builtin.debug:
+        msg: "{{ (_pgbench_init.stdout + _pgbench_init.stderr) | trim | split('\n') }}"
+
+    # ── Replikasyon bekleme ───────────────────────────────────────────────
+
+    - name: Replikasyon gecikmesi < 2s olana kadar bekle (max 60s)
+      ansible.builtin.command: >
+        {{ _psql_bin.stdout | trim }}
+        -h {{ db_test_haproxy_host }} -p {{ db_test_write_port }}
+        -U {{ db_test_db_user }} -tAc
+        "SELECT COUNT(*) FROM pg_stat_replication WHERE state='streaming'"
+        postgres
+      environment:
+        PGPASSFILE: "{{ _db_test_tmp.path }}/pgpass"
+      register: _repl_check
+      until: _repl_check.stdout | trim | int > 0
+      retries: 60
+      delay: 1
+      changed_when: false
+      when: not ansible_check_mode
+
+    # ── YAZMA TESTİ ──────────────────────────────────────────────────────
+
+    - name: "pgbench yazma testi — {{ db_test_clients }} client / {{ db_test_duration }}s (PgBouncer {{ db_test_load_write_port }})"
+      ansible.builtin.command: >
+        {{ _pgbench_bin.stdout | trim }}
+        -h {{ db_test_haproxy_host }} -p {{ db_test_load_write_port }}
+        -U {{ db_test_db_user }}
+        -c {{ db_test_clients }} -j {{ db_test_threads }}
+        -T {{ db_test_duration }} --progress 10
+        {{ db_test_db_name }}
+      environment:
+        PGPASSFILE: "{{ _db_test_tmp.path }}/pgpass"
+      register: _pgbench_write
+      changed_when: true
+
+    # ── OKUMA TESTİ ──────────────────────────────────────────────────────
+
+    - name: "pgbench okuma testi (read-only) — PgBouncer {{ db_test_load_read_port }} → replikalar"
+      ansible.builtin.command: >
+        {{ _pgbench_bin.stdout | trim }}
+        -h {{ db_test_haproxy_host }} -p {{ db_test_load_read_port }}
+        -U {{ db_test_db_user }}
+        -c {{ db_test_clients }} -j {{ db_test_threads }}
+        -T {{ db_test_duration }} -S --no-vacuum --progress 10
+        {{ db_test_db_name }}
+      environment:
+        PGPASSFILE: "{{ _db_test_tmp.path }}/pgpass"
+      register: _pgbench_read
+      changed_when: true
+
+    # ── İSTATİSTİKLER ────────────────────────────────────────────────────
+
+    - name: DB boyutu
+      ansible.builtin.command: >
+        {{ _psql_bin.stdout | trim }}
+        -h {{ db_test_haproxy_host }} -p {{ db_test_write_port }}
+        -U {{ db_test_db_user }} -tAc
+        "SELECT pg_size_pretty(pg_database_size('{{ db_test_db_name }}'))"
+        postgres
+      environment:
+        PGPASSFILE: "{{ _db_test_tmp.path }}/pgpass"
+      register: _db_size
+      changed_when: false
+
+    - name: Replikasyon durumu
+      ansible.builtin.command: >
+        {{ _psql_bin.stdout | trim }}
+        -h {{ db_test_haproxy_host }} -p {{ db_test_write_port }}
+        -U {{ db_test_db_user }} -tA
+        -c "SELECT application_name||'|'||state||'|'||
+                   COALESCE(write_lag::text,'0')||'|'||
+                   COALESCE(replay_lag::text,'0')||'|'||sync_state
+            FROM pg_stat_replication"
+        postgres
+      environment:
+        PGPASSFILE: "{{ _db_test_tmp.path }}/pgpass"
+      register: _repl_detail
+      changed_when: false
+
+    - name: Cache hit oranı
+      ansible.builtin.command: >
+        {{ _psql_bin.stdout | trim }}
+        -h {{ db_test_haproxy_host }} -p {{ db_test_write_port }}
+        -U {{ db_test_db_user }} -tAc
+        "SELECT round(100.0*blks_hit/NULLIF(blks_hit+blks_read,0),2)
+         FROM pg_stat_database WHERE datname='{{ db_test_db_name }}'"
+        postgres
+      environment:
+        PGPASSFILE: "{{ _db_test_tmp.path }}/pgpass"
+      register: _cache_hit
+      changed_when: false
+
+    - name: Tablo istatistikleri
+      ansible.builtin.command: >
+        {{ _psql_bin.stdout | trim }}
+        -h {{ db_test_haproxy_host }} -p {{ db_test_write_port }}
+        -U {{ db_test_db_user }} -tA
+        -c "SELECT relname||'|'||n_live_tup||'|'||
+                   pg_size_pretty(pg_total_relation_size(relid))||'|'||
+                   seq_scan||'|'||COALESCE(idx_scan,0)||'|'||
+                   n_tup_ins||'|'||n_tup_upd||'|'||n_tup_del
+            FROM pg_stat_user_tables
+            ORDER BY pg_total_relation_size(relid) DESC"
+        {{ db_test_db_name }}
+      environment:
+        PGPASSFILE: "{{ _db_test_tmp.path }}/pgpass"
+      register: _tbl_stats
+      changed_when: false
+
+    - name: PostgreSQL sürümü
+      ansible.builtin.command: >
+        {{ _psql_bin.stdout | trim }}
+        -h {{ db_test_haproxy_host }} -p {{ db_test_write_port }}
+        -U {{ db_test_db_user }} -tAc "SELECT version()"
+        postgres
+      environment:
+        PGPASSFILE: "{{ _db_test_tmp.path }}/pgpass"
+      register: _pg_version
+      changed_when: false
+
+    # ── HTML RAPOR ────────────────────────────────────────────────────────
+
+    - name: Rapor dizini (controller)
+      ansible.builtin.file:
+        path: "{{ db_test_report_dir }}"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+      run_once: true
+
+    - name: HTML rapor oluştur
+      ansible.builtin.template:
+        src: db-test-report.html.j2
+        dest: "{{ _db_test_tmp.path }}/db-test-report.html"
+        mode: "0644"
+
+    - name: Raporu controller'a aktar
+      ansible.builtin.fetch:
+        src: "{{ _db_test_tmp.path }}/db-test-report.html"
+        dest: >-
+          {{ db_test_report_dir }}/db-test-{{ ansible_date_time.date }}-{{
+            ansible_date_time.hour }}{{ ansible_date_time.minute }}.html
+        flat: true
+
+    # Kalıcı kopya: controller reports/ AWX/EE'de geçicidir
+    - name: Raporu ilk patroni düğümüne yayınla
+      ansible.builtin.include_role:
+        name: rapor_yayin
+      vars:
+        rapor_yayin_dosyalar:
+          - >-
+            {{ db_test_report_dir }}/db-test-{{ ansible_date_time.date }}-{{
+              ansible_date_time.hour }}{{ ansible_date_time.minute }}.html
+
+    - name: "Rapor hazır: reports/db-test-{{ ansible_date_time.date }}-{{ ansible_date_time.hour }}{{ ansible_date_time.minute }}.html"
+      ansible.builtin.debug:
+        msg: >-
+          reports/db-test-{{ ansible_date_time.date }}-{{
+            ansible_date_time.hour }}{{ ansible_date_time.minute }}.html
+
+    # ── TEMİZLİK ─────────────────────────────────────────────────────────
+
+    - name: Test DB sil (cleanup=true ise)
+      ansible.builtin.command: >
+        {{ _psql_bin.stdout | trim }}
+        -h {{ db_test_haproxy_host }} -p {{ db_test_write_port }}
+        -U {{ db_test_db_user }}
+        -c "DROP DATABASE IF EXISTS {{ db_test_db_name }} WITH (FORCE)"
+        postgres
+      environment:
+        PGPASSFILE: "{{ _db_test_tmp.path }}/pgpass"
+      when: db_test_cleanup | bool
+      changed_when: true
+
+  always:
+    - name: Geçici çalışma dizinini sil (pgpass + rapor)
+      ansible.builtin.file:
+        path: "{{ _db_test_tmp.path }}"
+        state: absent
+      check_mode: false

@@ -1,0 +1,192 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  ipa_auth — IPA-tarafı nesne provizyonu (run_once, ilk PG düğümünde)
+#
+#  Yeni kurulumda servis hesaplarını, insan kullanıcıları ve grupları
+#  IPA'da OTOMATİK oluşturur. İdempotent:
+#  mevcut nesnelere dokunmaz; parolalar controller'da lookup('password')
+#  ile üretilir/yeniden kullanılır ve ~/.patroni-erisim/ (ipa_auth_credentials_dir, depo dışı) altına
+#  yazılır (git'e girmez — .gitignore).
+#
+#  krbPasswordExpiration=2038: admin'in atadığı parola normalde ilk
+#  girişte değiştirilmeye zorlanır — servis hesapları/PAM akışı için
+#  bu zorlama kaldırılır.
+# =====================================================================
+
+# ── Kimlik: vault parolası VEYA mevcut admin bileti ──────────────────
+- name: "ipa_provision: admin Kerberos bileti hazırla/denetle"
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      if klist 2>/dev/null | grep -q "{{ ipa_auth_ipa_admin_user }}@{{ ipa_auth_realm }}"; then
+        echo "BILET_MEVCUT"; exit 0
+      fi
+      {% if (ipa_auth_ipa_admin_password | default('')) | length > 0 %}
+      IFS= read -r _PW; printf '%s' "$_PW" | kinit {{ ipa_auth_ipa_admin_user }} \
+        && echo "KINIT_VAULT_OK" || { echo "KINIT_FAIL"; exit 1; }
+      {% else %}
+      echo "BILET_YOK"; exit 1
+      {% endif %}
+    stdin: "{{ ipa_auth_ipa_admin_password | default(omit) }}"
+  register: _ipa_ticket
+  changed_when: "'KINIT_VAULT_OK' in _ipa_ticket.stdout"
+  failed_when: _ipa_ticket.rc != 0
+  no_log: "{{ (ipa_auth_ipa_admin_password | default('')) | length > 0 }}"
+  run_once: true
+
+- name: "ipa_provision: bilet yoksa anlaşılır hata"
+  ansible.builtin.fail:
+    msg: >-
+      IPA admin kimliği yok: vault'a ipa_auth_ipa_admin_password ekleyin
+      YA DA bu düğümde 'kinit {{ ipa_auth_ipa_admin_user }}' çalıştırıp
+      playbook'u yeniden koşun.
+  when: _ipa_ticket.rc | default(0) != 0
+  run_once: true
+
+# ── Parolaları controller'da üret / yeniden kullan ───────────────────
+# lookup('password') dosya varsa İÇİNDEKİNİ döndürür → parolalar koşudan
+# koşuya SABİT kalır; dosya yoksa üretir ve yazar (0600).
+- name: "ipa_provision: hesap parolalarını üret/oku"
+  ansible.builtin.set_fact:
+    _ipa_account_pw: >-
+      {{ (_ipa_account_pw | default({})) | combine({ item:
+         lookup('ansible.builtin.password',
+                ipa_auth_credentials_dir ~ '/ipa/' ~ item ~ '.pass'
+                ~ ' length=' ~ ipa_auth_password_length
+                ~ ' chars=ascii_letters,digits') }) }}
+  loop: >-
+    {{ (ipa_auth_service_accounts + ipa_auth_human_users)
+       | map(attribute='name') | list }}
+  run_once: true
+  no_log: true
+
+# ── IPA grupları ─────────────────────────────────────────────────────
+- name: "ipa_provision: IPA gruplarını oluştur (yoksa)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    if ipa group-show "{{ item }}" >/dev/null 2>&1; then
+      echo "VAR"
+    else
+      ipa group-add "{{ item }}" --desc "PostgreSQL yetki grubu (ipa_auth)" >/dev/null \
+        && echo "EKLENDI"
+    fi
+  loop: "{{ ipa_auth_ipa_groups }}"
+  register: _ipa_groups
+  changed_when: "'EKLENDI' in _ipa_groups.stdout"
+  run_once: true
+
+# ── Hesaplar (servis + insan) ────────────────────────────────────────
+- name: "ipa_provision: hesapları oluştur (yoksa) + parola + son-kullanma"
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      u="{{ item.name }}"
+      if ipa user-show "$u" >/dev/null 2>&1; then
+        echo "VAR: $u"
+      else
+        IFS= read -r _PW; printf '%s' "$_PW" | ipa user-add "$u" \
+          --first="{{ item.first | default('Servis') }}" \
+          --last="{{ item.last | default(item.name) }}" --password >/dev/null \
+          && echo "EKLENDI: $u"
+        # admin-atamalı parolanın ilk-giriş değiştirme zorlamasını kaldır
+        ipa user-mod "$u" --setattr krbPasswordExpiration=20380101000000Z >/dev/null 2>&1 \
+          || echo "EXP_UYARI: $u"
+      fi
+    stdin: "{{ _ipa_account_pw[item.name] }}"
+  loop: "{{ ipa_auth_service_accounts + ipa_auth_human_users }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: _ipa_users
+  changed_when: "'EKLENDI:' in _ipa_users.stdout"
+  no_log: true
+  run_once: true
+
+- name: "ipa_provision: insan kullanıcıları IPA gruplarına üye yap"
+  ansible.builtin.shell: |
+    set -o pipefail
+    out=$(ipa group-add-member "{{ item.group }}" --users="{{ item.name }}" 2>&1)
+    # IPA çıktısı sürüme göre "added 1" veya "added: 1" yazar (örnek:
+    # 4.12.5 iki nokta KOYMUYOR) — ikisini de kabul et.
+    if echo "$out" | grep -qE "Number of members added:? 1"; then
+      echo "UYE_EKLENDI"
+    elif echo "$out" | grep -q "This entry is already a member"; then
+      echo "UYE_ZATEN"
+    else
+      echo "UYE_HATA: $out"; exit 1
+    fi
+  loop: "{{ ipa_auth_human_users }}"
+  loop_control:
+    label: "{{ item.name }} -> {{ item.group }}"
+  register: _ipa_members
+  changed_when: "'UYE_EKLENDI' in _ipa_members.stdout"
+  run_once: true
+
+# ── SSSD önbelleklerini tazele (yeni nesneler görünür olsun) ─────────
+- name: "ipa_provision: sssd önbelleğini tazele (tüm PG+LB düğümleri)"
+  ansible.builtin.command: sss_cache -E
+  delegate_to: "{{ item }}"
+  loop: "{{ groups[ipa_auth_pg_group] + groups[ipa_auth_pgb_group] }}"
+  changed_when: false
+  failed_when: false
+  run_once: true
+
+# ── Kimlik bilgisi özetini controller ev dizinine yaz (controller) ────────
+- name: "ipa_provision: erişim bilgisi dizini (controller)"
+  ansible.builtin.file:
+    path: "{{ ipa_auth_credentials_dir }}"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  become: false
+  run_once: true
+
+- name: "ipa_provision: erişim bilgisi özetini yaz (controller)"
+  ansible.builtin.copy:
+    dest: "{{ ipa_auth_credentials_dir }}/ipa-hesaplari.md"
+    mode: "0600"
+    content: |
+      # IPA Hesap Erişim Bilgileri — ipa_auth provizyonu
+      Realm: {{ ipa_auth_realm }} | IdM: {{ ipa_auth_pgb_ldap_server }}
+      (Tarih bilinçli yok — idempotency: içerik değişmedikçe dosya değişmez;
+      son yazım zamanı için dosyanın mtime değerine bakın.)
+
+      > Bu dosya ve ipa/*.pass dosyaları .gitignore kapsamındadır — depoya
+      > GİRMEZ. Yeni kurulumda provizyon aynı yola yeniden üretir; dosya
+      > mevcutsa parolalar DEĞİŞMEZ (lookup('password') yeniden kullanır).
+      > ÜRETİMDE bu test parolalarını IPA üzerinden rotasyona tabi tutun.
+      >
+      > DİKKAT: Provizyondan ÖNCE IPA'da ZATEN VAR OLAN hesaplara (örn.
+      > gerçek insan kullanıcılar) buradaki üretilen parola UYGULANMAZ —
+      > o kullanıcılar KENDİ IdM parolalarıyla girer; buradaki satırları
+      > yok sayın. Üretilen parola yalnızca provizyonun YENİ oluşturduğu
+      > hesaplar için geçerlidir.
+
+      ## Servis hesapları
+      {% for a in ipa_auth_service_accounts %}
+      - `{{ a.name }}` : `{{ _ipa_account_pw[a.name] }}`  (yetki: {{ a.grants | join(', ') }})
+      {% endfor %}
+
+      ## İnsan kullanıcılar
+      {% for u in ipa_auth_human_users %}
+      - `{{ u.name }}` : `{{ _ipa_account_pw[u.name] }}`  (grup: {{ u.group }}{{ ', ' ~ u.options if u.options is defined else '' }})
+      {% endfor %}
+
+      ## Bağlantı örnekleri
+      - Yazma havuzu : `psql -h <VIP> -p 6432 -U svc_app_rw -d <db>`
+      - Okuma havuzu : `psql -h <VIP> -p 6433 -U svc_app_ro -d <db>`
+      - Doğrudan PG  : `psql -h <VIP> -p 5432 -U dba1 -d <db>`
+  delegate_to: localhost
+  become: false
+  run_once: true
+  no_log: true
+
+- name: "ipa_provision: özet"
+  ansible.builtin.debug:
+    msg: >-
+      IPA provizyonu tamam — gruplar: {{ ipa_auth_ipa_groups | join(', ') }};
+      hesaplar: {{ (ipa_auth_service_accounts + ipa_auth_human_users)
+                   | map(attribute='name') | join(', ') }}.
+      Erişim bilgileri: {{ ipa_auth_credentials_dir }}/ipa-hesaplari.md
+  run_once: true

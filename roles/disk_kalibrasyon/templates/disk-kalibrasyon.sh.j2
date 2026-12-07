@@ -1,0 +1,161 @@
+#!/bin/bash
+# =====================================================================
+#  disk-kalibrasyon.sh — Ansible yönetimli (disk_kalibrasyon rolü)
+#
+#  fio ölçümleri + büyüyen-dosya dsync sondası → PostgreSQL IO
+#  parametre önerileri. Tüm test dosyaları çıkışta silinir (trap).
+#
+#  ÖNEMLİ: fsync sondası BÜYÜYEN dosyaya yazmalı —
+#  aynı blokların üzerine yazım depolama yazma önbelleğini doldurmaz
+#  ve tükenme (iki-rejim) davranışı görünmez olur.
+# =====================================================================
+set -u
+
+DIRS=({{ disk_kalib_dirs | join(' ') }})
+SIZE="{{ disk_kalib_file_size }}"
+RUNTIME={{ disk_kalib_runtime }}
+FSYNC_SECS={{ (disk_kalib_fsync_secs_full if (disk_kalib_full | bool) else disk_kalib_fsync_secs) }}
+IODEPTHS=({{ disk_kalib_iodepths | join(' ') }})
+PLATEAU={{ disk_kalib_plateau_gain }}
+
+WORK_FILES=()
+cleanup() { rm -f "${WORK_FILES[@]}" 2>/dev/null; }
+trap cleanup EXIT
+
+# fio JSON'dan alan çek (python3 hedeflerde mevcut — patroni bağımlılığı)
+jget() { python3 -c "import json,sys; j=json.load(open('$1')); print($2)"; }
+
+run_fio() {  # ad, dosya, rw, bs, iodepth → json yolu
+  local name=$1 file=$2 rw=$3 bs=$4 qd=$5 out
+  out=$(mktemp)
+  fio --name="$name" --filename="$file" --size="$SIZE" --rw="$rw" --bs="$bs" \
+      --iodepth="$qd" --ioengine=libaio --direct=1 --time_based --runtime="$RUNTIME" \
+      --group_reporting --output-format=json --output="$out" >/dev/null 2>&1
+  echo "$out"
+}
+
+echo "============================================================"
+echo " DİSK KALİBRASYON RAPORU — $(hostname)"
+echo " Tarih   : $(date '+%Y-%m-%d %H:%M:%S')"
+echo " Mod     : $([ "$FSYNC_SECS" -ge 300 ] && echo "TAM (kararlı-durum)" || echo "HIZLI (fsync ${FSYNC_SECS}s — fiziksel ortamda -e disk_kalib_full=true kullanın)")"
+echo "============================================================"
+
+FIRST_DIR_RPC=""; FIRST_DIR_QD=""; LAST_DIR_FSYNC=""; LAST_DIR_REGIME=""
+
+for DIR in "${DIRS[@]}"; do
+  echo ""
+  echo "── Dizin: $DIR ──────────────────────────────────────────"
+  DEV=$(df --output=source "$DIR" | tail -1)
+  echo "   Aygıt : $DEV"
+  F="$DIR/.disk-kalib-fio.tmp"; WORK_FILES+=("$F")
+
+  # 1) Sıralı okuma/yazma bant genişliği (1M, iodepth 8)
+  J=$(run_fio seqread  "$F" read  1M 8)
+  SEQBW=$(jget "$J" "round(j['jobs'][0]['read']['bw_bytes']/1048576)"); rm -f "$J"
+  J=$(run_fio seqwrite "$F" write 1M 8)
+  SEQWBW=$(jget "$J" "round(j['jobs'][0]['write']['bw_bytes']/1048576)"); rm -f "$J"
+  echo "   Sıralı okuma : ${SEQBW} MB/s | Sıralı yazma: ${SEQWBW} MB/s"
+
+  # 2) 8k sayfa gecikmeleri (iodepth 1) → random_page_cost oranı
+  J=$(run_fio seq8k  "$F" read     8k 1)
+  SEQLAT=$(jget "$J" "j['jobs'][0]['read']['clat_ns']['mean']/1000"); rm -f "$J"
+  J=$(run_fio rand8k "$F" randread 8k 1)
+  RANDLAT=$(jget "$J" "j['jobs'][0]['read']['clat_ns']['mean']/1000"); rm -f "$J"
+  RPC=$(python3 -c "print(round(max(1.0, min(4.0, $RANDLAT/$SEQLAT)), 1))")
+  printf "   8k sıralı gecikme: %.0f µs | 8k rastgele: %.0f µs → oran %.1f\n" "$SEQLAT" "$RANDLAT" "$RPC"
+
+  # 3) iodepth ölçekleme (8k randread) → IOPS platosu
+  echo "   iodepth ölçekleme (8k randread):"
+  PREV_IOPS=0; KNEE=${IODEPTHS[0]}; PLATEAU_HIT=0
+  for QD in "${IODEPTHS[@]}"; do
+    J=$(run_fio "scale$QD" "$F" randread 8k "$QD")
+    IOPS=$(jget "$J" "round(j['jobs'][0]['read']['iops'])"); rm -f "$J"
+    printf "     iodepth %3d → %8d IOPS\n" "$QD" "$IOPS"
+    if [ "$PLATEAU_HIT" -eq 0 ]; then
+      if [ "$PREV_IOPS" -gt 0 ] && python3 -c "exit(0 if $IOPS < $PREV_IOPS*$PLATEAU else 1)"; then
+        PLATEAU_HIT=1        # kazanç eşik altı → önceki derinlik platodur
+      else
+        KNEE=$QD
+      fi
+    fi
+    PREV_IOPS=$IOPS
+  done
+  echo "   IOPS platosu: iodepth ≈ $KNEE"
+
+  # 4) fsync sondası — BÜYÜYEN dosya, 8k dsync append
+  # BAYT TAVANI: tavansız, hızlı depolamada süre-tabanlı sonda
+  # sınırsız büyür (0.15ms fsync × 300sn ≈ 15GB) ve WAL FS'ini
+  # doldurma (canlıda PANIC) riski taşır. Tavan: boş alanın yarısı,
+  # en fazla 4GB. Tavana ulaşılırsa sonda erken ve güvenli biter.
+  FS="$DIR/.disk-kalib-fsync.tmp"; WORK_FILES+=("$FS"); rm -f "$FS"
+  FREE_KB=$(df -k --output=avail "$DIR" | tail -1 | tr -dc '0-9')
+  CAP_BYTES=$(( FREE_KB * 1024 / 2 ))
+  MAX_CAP=$(( 4 * 1024 * 1024 * 1024 ))
+  [ "$CAP_BYTES" -gt "$MAX_CAP" ] && CAP_BYTES=$MAX_CAP
+  echo "   fsync sondası: ${FSYNC_SECS} sn, 8k dsync, büyüyen dosya (tavan: $((CAP_BYTES/1024/1024))MB)..."
+  TIMELINE=$(python3 - "$FS" "$FSYNC_SECS" "$CAP_BYTES" <<'PYEOF'
+import os, sys, time, statistics as st
+path, secs, cap = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_DSYNC, 0o600)
+blk = b'\0' * 8192
+t_end = time.monotonic() + secs
+samples = []            # (saniye, yazma_başına_ms)
+written = 0
+while time.monotonic() < t_end and written < cap:
+    t0 = time.monotonic()
+    for _ in range(64):                 # 64 × 8k = 512k'lık örnek dilimi
+        os.write(fd, blk)
+    written += 64 * 8192
+    dt = time.monotonic() - t0
+    samples.append((round(time.monotonic() - (t_end - secs), 1), dt / 64 * 1000))
+os.close(fd)
+sec = lambda a, b: [v for t, v in samples if a <= t < b] or [0]
+first = st.median(sec(0, 60))
+last  = st.median(sec(max(0, secs - 60), secs))
+p95   = sorted(v for _, v in samples)[int(0.95 * (len(samples) - 1))]
+print(f"{first:.3f} {last:.3f} {p95:.3f} {len(samples)}")
+PYEOF
+)
+  read -r FS_FIRST FS_LAST FS_P95 FS_N <<< "$TIMELINE"
+  RATIO=$(python3 -c "print(round($FS_LAST/max($FS_FIRST,0.001),2))")
+  printf "   fsync: ilk-60sn medyan %.2f ms | son-60sn medyan %.2f ms | p95 %.2f ms (n=%s)\n" \
+         "$FS_FIRST" "$FS_LAST" "$FS_P95" "$FS_N"
+  if python3 -c "exit(0 if $RATIO > 1.5 else 1)"; then
+    echo "   ⚠ İKİ-REJİM TESPİTİ: gecikme ${RATIO}x arttı → yazma önbelleği"
+    echo "     tükenmesi. Kapasite planında SON-60sn (kararlı durum) esastır."
+    [ "$FSYNC_SECS" -lt 300 ] && echo "     Kısa sondada tespit edildi — TAM modla doğrulayın (-e disk_kalib_full=true)."
+    REGIME="iki-rejim (${RATIO}x)"
+  else
+    REGIME="kararlı (${RATIO}x)"
+  fi
+  CEIL=$(python3 -c "print(round(1000/max($FS_LAST,0.001)))")
+  echo "   Senkron commit tavanı (tek akış): ~${CEIL} commit/s"
+
+  # İlk dizin = veri diski (planlayıcı), son dizin = WAL diski (fsync)
+  [ -z "$FIRST_DIR_RPC" ] && { FIRST_DIR_RPC=$RPC; FIRST_DIR_QD=$KNEE; }
+  LAST_DIR_FSYNC=$FS_LAST; LAST_DIR_REGIME=$REGIME; LAST_DIR_CEIL=$CEIL
+done
+
+# ── Öneri tablosu ────────────────────────────────────────────────────
+echo ""
+echo "============================================================"
+echo " ÖNERİLEN PARAMETRELER (vars.yml)"
+echo "============================================================"
+CUR_RPC="?"; CUR_EIC="?"; CUR_MIC="?"
+if command -v psql >/dev/null 2>&1 && sudo -u postgres psql -tAc "select 1" >/dev/null 2>&1; then
+  CUR_RPC=$(sudo -u postgres psql -tAc "show random_page_cost")
+  CUR_EIC=$(sudo -u postgres psql -tAc "show effective_io_concurrency")
+  CUR_MIC=$(sudo -u postgres psql -tAc "show maintenance_io_concurrency")
+fi
+printf "  %-35s %-10s %s\n" "Parametre" "Mevcut" "Ölçülen öneri"
+printf "  %-35s %-10s %s\n" "pg_random_page_cost" "$CUR_RPC" "$FIRST_DIR_RPC"
+printf "  %-35s %-10s %s\n" "pg_effective_io_concurrency" "$CUR_EIC" "$FIRST_DIR_QD"
+printf "  %-35s %-10s %s\n" "pg_maintenance_io_concurrency" "$CUR_MIC" "$FIRST_DIR_QD"
+echo ""
+echo "  WAL diski fsync (kararlı durum) : ${LAST_DIR_FSYNC} ms — ${LAST_DIR_REGIME}"
+echo "  Senkron commit tavanı (tek akış): ~${LAST_DIR_CEIL} commit/s"
+echo "  Not: grup commit + paralel akışlarla toplam yazma TPS bu tavanın"
+echo "  üzerine çıkar; 1000 yazma/sn hedefi için fsync ≤ ~5 ms önerilir."
+echo ""
+echo "  Uygulama: vars.yml güncelle → playbooks/10-dcs-guncelle.yml (dry-run"
+echo "  fark tablosu) → -e dcs_apply=true (reload yeterli, restart gerekmez)."

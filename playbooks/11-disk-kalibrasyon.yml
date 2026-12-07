@@ -1,0 +1,57 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  11-disk-kalibrasyon.yml — Depolama Ölçümü ve PostgreSQL IO Parametre Önerisi
+#  Sürüm  : v1.0  (patroni-kurulum — enterprise)
+#
+#  NEDEN: random_page_cost / effective_io_concurrency gibi değerler
+#  donanım sınıfı tablolarından (NVMe→1.0 vb.) TAHMİN edilemez —
+#  test ortamında "NVMe" varsayımı platformla uyuşmadı (depolama yazma
+#  önbelleği etkisi). Bu playbook değerleri
+#  fio + büyüyen-dosya dsync sondasıyla ÖLÇER ve vars.yml için öneri
+#  raporu üretir. Fiziksel ortama (FC-NVMe storage) geçişte ilk iş
+#  olarak koşulmalıdır.
+#
+#  Kullanım:
+#    # Test/hızlı mod (fsync sondası 90 sn):
+#    ansible-playbook -i inventory/infra.yml playbooks/11-disk-kalibrasyon.yml \
+#      --vault-password-file .vault_pass
+#
+#    # Fiziksel ortamda ZORUNLU tam mod (sonda 300 sn — kararlı durum):
+#    ansible-playbook ... -e disk_kalib_full=true
+#
+#    # Tek sunucu / farklı dizinler:
+#    ansible-playbook ... -e disk_kalib_hosts=patroni01.example.com \
+#      -e '{"disk_kalib_dirs": ["/var/lib/pgsql", "/var/lib/pgwal"]}'
+#
+#  Çıktı:
+#    reports/disk-kalibrasyon-<host>-<tarih>.txt
+#    (ölçümler + mevcut canlı değerlerle karşılaştırmalı öneri tablosu)
+#
+#  UYARI: Test süresince disk IO'su doygunluğa sürülür — canlı kümede
+#  bakım penceresinde koşun. Test dosyaları otomatik silinir.
+# =====================================================================
+
+# AIDE onaylı değişiklik aralığının başı (yalnız denetleyicide değişken)
+- name: AIDE onaylı değişiklik aralığı başlangıcı
+  ansible.builtin.import_playbook: ortak/aide-onay-baslangic.yml
+
+- name: Disk kalibrasyonu — depolama ölçümü ve parametre önerisi
+  hosts: "{{ disk_kalib_hosts | default('patroni') }}"
+  gather_facts: true
+  gather_subset:
+    - '!all'
+    - 'min'
+  any_errors_fatal: false
+
+  roles:
+    - disk_kalibrasyon
+
+# Bu playbook /etc ya da /usr altını değiştirir; gece AIDE taraması
+# tabanı bu işarete göre ek okuma yapmadan günceller (playbooks/ortak/aide-onay-isareti.yml).
+- name: AIDE onaylı değişiklik işareti
+  ansible.builtin.import_playbook: ortak/aide-onay-isareti.yml
+  vars:
+    aide_onay_hedef: "{{ disk_kalib_hosts | default('patroni') }}"
+    aide_onay_kaynak: 11-disk-kalibrasyon

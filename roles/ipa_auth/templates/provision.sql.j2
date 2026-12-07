@@ -1,0 +1,102 @@
+-- {{ ansible_managed }}
+-- =====================================================================
+--  ipa_auth — rol/yetki provizyonu (yalnız LİDER düğümde çalışır; roller
+--  streaming replikasyonla standby'lara otomatik yayılır).
+--
+--  IDEMPOTENT: her ifade "gerekiyorsa" uygular ve değişiklikte
+--  RAISE NOTICE 'ipa_auth:changed ...' basar → Ansible changed tespiti.
+--  Parolalar BURADA yönetilmez (auth IPA/PAM'de) → roller PASSWORD'süz.
+--  Korunan yerel roller ({{ ipa_auth_protected_local_roles | join(', ') }}) ASLA hedeflenmez.
+-- =====================================================================
+
+{% set _protected = ipa_auth_protected_local_roles | map('trim') | list %}
+
+-- ── 1) UMBRELLA grup rolü (NOLOGIN) — pg_hba +{{ ipa_auth_umbrella_role }} eşleşmesi ──
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{{ ipa_auth_umbrella_role }}') THEN
+    CREATE ROLE "{{ ipa_auth_umbrella_role }}" NOLOGIN;
+    RAISE NOTICE 'ipa_auth:changed role {{ ipa_auth_umbrella_role }} created';
+  END IF;
+END
+$$;
+
+-- ── 2) İnsan yetki grupları (NOLOGIN) + yetki mirası ──────────────────
+{% for g in ipa_auth_group_roles %}
+{%   if g.name not in _protected %}
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{{ g.name }}') THEN
+    CREATE ROLE "{{ g.name }}" NOLOGIN;
+    RAISE NOTICE 'ipa_auth:changed role {{ g.name }} created';
+  END IF;
+END
+$$;
+{%     for r in g.grants | default([]) %}
+DO $$
+BEGIN
+  IF NOT pg_has_role('{{ g.name }}', '{{ r }}', 'MEMBER') THEN
+    GRANT "{{ r }}" TO "{{ g.name }}" WITH INHERIT TRUE;
+    RAISE NOTICE 'ipa_auth:changed grant {{ r }} -> {{ g.name }}';
+  END IF;
+END
+$$;
+{%     endfor %}
+{%   endif %}
+{% endfor %}
+
+-- ── 3) Uygulama servis hesapları (LOGIN; umbrella üyesi; doğrudan yetki) ─
+{% for s in ipa_auth_service_accounts %}
+{%   if s.name not in _protected %}
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{{ s.name }}') THEN
+    CREATE ROLE "{{ s.name }}" LOGIN;
+    RAISE NOTICE 'ipa_auth:changed role {{ s.name }} created';
+  END IF;
+  IF NOT pg_has_role('{{ s.name }}', '{{ ipa_auth_umbrella_role }}', 'MEMBER') THEN
+    GRANT "{{ ipa_auth_umbrella_role }}" TO "{{ s.name }}";
+    RAISE NOTICE 'ipa_auth:changed grant {{ ipa_auth_umbrella_role }} -> {{ s.name }}';
+  END IF;
+END
+$$;
+{%     for r in s.grants | default([]) %}
+DO $$
+BEGIN
+  IF NOT pg_has_role('{{ s.name }}', '{{ r }}', 'MEMBER') THEN
+    GRANT "{{ r }}" TO "{{ s.name }}" WITH INHERIT TRUE;
+    RAISE NOTICE 'ipa_auth:changed grant {{ r }} -> {{ s.name }}';
+  END IF;
+END
+$$;
+{%     endfor %}
+{%   endif %}
+{% endfor %}
+
+-- ── 4) İnsan LOGIN rolleri (umbrella + yetki grubu üyesi) ─────────────
+{% for h in ipa_auth_human_users %}
+{%   if h.name not in _protected %}
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{{ h.name }}') THEN
+    CREATE ROLE "{{ h.name }}" LOGIN;
+    RAISE NOTICE 'ipa_auth:changed role {{ h.name }} created';
+  END IF;
+  IF NOT pg_has_role('{{ h.name }}', '{{ ipa_auth_umbrella_role }}', 'MEMBER') THEN
+    GRANT "{{ ipa_auth_umbrella_role }}" TO "{{ h.name }}";
+    RAISE NOTICE 'ipa_auth:changed grant {{ ipa_auth_umbrella_role }} -> {{ h.name }}';
+  END IF;
+{%     if h.group is defined and h.group %}
+  IF NOT pg_has_role('{{ h.name }}', '{{ h.group }}', 'MEMBER') THEN
+    GRANT "{{ h.group }}" TO "{{ h.name }}" WITH INHERIT TRUE;
+    RAISE NOTICE 'ipa_auth:changed grant {{ h.group }} -> {{ h.name }}';
+  END IF;
+{%     endif %}
+END
+$$;
+{%     if h.options is defined and h.options %}
+-- Rol attribütleri MİRAS edilmez → kişi bazında uygulanır (idempotent).
+ALTER ROLE "{{ h.name }}" {{ h.options }};
+{%     endif %}
+{%   endif %}
+{% endfor %}

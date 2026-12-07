@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HAProxy + Keepalived + PgBouncer — Kurulum Raporu</title>
+<style>
+  :root {
+    --bg: #0d1117; --card: #161b22; --border: #30363d;
+    --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff;
+    --green: #3fb950; --red: #f85149; --yellow: #d29922;
+    --purple: #bc8cff; --orange: #ffa657;
+    --green-bg: rgba(63,185,80,.12); --red-bg: rgba(248,81,73,.12);
+    --yellow-bg: rgba(210,153,34,.12); --purple-bg: rgba(188,140,255,.12);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: 'Segoe UI', system-ui, sans-serif; font-size: 14px; line-height: 1.6; }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 24px 20px 48px; }
+
+  /* ─── Header ─── */
+  .hdr { background: linear-gradient(135deg, #1c2a3a 0%, #0d1117 60%); border: 1px solid var(--border); border-radius: 10px; padding: 28px 32px; margin-bottom: 24px; }
+  .hdr h1 { font-size: 22px; font-weight: 700; color: var(--accent); margin-bottom: 6px; }
+  .hdr .meta { color: var(--muted); font-size: 13px; display: flex; gap: 24px; flex-wrap: wrap; }
+  .hdr .meta span { display: flex; align-items: center; gap: 6px; }
+
+  /* ─── Status cards ─── */
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; margin-bottom: 24px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px 14px; text-align: center; }
+  .card .val { font-size: 28px; font-weight: 700; margin-bottom: 4px; }
+  .card .lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+  .card.ok  { border-color: var(--green); background: var(--green-bg); }
+  .card.ok .val  { color: var(--green); }
+  .card.err { border-color: var(--red);   background: var(--red-bg);   }
+  .card.err .val { color: var(--red); }
+  .card.warn{ border-color: var(--yellow); background: var(--yellow-bg); }
+  .card.warn .val{ color: var(--yellow); }
+  .card.info{ border-color: var(--accent); background: rgba(88,166,255,.08); }
+  .card.info .val{ color: var(--accent); }
+
+  /* ─── Sections ─── */
+  .sec { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 20px 22px; margin-bottom: 18px; }
+  .sec h2 { font-size: 15px; font-weight: 600; color: var(--accent); border-bottom: 1px solid var(--border); padding-bottom: 10px; margin-bottom: 14px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 10px; border-bottom: 1px solid var(--border); font-size: 12px; text-transform: uppercase; letter-spacing: .4px; }
+  td { padding: 7px 10px; border-bottom: 1px solid rgba(48,54,61,.5); vertical-align: middle; }
+  tr:last-child td { border-bottom: none; }
+  pre { background: #0d1117; border: 1px solid var(--border); border-radius: 6px; padding: 14px; font-size: 12px; overflow-x: auto; white-space: pre-wrap; color: #c9d1d9; line-height: 1.5; margin-top: 6px; }
+
+  /* ─── Badges ─── */
+  .badge { display: inline-block; padding: 2px 9px; border-radius: 12px; font-size: 11px; font-weight: 600; letter-spacing: .4px; }
+  .badge-ok   { background: var(--green-bg); color: var(--green); border: 1px solid rgba(63,185,80,.3); }
+  .badge-err  { background: var(--red-bg);   color: var(--red);   border: 1px solid rgba(248,81,73,.3); }
+  .badge-warn { background: var(--yellow-bg);color: var(--yellow); border: 1px solid rgba(210,153,34,.3); }
+  .badge-info { background: rgba(88,166,255,.08); color: var(--accent); border: 1px solid rgba(88,166,255,.3); }
+  .badge-muted{ background: rgba(139,148,158,.1); color: var(--muted); border: 1px solid rgba(139,148,158,.2); }
+
+  /* ─── Node cards ─── */
+  .nodes { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+  .node-card { border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+  .node-master { background: linear-gradient(135deg, rgba(63,185,80,.12) 0%, rgba(22,27,34,.9) 100%); border-color: var(--green); }
+  .node-backup { background: linear-gradient(135deg, rgba(48,54,61,.4) 0%, rgba(22,27,34,.9) 100%); border-color: var(--border); }
+  .node-card h3 { font-size: 14px; font-weight: 600; margin-bottom: 10px; }
+  .node-card .row { display: flex; justify-content: space-between; font-size: 12px; padding: 3px 0; border-bottom: 1px solid rgba(48,54,61,.5); }
+  .node-card .row:last-child { border-bottom: none; }
+  .node-card .k { color: var(--muted); }
+  .node-card .v { color: var(--text); font-weight: 500; }
+
+  /* ─── Checklist ─── */
+  .checklist { list-style: none; }
+  .checklist li { padding: 6px 0; border-bottom: 1px solid rgba(48,54,61,.4); font-size: 13px; display: flex; align-items: flex-start; gap: 10px; }
+  .checklist li:last-child { border-bottom: none; }
+  .check-box { width: 16px; height: 16px; border: 2px solid var(--border); border-radius: 3px; flex-shrink: 0; margin-top: 2px; }
+  .check-tag { font-size: 10px; background: rgba(88,166,255,.1); color: var(--accent); border: 1px solid rgba(88,166,255,.25); border-radius: 4px; padding: 1px 6px; white-space: nowrap; }
+  .check-tag.dba  { background: rgba(63,185,80,.1);  color: var(--green);  border-color: rgba(63,185,80,.3); }
+  .check-tag.sys  { background: rgba(188,140,255,.1); color: var(--purple); border-color: rgba(188,140,255,.3); }
+  .oom-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .oom-node { background: #0d1117; border: 1px solid var(--border); border-radius: 6px; padding: 12px 14px; }
+  .oom-node h4 { font-size: 12px; color: var(--muted); margin-bottom: 8px; text-transform: uppercase; letter-spacing: .4px; }
+  .oom-row { display: flex; justify-content: space-between; font-size: 12px; padding: 3px 0; }
+  .oom-row .k { color: var(--muted); }
+  footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 32px; }
+  @media (max-width: 600px) { .oom-grid { grid-template-columns: 1fr; } .cards { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+{# ─── Hesaplamalar ─── #}
+{% set haproxy_active = [] %}
+{% for h in groups['haproxy'] %}
+{% if hostvars[h]._svc_haproxy.status.ActiveState == 'active' %}
+{% set _ = haproxy_active.append(h) %}
+{% endif %}
+{% endfor %}
+
+{% set pgb_active = [] %}
+{% for h in groups['haproxy'] %}
+{% if hostvars[h]._svc_pgbouncer.status.ActiveState == 'active' %}
+{% set _ = pgb_active.append(1) %}
+{% endif %}
+{% if hostvars[h]._svc_pgbouncer_ro.status.ActiveState == 'active' %}
+{% set _ = pgb_active.append(1) %}
+{% endif %}
+{% endfor %}
+
+{% set ka_ns = namespace(master='') %}
+{% for h in groups['haproxy'] %}
+{% if 'MASTER' in hostvars[h]._vip_role.stdout %}
+{% set ka_ns.master = h %}
+{% endif %}
+{% endfor %}
+
+{% set patroni_total = patroni_nodes | length %}
+{% set patroni_ok = [] %}
+{% set patroni_ns = namespace(primary='') %}
+{% for r in _patroni_api.results %}
+{% if r.status is defined and r.status == 200 %}
+{% set _ = patroni_ok.append(r.item.name) %}
+{% if r.json.role == 'master' or r.json.role == 'primary' %}
+{% set patroni_ns.primary = r.item.name %}
+{% endif %}
+{% endif %}
+{% endfor %}
+
+{% set conn_ok = [] %}
+{% if _tcp_write.state is defined %}{% set _ = conn_ok.append(1) %}{% endif %}
+{% if _tcp_read.state is defined %}{% set _ = conn_ok.append(1) %}{% endif %}
+{% if _tcp_ha_write.state is defined %}{% set _ = conn_ok.append(1) %}{% endif %}
+{% if _tcp_ha_read.state is defined %}{% set _ = conn_ok.append(1) %}{% endif %}
+
+<!-- ─── Header ─── -->
+<div class="hdr">
+  <h1>HAProxy + Keepalived + PgBouncer — Kurulum Raporu</h1>
+  <div class="meta">
+    <span>📅 {{ _report_ts }}</span>
+    <span>🔵 VIP: {{ haproxy_vip }}/{{ haproxy_vip_prefix }}</span>
+    <span>⚙️ HAProxy: :{{ haproxy_write_port }}/:{{ haproxy_read_port }} | PgBouncer: :{{ pgbouncer_write_port }}/:{{ pgbouncer_read_port }}</span>
+  </div>
+</div>
+
+{% if not (_patroni_converged | default(false) | bool) %}
+<div style="background:#f8d7da;color:#721c24;border:1px solid #f5c6cb;border-radius:8px;padding:14px 18px;margin-bottom:18px;font-weight:600">
+  &#9888; UYARI: Patroni kümesi, rapor üretilmeden önce beklenen sürede (10 dk)
+  yakınsamadı — Patroni düğüm durumları geçici olabilir. Güncel durum için:
+  <code>patronictl -c /etc/patroni/patroni.yml list</code>
+</div>
+{% endif %}
+
+<!-- ─── Durum Kartları ─── -->
+<div class="cards">
+  <div class="card {% if haproxy_active | length == groups['haproxy'] | length %}ok{% else %}err{% endif %}">
+    <div class="val">{{ haproxy_active | length }}/{{ groups['haproxy'] | length }}</div>
+    <div class="lbl">HAProxy Aktif</div>
+  </div>
+  <div class="card {% if pgb_active | length == (groups['haproxy'] | length * 2) %}ok{% else %}err{% endif %}">
+    <div class="val">{{ pgb_active | length }}/{{ groups['haproxy'] | length * 2 }}</div>
+    <div class="lbl">PgBouncer Aktif</div>
+  </div>
+  <div class="card {% if ka_ns.master != '' %}ok{% else %}warn{% endif %}">
+    <div class="val">{% if ka_ns.master != '' %}✓{% else %}✗{% endif %}</div>
+    <div class="lbl">VIP Aktif</div>
+  </div>
+  <div class="card {% if _http_stats.status is defined and _http_stats.status == 200 %}ok{% else %}warn{% endif %}">
+    <div class="val">{% if _http_stats.status is defined and _http_stats.status == 200 %}✓{% else %}✗{% endif %}</div>
+    <div class="lbl">Stats Sayfası</div>
+  </div>
+  {# /health'ten HTTP 200 dönen düğüm sayısı: PostgreSQL'i çalışan düğüm
+     sağlıklıdır. Yakınsama kapısı sayesinde kurulum sonrası N/N beklenir;
+     eksikse ilgili düğümler aşağıdaki küme tablosunda kırmızı görünür. #}
+  <div class="card {% if patroni_ok | length == patroni_total %}ok{% else %}err{% endif %}">
+    <div class="val">{{ patroni_ok | length }}/{{ patroni_total }}</div>
+    <div class="lbl">Patroni Sağlıklı (/health)</div>
+  </div>
+  <div class="card {% if conn_ok | length == 4 %}ok{% elif conn_ok | length >= 2 %}warn{% else %}err{% endif %}">
+    <div class="val">{{ conn_ok | length }}/4</div>
+    <div class="lbl">TCP Testi</div>
+  </div>
+</div>
+
+<!-- ─── Altyapı Topolojisi ─── -->
+<div class="sec">
+  <h2>Altyapı Topolojisi</h2>
+  <table>
+    <tr><th>Bileşen</th><th>Adres</th><th>Port(lar)</th><th>Açıklama</th></tr>
+    <tr>
+      <td><strong>VIP (Keepalived)</strong></td>
+      <td>{{ haproxy_vip }}/{{ haproxy_vip_prefix }}</td>
+      <td><code>:{{ pgbouncer_write_port }} :{{ pgbouncer_read_port }} :{{ haproxy_write_port }} :{{ haproxy_read_port }} :{{ haproxy_stats_port }}</code></td>
+      <td>Uygulama bağlantı noktası — Sahibi: <strong>{{ ka_ns.master if ka_ns.master != '' else '?' }}</strong></td>
+    </tr>
+    {% for h in groups['haproxy'] %}
+    {% set hv = hostvars[h] %}
+    <tr>
+      <td><strong>{{ h }}</strong></td>
+      <td>{{ hv.ansible_host }}</td>
+      <td><code>:{{ pgbouncer_write_port }} :{{ pgbouncer_read_port }} :{{ haproxy_stats_port }}</code></td>
+      <td>{{ hv._vip_role.stdout }}{% if hv.keepalived_state != hv._vip_role.stdout | regex_replace(' .*', '') %} <span class="badge badge-warn">Yapılandırma: {{ hv.keepalived_state }}</span>{% endif %}</td>
+    </tr>
+    {% endfor %}
+    {% for n in patroni_nodes %}
+    <tr>
+      <td>{{ n.name }}</td>
+      <td>{{ n.ip }}</td>
+      <td><code>:5432 :8008</code></td>
+      <td>PostgreSQL + Patroni REST API</td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+
+<!-- ─── HAProxy Backend Durumu ─── -->
+<div class="sec">
+  <h2>HAProxy Backend Durumu (CSV)</h2>
+  {% set raw_backends = hostvars[groups['haproxy'][0]]._haproxy_backends.stdout | default('') %}
+  {% if raw_backends | trim != '' %}
+  <table>
+    <tr><th>Backend</th><th>Sunucu</th><th>Durum</th></tr>
+    {% for line in raw_backends.split('\n') %}
+    {% if line | trim != '' %}
+    {% set parts = line.strip().split() %}
+    {% set pxname = parts[0] | default('') %}
+    {% set svname = parts[1] | default('') %}
+    {% set status = parts[2] | default('') %}
+    <tr>
+      <td>
+        {% if pxname == 'pg_primary' %}
+          <span class="badge badge-info">pg_primary :{{ haproxy_write_port }}</span>
+        {% elif pxname == 'pg_replicas' %}
+          <span class="badge badge-muted">pg_replicas :{{ haproxy_read_port }}</span>
+        {% else %}
+          {{ pxname }}
+        {% endif %}
+      </td>
+      <td>
+        {% if svname == 'BACKEND' %}
+          <strong>BACKEND (toplam)</strong>
+        {% else %}
+          {{ svname }}
+        {% endif %}
+      </td>
+      <td>
+        {% if status == 'UP' %}
+          <span class="badge badge-ok">UP ✓</span>
+        {% elif status == 'DOWN' %}
+          {% if (pxname == 'pg_primary' and svname != 'BACKEND') or (pxname == 'pg_replicas' and svname != 'BACKEND') %}
+            <span class="badge badge-muted">DOWN (beklenen)</span>
+          {% else %}
+            <span class="badge badge-err">DOWN</span>
+          {% endif %}
+        {% else %}
+          <span class="badge badge-warn">{{ status }}</span>
+        {% endif %}
+      </td>
+    </tr>
+    {% endif %}
+    {% endfor %}
+  </table>
+  <p style="font-size:12px;color:var(--muted);margin-top:10px;">
+    pg_primary: sadece PRIMARY=UP beklenir &nbsp;|&nbsp; pg_replicas: sadece REPLICA(lar)=UP beklenir
+  </p>
+  {% else %}
+  <p style="color:var(--muted)">Backend verisi alınamadı.</p>
+  {% endif %}
+</div>
+
+<!-- ─── Patroni Küme Durumu ─── -->
+<div class="sec">
+  <h2>PostgreSQL Kümesi (Patroni REST API /health)</h2>
+  {% if _patroni_converged | default(false) | bool %}
+  <p style="margin-bottom:10px"><span class="badge badge-ok">YAKINSAMA TAMAM</span>
+    Tüm üyeler running/streaming, tek leader —
+    {{ _patroni_converge_attempts | default(1) }}. denemede doğrulandı (kontrol aralığı 10 sn).</p>
+  {% else %}
+  <p style="margin-bottom:10px"><span class="badge badge-err">YAKINSAMADI</span>
+    Aşağıdaki durumlar geçici olabilir.</p>
+  {% endif %}
+  <table>
+    <tr><th>Düğüm</th><th>IP</th><th>Rol</th><th>Timeline</th><th>State</th><th>Replikasyon</th></tr>
+    {% for r in _patroni_api.results %}
+    {% if r.status is defined and r.status == 200 %}
+    {% set is_primary = r.json.role in ['master', 'primary'] %}
+    <tr>
+      <td><strong>{{ r.item.name }}</strong></td>
+      <td><code>{{ r.item.ip }}</code></td>
+      <td>
+        {% if is_primary %}
+          <span class="badge badge-ok">PRIMARY ★</span>
+        {% else %}
+          <span class="badge badge-muted">REPLICA</span>
+        {% endif %}
+      </td>
+      <td>{{ r.json.timeline | default('—') }}</td>
+      <td>
+        {% if r.json.state == 'running' %}
+          <span class="badge badge-ok">running</span>
+        {% else %}
+          <span class="badge badge-warn">{{ r.json.state | default('?') }}</span>
+        {% endif %}
+      </td>
+      <td>
+        {% set rs = r.json.replication_state | default('') %}
+        {% if rs == 'streaming' %}
+          <span class="badge badge-ok">streaming</span>
+        {% elif rs == '' and is_primary %}
+          <span class="badge badge-info">— (primary)</span>
+        {% elif rs %}
+          <span class="badge badge-warn">{{ rs }}</span>
+        {% else %}
+          <span class="badge badge-muted">—</span>
+        {% endif %}
+      </td>
+    </tr>
+    {% else %}
+    <tr>
+      <td><strong>{{ r.item.name }}</strong></td>
+      <td><code>{{ r.item.ip }}</code></td>
+      <td colspan="4"><span class="badge badge-err">ERİŞİLEMİYOR — {{ r.msg | default('timeout') }}</span></td>
+    </tr>
+    {% endif %}
+    {% endfor %}
+  </table>
+</div>
+
+<!-- ─── HAProxy Node Durumu ─── -->
+<div class="sec">
+  <h2>HAProxy / Keepalived / PgBouncer Düğüm Durumu</h2>
+  <div class="nodes">
+    {% for h in groups['haproxy'] %}
+    {% set hv = hostvars[h] %}
+    {% set is_master = 'MASTER' in hv._vip_role.stdout %}
+    <div class="node-card {% if is_master %}node-master{% else %}node-backup{% endif %}">
+      <h3>{{ h }} {% if is_master %}<span class="badge badge-ok">MASTER</span>{% else %}<span class="badge badge-muted">BACKUP</span>{% endif %}</h3>
+      <div class="row"><span class="k">IP</span><span class="v">{{ hv.ansible_host }}</span></div>
+      <div class="row"><span class="k">HAProxy</span>
+        <span class="v">
+          {% if hv._svc_haproxy.status.ActiveState == 'active' %}<span class="badge badge-ok">active</span>{% else %}<span class="badge badge-err">{{ hv._svc_haproxy.status.ActiveState }}</span>{% endif %}
+        </span>
+      </div>
+      <div class="row"><span class="k">Keepalived</span>
+        <span class="v">
+          {% if hv._svc_keepalived.status.ActiveState == 'active' %}<span class="badge badge-ok">active</span>{% else %}<span class="badge badge-err">{{ hv._svc_keepalived.status.ActiveState }}</span>{% endif %}
+        </span>
+      </div>
+      <div class="row"><span class="k">PgBouncer (:{{ pgbouncer_write_port }})</span>
+        <span class="v">
+          {% if hv._svc_pgbouncer.status.ActiveState == 'active' %}<span class="badge badge-ok">active</span>{% else %}<span class="badge badge-err">{{ hv._svc_pgbouncer.status.ActiveState }}</span>{% endif %}
+        </span>
+      </div>
+      <div class="row"><span class="k">PgBouncer-ro (:{{ pgbouncer_read_port }})</span>
+        <span class="v">
+          {% if hv._svc_pgbouncer_ro.status.ActiveState == 'active' %}<span class="badge badge-ok">active</span>{% else %}<span class="badge badge-err">{{ hv._svc_pgbouncer_ro.status.ActiveState }}</span>{% endif %}
+        </span>
+      </div>
+      <div class="row"><span class="k">VIP Rolü</span><span class="v">{{ hv._vip_role.stdout }}</span></div>
+    </div>
+    {% endfor %}
+  </div>
+</div>
+
+<!-- ─── Bağlantı Testleri ─── -->
+<div class="sec">
+  <h2>Bağlantı Testleri</h2>
+  <table>
+    <tr><th>Test</th><th>Hedef</th><th>Protokol</th><th>Sonuç</th></tr>
+    <tr>
+      <td>PgBouncer yazma</td>
+      <td><code>{{ haproxy_vip }}:{{ pgbouncer_write_port }}</code></td>
+      <td>TCP</td>
+      <td>{% if _tcp_write.state is defined %}<span class="badge badge-ok">BAŞARILI</span>{% else %}<span class="badge badge-err">BAŞARISIZ</span>{% endif %}</td>
+    </tr>
+    <tr>
+      <td>PgBouncer okuma</td>
+      <td><code>{{ haproxy_vip }}:{{ pgbouncer_read_port }}</code></td>
+      <td>TCP</td>
+      <td>{% if _tcp_read.state is defined %}<span class="badge badge-ok">BAŞARILI</span>{% else %}<span class="badge badge-err">BAŞARISIZ</span>{% endif %}</td>
+    </tr>
+    <tr>
+      <td>HAProxy primary</td>
+      <td><code>{{ haproxy_vip }}:{{ haproxy_write_port }}</code></td>
+      <td>TCP</td>
+      <td>{% if _tcp_ha_write.state is defined %}<span class="badge badge-ok">BAŞARILI</span>{% else %}<span class="badge badge-err">BAŞARISIZ</span>{% endif %}</td>
+    </tr>
+    <tr>
+      <td>HAProxy replica</td>
+      <td><code>{{ haproxy_vip }}:{{ haproxy_read_port }}</code></td>
+      <td>TCP</td>
+      <td>{% if _tcp_ha_read.state is defined %}<span class="badge badge-ok">BAŞARILI</span>{% else %}<span class="badge badge-err">BAŞARISIZ</span>{% endif %}</td>
+    </tr>
+    <tr>
+      <td>HAProxy stats</td>
+      <td><code>{{ 'https' if (infra_tls_enabled | bool) else 'http' }}://{{ haproxy_vip }}:{{ haproxy_stats_port }}/</code></td>
+      <td>{{ 'HTTPS' if (infra_tls_enabled | bool) else 'HTTP' }}</td>
+      <td>{% if _http_stats.status is defined and _http_stats.status == 200 %}<span class="badge badge-ok">HTTP 200</span>{% else %}<span class="badge badge-err">ERİŞİLEMİYOR</span>{% endif %}</td>
+    </tr>
+    <tr>
+      <td>PostgreSQL sorgu</td>
+      <td><code>{{ haproxy_vip }}:{{ pgbouncer_write_port }}</code></td>
+      <td>psql</td>
+      <td>
+        {# Eskiden 'f' ile karşılaştırılıyordu; sorgu
+           'false'/'true' döndürür -> doğru primary "replica!" görünürdü. #}
+        {% if _pg_test_durum | default('ATLANDI') == 'BASARILI' %}
+          {% if _pg_test_rol | default('') == 'PRIMARY' %}
+          <span class="badge badge-ok">BAŞARILI</span>
+          - Sunucu: {{ _pg_test_sunucu | default('?') }}, Recovery: false (PRIMARY - doğru)
+          {% else %}
+          <span class="badge badge-err">HATA</span>
+          - Sunucu: {{ _pg_test_sunucu | default('?') }}, Recovery: {{ _pg_test_rol | default('?') | e }} (yazma portu primary'ye gitmiyor!)
+          {% endif %}
+          <br><small>{{ _rapor_psql_dugum | default('?') }} üzerinden</small>
+        {% elif _pg_test_durum | default('ATLANDI') == 'BASARISIZ' %}
+          <span class="badge badge-err">BAŞARISIZ</span> - {{ _pg_test_neden | default('') | e }}
+        {% else %}
+          <span class="badge badge-muted">ATLANDI</span> - {{ _pg_test_neden | default('sınama koşmadı') | e }}
+        {% endif %}
+      </td>
+    </tr>
+  </table>
+</div>
+
+<!-- ─── OOM Koruması ─── -->
+<div class="sec">
+  <h2>OOM Killer Koruması ve cgroup Kaynak Limitleri</h2>
+  <div class="oom-grid">
+    {% for h in groups['haproxy'] %}
+    {% set hv = hostvars[h] %}
+    <div class="oom-node">
+      <h4>{{ h }} — {{ hv.ansible_host }}</h4>
+      {% for line in hv._oom_summary.stdout_lines %}
+      {% if line | trim != '' %}
+      {% set kv = line.strip().split(':') %}
+      <div class="oom-row">
+        <span class="k">{{ kv[0] | trim }}</span>
+        <span class="v">
+          {% if 'KORUNUYOR' in line %}
+            <span class="badge badge-ok">KORUNUYOR -1000</span>
+          {% else %}
+            <span class="badge badge-err">{{ (kv[1:] | join(':')) | trim }}</span>
+          {% endif %}
+        </span>
+      </div>
+      {% endif %}
+      {% endfor %}
+      <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px;">
+        <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">user.slice (cgroup v2)</div>
+        {% for line in hv._user_slice_summary.stdout_lines %}
+        {% if line | trim != '' %}
+        {% set parts = line.split(':') %}
+        <div class="oom-row">
+          <span class="k" style="font-size:12px;">{{ parts[0] | trim }}</span>
+          <span class="v" style="font-size:12px;">{{ (parts[1:] | join(':')) | trim }}</span>
+        </div>
+        {% endif %}
+        {% endfor %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+</div>
+
+<!-- ─── Kurulum Sonrası Yapılacaklar ─── -->
+<div class="sec">
+  <h2>Kurulum Sonrası Yapılacaklar</h2>
+  <ul class="checklist">
+    <li><div class="check-box"></div><span class="check-tag dba">DBA</span>PostgreSQL kullanıcı parolalarını değiştirin — <code>ALTER USER postgres PASSWORD '...';</code> + vault.yml güncelle</li>
+    <li><div class="check-box"></div><span class="check-tag dba">DBA</span>Uygulama için ayrı DB kullanıcısı ve PgBouncer userlist.txt girdisi oluşturun</li>
+    <li><div class="check-box"></div><span class="check-tag dba">DBA</span>Düzenli failover testi yapın — <code>patronictl switchover pg-cluster</code></li>
+    <li><div class="check-box"></div><span class="check-tag dba">DBA</span>pg_hba.conf'u uygulama subnet'ine kısıtlayın — <code>patronictl edit-config</code></li>
+    <li><div class="check-box"></div><span class="check-tag dba">DBA</span>Yedekleme stratejisi kurun (pgBackRest / Barman / pg_basebackup)</li>
+    <li><div class="check-box"></div><span class="check-tag sys">SYS</span>Ansible Vault parolasını değiştirin — <code>vault_keepalived_auth_pass</code>, <code>vault_super_password</code></li>
+    <li><div class="check-box"></div><span class="check-tag sys">SYS</span>HAProxy stats sayfasını şifreyle koruyun — haproxy.cfg → <code>stats auth admin:Parola</code></li>
+{% if infra_tls_enabled | bool %}
+    <li><div class="check-box"></div><span class="check-tag sys">SYS</span>TLS <strong>ETKİN</strong> (infra_ssl_tls=enable) — HAProxy stats HTTPS, health-check check-ssl, PgBouncer client+server TLS. Ek işlem gerekmez.</li>
+{% else %}
+    <li><div class="check-box"></div><span class="check-tag sys">SYS</span>TLS'i etkinleştir — vars.yml → <code>infra_ssl_tls: enable</code>, sonra 01+02 playbook'unu yeniden çalıştır (tek anahtar, otomatik)</li>
+{% endif %}
+    <li><div class="check-box"></div><span class="check-tag sys">SYS</span>Log rotasyonu yapılandırın — <code>/etc/logrotate.d/haproxy</code>, <code>/etc/logrotate.d/pgbouncer</code></li>
+    <li><div class="check-box"></div><span class="check-tag sys">SYS</span>İzleme ve alarm kurun — Prometheus + haproxy_exporter + postgres_exporter</li>
+    <li><div class="check-box"></div><span class="check-tag sys">SYS</span>etcd snapshot yedeklemesini doğrulayın — <code>etcdctl snapshot info /backup/etcd-*.db</code></li>
+    <li><div class="check-box"></div><span class="check-tag sys">SYS</span>Patroni TTL ve watchdog değerlerini üretim gecikmesine göre ayarlayın</li>
+  </ul>
+</div>
+
+<footer>
+  HAProxy + Keepalived + PgBouncer — Kurulum Raporu &nbsp;|&nbsp;
+  {{ _report_ts }} &nbsp;|&nbsp;
+  haproxy-kurulum-{{ _report_ts_file }}.html
+</footer>
+
+</div>
+</body>
+</html>

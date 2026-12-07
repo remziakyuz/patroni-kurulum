@@ -1,0 +1,30 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# Converge — GEÇERLİ topoloji ile preflight geçmeli (tek sayı, 3 node, tüm
+# zorunlu değişkenler tanımlı). Idempotence: preflight yan etkisizdir → trivially geçer.
+- name: Converge
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    patroni_scope: pg-cluster-test
+    postgres_version: 18
+    haproxy_vip: 10.0.0.100
+    keepalived_vrid: 51
+    repl_user: replicator
+    preflight_default_password_action: warn
+    # varsayılan parola listesiyle çakışmayan test parolaları (uyarı çıkmasın)
+    vault_repl_password: "TestRepl#uniq1"
+    vault_super_password: "TestSuper#uniq2"
+    vault_vbmc_password: "TestVbmc#uniq3"
+    vault_keepalived_auth_pass: "TestKeep#uniq4"
+    vault_haproxy_stats_pass: "TestStat#uniq5"
+    nodes:
+      - {name: pg01, public_ip: 10.0.0.11, cluster_ip: 10.1.0.11}
+      - {name: pg02, public_ip: 10.0.0.12, cluster_ip: 10.1.0.12}
+      - {name: pg03, public_ip: 10.0.0.13, cluster_ip: 10.1.0.13}
+  tasks:
+    - name: preflight rolünü çalıştır (geçerli config → geçmeli)
+      ansible.builtin.include_role:
+        name: preflight

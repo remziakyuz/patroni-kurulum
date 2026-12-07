@@ -1,0 +1,355 @@
+# patroni-kurulum yonetir (izleme_merkez_kaydi) - elle duzenlemeyin
+# Grafana birlesik alarm kurallari - Patroni kumesi {{ izleme_merkez_kume }}
+# Metin alanlari | to_json ile yazilir (tirnak YAML'i bozarsa Grafana ACILMAZ).
+# Bildirim: izleme_merkez_alarm_eposta doluysa kumenin KENDI bildirim hedefi
+# (patroni-<kume>, konu "Patroni izleme [<kume>] - <alarm>") bu dosyada tanimlanir ve
+# her kural ona dogrudan baglanir (notification_settings); izleme sunucusunun ortak
+# yonlendirme politikasina DOKUNULMAZ. Bossa sunucunun varsayilan politikasi kullanilir.
+# Gonderen adi sunucunun genel SMTP ayarindan gelir; kural bazinda degistirilemez.
+{% set K = izleme_merkez_kume %}
+{# uid en cok 40 karakter (Grafana): "pat-" (4) + kume + "-" (1) + kural adi. Sinir en uzun kural
+   adindan TURETILIR (sabit 15 alinirsa, en uzun ad 22 karakter oldugu icin
+   14-15 karakterlik kume adinda uid 41-42 karakter cikar). Kume adi siniri asarsa adin md5
+   ozeti kullanilir; kirpma YAPILMAZ (kirpma iki kurali ayni uid'ye dusurebilir).
+   EN_UZUN_KURAL: asagidaki kural() cagrilarindaki en uzun ad. Daha uzun adli kural eklenirse bu
+   deger buyutulur; rolun "alarm kimlikleri" denetimi (tasks/main.yml) ve kalite kapisi uzunlugu ve
+   tekilligi dosya yazilmadan ONCE denetler. #}
+{% set EN_UZUN_KURAL = 22 %}
+{% set KU = K if (K | length <= 40 - 5 - EN_UZUN_KURAL) else (K | hash('md5'))[:8] %}
+{% set ARSIV = (backup_enabled | bool) and (izleme_metrik_yayinci_enabled | default(true) | bool) and (pgbackrest_arsiv_bekcisi_enabled | default(true) | bool) %}
+{# Ortak yedek sunucusu: yedek metrikleri stanza başına örnek
+   (instname = stanza); her küme yalnız kendi stanzasına bakar. #}
+{% set ST = pgbackrest_stanza | default(patroni_scope) %}
+{# Yedek sunucusu sunucu basina TEK kayitla cekilir (patroni-yedek-scrape.yml.j2);
+   o serilerin kume etiketi bu kume olmayabilir. Yedek kurallari sunucu (dugum) + stanza ile suzer. #}
+{# Yedek sunucusunun kendi (isletim sistemi, saat, sertifika) serileri yalniz SAHIP kumenin etiketini tasir:
+   beklenen sunucu sayisina yalniz sahip kumede eklenir. (Sahip olmayan kumede de eklenirse
+   "sistem-durum-bayat" kurali yanlis calar.) #}
+{% set YEDEK_BENDE = (groups.get('backup', []) | length) if ((izleme_yedek_sunucu_kumesi | default(K)) == K) else 0 %}
+{% set YS = 'dugum="' ~ ((groups.get('backup', []) | sort | first | default('yok')).split('.')[0]) ~ '", instname="' ~ ST ~ '"' %}
+{% set YEDEK = (backup_enabled | bool) and (izleme_metrik_yayinci_enabled | default(true) | bool) and (pgbackrest_yedek_durum_enabled | default(true) | bool) %}
+{% set EPOSTA = izleme_merkez_alarm_eposta | default('') | trim %}
+{% set HEDEF = 'patroni-' ~ KU %}
+{% macro kural(uid, baslik, expr, tip, esik, sure, seviye, ozet, aciklama, veriyok='OK') %}
+      - uid: {{ ('pat-' ~ KU ~ '-' ~ uid) | to_json }}
+        title: {{ (baslik ~ ' [' ~ K ~ ']') | to_json }}
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: {{ izleme_merkez_datasource_uid }}
+            model:
+              editorMode: code
+              expr: {{ expr | to_json }}
+              instant: true
+              intervalMs: 1000
+              legendFormat: __auto
+              maxDataPoints: 43200
+              range: false
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - {{ esik }}
+                    type: {{ tip }}
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - C
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+        noDataState: {{ veriyok }}
+        execErrState: Error
+        for: {{ sure }}
+        isPaused: false
+        labels:
+          seviye: {{ seviye | to_json }}
+          katman: "patroni"
+          kume: {{ K | to_json }}
+        annotations:
+          summary: {{ ozet | to_json }}
+          description: {{ aciklama | to_json }}
+{% if EPOSTA | length > 0 %}
+        notification_settings:
+          receiver: {{ HEDEF | to_json }}
+          group_by:
+            - alertname
+            - dugum
+            - seviye
+          group_wait: {{ '10s' if seviye == 'kritik' else '30s' }}
+          group_interval: {{ '2m' if seviye == 'kritik' else '5m' }}
+          repeat_interval: {{ '1h' if seviye == 'kritik' else '4h' }}
+{% endif %}
+{% endmacro %}
+apiVersion: 1
+
+{% if EPOSTA | length > 0 %}
+contactPoints:
+  - orgId: 1
+    name: {{ HEDEF | to_json }}
+    receivers:
+      - uid: {{ (HEDEF ~ '-eposta') | to_json }}
+        type: email
+        settings:
+          addresses: {{ EPOSTA | to_json }}
+          singleEmail: false
+          # Konu TEK SATIR olmalidir (cok satirli YAML sonraki anahtari konuya katar).
+          subject: "{% raw %}[{{ .Status | toUpper }}{{ if eq .Status \"firing\" }}:{{ .Alerts.Firing | len }}{{ end }}] Patroni izleme [{% endraw %}{{ K }}{% raw %}] - {{ .CommonLabels.alertname }}{% endraw %}"
+        disableResolveMessage: false
+{% endif %}
+
+# Provizyon dosyasindan cikarilan kural Grafana'da kendiliginden silinmez;
+# kaldirilan/yeniden adlandirilan kurallar burada acikca listelenir.
+deleteRules:
+  - orgId: 1
+    uid: {{ ('pat-' ~ KU ~ '-durum-bayat') | to_json }}
+
+groups:
+  - orgId: 1
+    name: {{ ('patroni-' ~ K) | to_json }}
+    folder: {{ izleme_merkez_klasor | to_json }}
+    interval: 1m
+    rules:
+{{ kural('hedef-kayip', 'KRITIK - Izleme hedefi erisilemiyor',
+   'up{kume="' ~ K ~ '"}', 'lt', 1, '3m', 'kritik',
+   'Bir Patroni/PCP izleme hedefi yanit vermiyor',
+   'Prometheus hedefi cekemiyor: sunucu kapali, pmproxy/patroni durmus ya da guvenlik duvari. Hangi hedef: dugum ve katman etiketleri.', 'Alerting') }}
+{{ kural('lider-sayisi', 'KRITIK - Kumede lider sayisi 1 degil',
+   'abs(sum by (kume) (patroni_primary{kume="' ~ K ~ '"}) - 1)', 'gt', 0, '1m', 'kritik',
+   'Kumede lider yok ya da birden fazla lider var',
+   'patroni_primary toplami 1 olmali. 0: yazma kesik (lider secilemiyor - etcd cogunlugu, gozcu). 2: bolunmus beyin supheli, hemen bakilir.', 'Alerting') }}
+{{ kural('postgres-kapali', 'KRITIK - PostgreSQL calismiyor',
+   '1 - patroni_postgres_running{kume="' ~ K ~ '"}', 'gt', 0, '2m', 'kritik',
+   'Bir dugumde PostgreSQL calismiyor',
+   'Patroni ayakta ama PostgreSQL kapali. patronictl list ve dugumde journalctl -u patroni.') }}
+{{ kural('replika-akmiyor', 'UYARI - Replika akis halinde degil',
+   'patroni_replica{kume="' ~ K ~ '"} * (1 - patroni_postgres_streaming{kume="' ~ K ~ '"})', 'gt', 0, '5m', 'uyari',
+   'Bir replika liderden WAL akisi almiyor',
+   'Replika streaming durumunda degil (arsivden yakaliyor ya da bagli degil). Uzarsa gecikme buyur, failover adayi azalir.') }}
+{{ kural('replika-gecikme', 'UYARI - Replika gecikmesi yuksek',
+   '(max by (kume) (patroni_xlog_location{kume="' ~ K ~ '"}) * on (kume) group_right() patroni_replica{kume="' ~ K ~ '"}) - patroni_xlog_replayed_location{kume="' ~ K ~ '"}',
+   'gt', izleme_esik_replika_gecikme_bayt, '5m', 'uyari',
+   'Bir replika liderin gerisinde kaldi',
+   'Liderin WAL konumu ile replikanin uyguladigi konum arasindaki fark esigi asti (bayt).') }}
+{{ kural('lider-degisti', 'UYARI - Lider degisti (zaman cizgisi artti)',
+   'changes(max by (kume) (patroni_postgres_timeline{kume="' ~ K ~ '"})[15m:1m])', 'gt', 0, '0s', 'uyari',
+   'Son 15 dakikada failover ya da switchover oldu',
+   'Planli degilse nedeni incelenir (dugum kaybi, gozcu sifirlamasi, etcd). Lider degisiminden sonra arsiv ve yedek durumu ayrica izlenir.') }}
+{{ kural('dcs-gorulmedi', 'KRITIK - Patroni etcd ile konusamiyor',
+   'timestamp(patroni_dcs_last_seen{kume="' ~ K ~ '"}) - patroni_dcs_last_seen{kume="' ~ K ~ '"}', 'gt', 30, '1m', 'kritik',
+   'Bir dugum 30 saniyedir etcd ye ulasamiyor',
+   'ttl dolarsa lider kilidi birakir. etcd sagligi ve kume agi denetlenir.') }}
+{{ kural('yeniden-baslatma', 'UYARI - Bekleyen yeniden baslatma',
+   'patroni_pending_restart{kume="' ~ K ~ '"}', 'gt', 0, '30m', 'uyari',
+   'Bir dugumde yeniden baslatma gerektiren parametre degisikligi bekliyor',
+   'Uygulanan deger ile yapilandirma farkli. Planli rolling restart: 10-dcs-guncelle.yml.') }}
+{{ kural('bakim-kipi', 'UYARI - Kume bakim kipinde (pause)',
+   'max by (kume) (patroni_is_paused{kume="' ~ K ~ '"})', 'gt', 0, '60m', 'uyari',
+   'Kume bir saatten uzun suredir bakim kipinde',
+   'Bakim kipinde otomatik failover YOKTUR. Is bittiyse patronictl resume.') }}
+{% if ARSIV %}
+{{ kural('arsiv-takili', 'KRITIK - WAL arsivleyicisi takili',
+   '(mmv_ha_arsiv_durum_kodu{kume="' ~ K ~ '"} == bool 2) + (mmv_ha_arsiv_durum_kodu{kume="' ~ K ~ '"} == bool 3)', 'gt', 0, '10m', 'kritik',
+   'Liderde WAL arsivleme durdu',
+   'pg-arsiv-bekcisi takilmayi goruyor ve kendiliginden onaramadi (ya da onarim kapali). Dugumde: journalctl -t pg-arsiv-bekcisi. Arsiv durdukca PITR yoktur ve pg_wal dolar.') }}
+{{ kural('arsiv-durum-bayat', 'UYARI - Arsiv durum metrigi guncellenmiyor',
+   'count((time() - mmv_ha_arsiv_guncelleme_zamani{kume="' ~ K ~ '"}) < 900) or vector(0)', 'lt', groups['patroni'] | length, '10m', 'uyari',
+   'Arsiv durum metrigi en az bir dugumde 15 dakikadir yenilenmiyor ya da hic yok',
+   'Guncel metrik veren dugum sayisi beklenenden az. pg-arsiv-bekcisi ya da ha-metrik-yayinci durmus olabilir (yayinci durunca metrik tumuyle kaybolur); arsiv alarmi o dugum icin kor kalir.', 'Alerting') }}
+{% endif %}
+{% if YEDEK %}
+{{ kural('arsiv-gecikme', 'KRITIK - Depodaki WAL liderin gerisinde',
+   'max by (kume) (patroni_xlog_location{kume="' ~ K ~ '"}) / 16777216 - scalar(max(mmv_ha_yedek_arsiv_azami_parca{' ~ YS ~ '}))',
+   'gt', izleme_esik_arsiv_gecikme_parca, '15m', 'kritik',
+   'Depoya ulasan en yeni WAL parcasi liderin gerisinde',
+   'Liderin WAL parca numarasi ile depodaki en yeni parca arasindaki fark esigi asti. Bekciden bagimsiz ikinci olcumdur: arsivleme durmus ya da depo erisilemiyor.') }}
+{{ kural('yedek-eski', 'KRITIK - Son yedek cok eski',
+   'time() - mmv_ha_yedek_son_yedek_zamani{' ~ YS ~ '}', 'gt', izleme_esik_yedek_yasi_sn, '30m', 'kritik',
+   'Son basarili yedek 30 saatten eski',
+   'Gunluk yedek alinamiyor. Depo sunucusunda /var/log/pgbackrest/cron-' ~ ST ~ '.log.') }}
+{{ kural('tam-yedek-eski', 'UYARI - Son tam yedek cok eski',
+   'time() - mmv_ha_yedek_son_tam_zamani{' ~ YS ~ '}', 'gt', izleme_esik_tam_yedek_yasi_sn, '60m', 'uyari',
+   'Son tam yedek 9 gunden eski',
+   'Haftalik tam yedek atlanmis. Fark yedekleri eski tam yedege dayanir; geri yukleme suresi uzar.') }}
+{{ kural('depo-durum', 'KRITIK - pgBackRest depo durumu bozuk',
+   'mmv_ha_yedek_stanza_kodu{' ~ YS ~ '}', 'gt', 0, '15m', 'kritik',
+   'pgbackrest info stanza durum kodu 0 degil',
+   'Depo ya da stanza sorunu (99: info okunamadi). Depo sunucusunda pgbackrest info.') }}
+{{ kural('yedek-durum-bayat', 'UYARI - Yedek durum metrigi guncellenmiyor',
+   'count((time() - mmv_ha_yedek_guncelleme_zamani{' ~ YS ~ '}) < 900) or vector(0)', 'lt', 1, '10m', 'uyari',
+   'Yedek durum metrigi 15 dakikadir yenilenmiyor ya da hic yok',
+   'pg-yedek-durum ya da ha-metrik-yayinci durmus olabilir (yayinci durunca metrik tumuyle kaybolur); yedek alarmlari kor kalir.', 'Alerting') }}
+{% endif %}
+{{ kural('dosya-sistemi', 'UYARI - Dosya sistemi doluyor',
+   'filesys_full{kume="' ~ K ~ '"}', 'gt', izleme_esik_dosya_sistemi_yuzde, '15m', 'uyari',
+   'Bir bolum esik dolulugunu asti',
+   'Kurum kurali: bolum yuzde 80 i gecmez. instname etiketi aygiti gosterir (pgwal: arsivleme durmus olabilir).') }}
+{{ kural('bellek-basinci', 'UYARI - Bellek basinci (PSI)',
+   'kernel_all_pressure_memory_some_avg{kume="' ~ K ~ '", instname="1 minute"}', 'gt', izleme_esik_bellek_basinci, '10m', 'uyari',
+   'Surecler bellek beklerken zaman kaybediyor',
+   'PSI memory some (1 dk ortalama) esigi asti: geri kazanim baskisi. Bellek tatbikati ve slice sinirlari: ADMIN el kitabi.') }}
+{{ kural('fs-dolacak', 'KRITIK - Dosya sistemi 24 saat icinde dolacak',
+   '(predict_linear(filesys_full{kume="' ~ K ~ '"}[6h], 86400) > 100) and (filesys_full{kume="' ~ K ~ '"} > ' ~ izleme_esik_dolacak_alt_yuzde ~ ')', 'gt', 100, '30m', 'kritik',
+   'Son 6 saatin egilimiyle bolum 24 saat icinde dolacak',
+   'Doluluk hizla artiyor (tahmin; deger 24 saat sonraki beklenen yuzde). Hangi dizinin buyudugu bulunur: WAL birikmesi (arsiv takili alarmi), gunlukler, gecici dosyalar. Dolmadan once mudahale edilir.') }}
+{{ kural('fs-inode', 'UYARI - inode tukeniyor',
+   '100 * filesys_usedfiles{kume="' ~ K ~ '"} / (filesys_maxfiles{kume="' ~ K ~ '"} > 0)', 'gt', izleme_esik_inode_yuzde, '10m', 'uyari',
+   'Bolumde inode dolulugu esigi asti',
+   'Bos alan olsa bile inode biterse yeni dosya olusturulamaz. Cok sayida kucuk dosya ureten dizin bulunur (df -i).') }}
+{{ kural('fs-salt-okunur', 'KRITIK - Dosya sistemi salt okunur duruma gecti',
+   'filesys_readonly{kume="' ~ K ~ '"}', 'gt', 0, '1m', 'kritik',
+   'Bir bolum salt okunur baglandi',
+   'Cekirdek disk hatasi gorunce bolumu salt okunura cevirir; PostgreSQL ve etcd yazamaz. dmesg ve depolama katmani incelenir.') }}
+{{ kural('disk-mesgul', 'UYARI - Disk doydu (surekli mesgul)',
+   'rate(disk_dev_avactive{kume="' ~ K ~ '"}[5m]) / 1000', 'gt', izleme_esik_disk_mesgul, '15m', 'uyari',
+   'Disk 15 dakikadir neredeyse surekli mesgul',
+   'iostat %util karsiligi. Yedek, checkpoint, vacuum ya da komsu sanal makine yuku olabilir; IO basinci ve disk gecikmesi panelleriyle birlikte okunur.') }}
+{{ kural('disk-gecikme', 'UYARI - Disk gecikmesi yukseldi',
+   '(rate(disk_dev_read_rawactive{kume="' ~ K ~ '"}[5m]) + rate(disk_dev_write_rawactive{kume="' ~ K ~ '"}[5m])) / ((rate(disk_dev_read{kume="' ~ K ~ '"}[5m]) + rate(disk_dev_write{kume="' ~ K ~ '"}[5m])) > 0)', 'gt', izleme_esik_disk_gecikme_ms, '10m', 'uyari',
+   'Islem basina ortalama disk gecikmesi (ms) esigi asti',
+   'Depolama yavasladi. etcd ve WAL yazimi gecikmeye duyarlidir: lider degisimi ve replika gecikmesi alarmlariyla birlikte degerlendirilir.') }}
+{{ kural('swap-kullanim', 'UYARI - Swap kullaniliyor',
+   'swap_used{kume="' ~ K ~ '"} / (swap_length{kume="' ~ K ~ '"} > 0)', 'gt', izleme_esik_swap_kullanim, '15m', 'uyari',
+   'Swap alaninin kullanilan orani esigi asti',
+   'Sunucularda vm.swappiness=1 oldugu icin swap kullanimi bellek darligini gosterir. Bellek basinci ve kullanilabilir bellek panelleri incelenir.') }}
+{{ kural('swap-yazma', 'UYARI - Swap-a surekli yazma var',
+   'rate(swap_pagesout{kume="' ~ K ~ '"}[15m])', 'gt', 0, '15m', 'uyari',
+   'Bellek sayfalari 15 dakikadir swap alanina yaziliyor',
+   'Veritabani sunucusunda swap yazimi sorgulari yavaslatir. Bellegi kimin kullandigi (PostgreSQL shared_buffers, baglanti sayisi) incelenir.') }}
+{{ kural('bellek-oom', 'KRITIK - OOM killer devrede',
+   'increase(mem_vmstat_oom_kill{kume="' ~ K ~ '"}[10m])', 'gt', 0, '0s', 'kritik',
+   'Son 10 dakikada cekirdek bellek yetersizliginden surec oldurdu',
+   'Hangi surecin olduruldugu: journalctl -k | grep -i oom. PostgreSQL arka uc sureci oldurulduyse veritabani yeniden baslar.') }}
+{{ kural('ag-kart-kapali', 'KRITIK - Ag karti kapali',
+   'network_interface_up{kume="' ~ K ~ '"}', 'lt', 1, '1m', 'kritik',
+   'Bir ag arayuzu calismiyor (instname hangi kart oldugunu gosterir)',
+   'Servis, replikasyon ya da yedek agindan biri kopmus olabilir. Izleme agi koparsa bu alarm yerine hedef kayip alarmi calar.') }}
+{{ kural('ag-hata', 'UYARI - Ag arayuzunde hata orani yuksek',
+   '(rate(network_interface_in_errors{kume="' ~ K ~ '"}[5m]) + rate(network_interface_out_errors{kume="' ~ K ~ '"}[5m]) + rate(network_interface_in_drops{kume="' ~ K ~ '"}[5m]) + rate(network_interface_out_drops{kume="' ~ K ~ '"}[5m])) / ((rate(network_interface_in_packets{kume="' ~ K ~ '"}[5m]) + rate(network_interface_out_packets{kume="' ~ K ~ '"}[5m])) > ' ~ izleme_esik_ag_hata_asgari_paket ~ ')', 'gt', izleme_esik_ag_hata_oran, '10m', 'uyari',
+   'Trafik tasiyan bir ag kartinda hata ve dusen paket orani esigi asti',
+   'Kablo, sanal anahtar ya da kuyruk tasmasi. Yalnizca belirli bir paket hizinin (izleme_esik_ag_hata_asgari_paket) ustunde trafik tasiyan kart degerlendirilir. Replikasyon gecikmesi ve TCP yeniden iletim paneliyle birlikte okunur.') }}
+{{ kural('tcp-dinleme-tasma', 'KRITIK - TCP dinleme kuyrugu tasiyor',
+   'rate(network_tcp_listenoverflows{kume="' ~ K ~ '"}[5m])', 'gt', 0, '5m', 'kritik',
+   'Yeni baglantilar dinleme kuyruguna sigmiyor ve dusuruluyor',
+   'Istemciler baglanti zaman asimi gorur. Yuk dengeleyicide PgBouncer ve HAProxy listen_backlog, cekirdek somaxconn degerleri ve baglanti hizi incelenir.') }}
+{{ kural('tcp-yeniden-iletim', 'UYARI - TCP yeniden iletim orani yuksek',
+   'rate(network_tcp_retranssegs{kume="' ~ K ~ '"}[5m]) / (rate(network_tcp_outsegs{kume="' ~ K ~ '"}[5m]) > 0)', 'gt', izleme_esik_tcp_yeniden_iletim, '15m', 'uyari',
+   'Gonderilen TCP parcalarinin yeniden iletilen orani esigi asti',
+   'Ag kaybi ya da tikaniklik. Ag karti hata paneli ve replika gecikmesiyle birlikte degerlendirilir.') }}
+{{ kural('acik-dosya', 'UYARI - Acik dosya sayisi sinira yaklasiyor',
+   'vfs_files_count{kume="' ~ K ~ '"} / (vfs_files_max{kume="' ~ K ~ '"} > 0)', 'gt', izleme_esik_acik_dosya, '10m', 'uyari',
+   'Sistem genelinde acik dosya sayisi sinirin esigini asti',
+   'Sinir dolarsa surecler dosya ve soket acamaz. Hangi surecin cok dosya actigi bulunur.') }}
+{{ kural('sunucu-yeniden-basladi', 'UYARI - Sunucu yeniden basladi',
+   'kernel_all_uptime{kume="' ~ K ~ '"}', 'lt', 600, '0s', 'uyari',
+   'Sunucu son 10 dakika icinde acildi',
+   'Planli degilse neden yeniden basladigi incelenir (cekirdek cokmesi, sanallastirma katmani, watchdog / kendini cevreleme).') }}
+{% if (izleme_metrik_yayinci_enabled | default(true) | bool) and (izleme_sistem_durum_enabled | default(true) | bool) %}
+{{ kural('sertifika-bitiyor', 'UYARI - Sertifika bitis tarihi yaklasiyor',
+   'mmv_ha_sistem_sertifika_en_yakin_bitis_gun{kume="' ~ K ~ '"} and (mmv_ha_sistem_sertifika_sayisi{kume="' ~ K ~ '"} > 0)', 'lt', izleme_esik_sertifika_uyari_gun, '1h', 'uyari',
+   'Sunucudaki en yakin sertifika bitisine kalan gun esigin altinda',
+   'Deger kalan gun sayisidir. Hangi sertifika: sunucuda /etc/*/tls/*.crt dosyalari icin openssl x509 -enddate -noout -in <dosya>. Yenileme: ADMIN el kitabi TLS bolumu.') }}
+{{ kural('sertifika-kritik', 'KRITIK - Sertifika bitmek uzere',
+   'mmv_ha_sistem_sertifika_en_yakin_bitis_gun{kume="' ~ K ~ '"} and (mmv_ha_sistem_sertifika_sayisi{kume="' ~ K ~ '"} > 0)', 'lt', izleme_esik_sertifika_kritik_gun, '1h', 'kritik',
+   'Sunucudaki en yakin sertifika bitisine bir haftadan az kaldi',
+   'Sertifika bitince etcd, Patroni REST, HAProxy ya da PgBouncer baglantilari reddedilir: kume ici iletisim ve istemci baglantilari kesilir. Hemen yenilenir.') }}
+{{ kural('sertifika-okunamadi', 'UYARI - Sertifika dosyasi okunamiyor',
+   'mmv_ha_sistem_sertifika_okunamayan{kume="' ~ K ~ '"} + (mmv_ha_sistem_sertifika_sayisi{kume="' ~ K ~ '"} == bool 0)', 'gt', 0, '30m', 'uyari',
+   'Bir sertifika dosyasi okunamadi, hic sertifika bulunamadi ya da sertifika durum servisi calismiyor',
+   'Dosya bozuk, bos ya da yeri degismis olabilir ya da ha-sertifika-durum servisi durmus (durum dosyasi yok ya da 12 saatten eski); bitis tarihi IZLENEMIYOR. Sunucuda: systemctl status ha-sertifika-durum; cat /run/ha-sertifika-durum/durum.') }}
+{{ kural('saat-esit-degil', 'UYARI - Sunucu saati esitlenmiyor',
+   'mmv_ha_sistem_saat_esitli{kume="' ~ K ~ '"}', 'lt', 1, '15m', 'uyari',
+   'Cekirdek saati zaman sunucusuyla esitli degil',
+   'chronyd calismiyor ya da zaman sunucusuna ulasamiyor. Saat kaymasi etcd kira surelerini ve Patroni lider kilidini etkiler. chronyc tracking ve chronyc sources ile bakilir.') }}
+{{ kural('saat-hata-siniri', 'UYARI - Sunucu saati esitlenemiyor (hata siniri buyuyor)',
+   'mmv_ha_sistem_saat_azami_hata_us{kume="' ~ K ~ '"}', 'gt', izleme_esik_saat_azami_hata_us, '5m', 'uyari',
+   'Cekirdegin saat hata siniri (mikrosaniye) esigi asti: saat bir suredir esitlenmiyor',
+   'Normalde her esitlemede kuculur (lab: 5-70 ms). Buyumesi chronyd nin durdugunu ya da zaman sunucusuna ulasamadigini gosterir; gercek sapma bu sinirin icindedir. Saat kaymasi etcd kira surelerini ve Patroni lider kilidini etkiler. chronyc tracking ve chronyc sources ile bakilir.') }}
+{{ kural('sistem-durum-bayat', 'UYARI - Saat ve sertifika durum metrigi guncellenmiyor',
+   'count((time() - mmv_ha_sistem_guncelleme_zamani{kume="' ~ K ~ '"}) < 300) or vector(0)', 'lt', (groups['patroni'] | length) + (groups['haproxy'] | length) + YEDEK_BENDE, '5m', 'uyari',
+   'Saat ve sertifika durum metrigi en az bir sunucuda 5 dakikadir yenilenmiyor ya da hic yok',
+   'Guncel metrik veren sunucu sayisi beklenenden az. ha-metrik-yayinci servisi durmus olabilir; o sunucu icin saat ve sertifika alarmlari kor kalir.', 'Alerting') }}
+{% endif %}
+{{ kural('lb-aktif-sunucu-yok', 'KRITIK - HAProxy yazma havuzunda aktif sunucu yok',
+   'haproxy_stat_act{kume="' ~ K ~ '", instname="pg_primary::BACKEND"}', 'lt', 1, '1m', 'kritik',
+   'HAProxy pg_primary havuzunda saglikli sunucu yok',
+   'VIP uzerinden yazma baglantisi kurulamaz. Lider var mi (lider-sayisi alarmi) ve saglik denetimi (/patroni) calisiyor mu bakilir.') }}
+{{ kural('lb-yazma-cift', 'KRITIK - HAProxy yazma havuzunda birden cok sunucu',
+   'haproxy_stat_act{kume="' ~ K ~ '", instname="pg_primary::BACKEND"}', 'gt', 1, '1m', 'kritik',
+   'HAProxy pg_primary havuzunda birden cok saglikli sunucu goruyor',
+   'Yazma baglantilari iki dugume dagilabilir. patronictl list ile lider sayisi ve /patroni saglik denetimi yanitlari karsilastirilir.') }}
+{{ kural('lb-okuma-havuzu-bos', 'UYARI - HAProxy okuma havuzunda aktif sunucu yok',
+   'haproxy_stat_act{kume="' ~ K ~ '", instname="pg_replicas::BACKEND"}', 'lt', 1, '2m', 'uyari',
+   'HAProxy pg_replicas havuzunda saglikli replika yok',
+   'Okuma baglantilari (5433 / 6433) kurulamaz ya da yedek yola duser. Replikalar akista mi ve gecikme bekcisi replikalari devre disi mi birakti bakilir.') }}
+{{ kural('lb-oturum-doluluk', 'UYARI - HAProxy on uc oturum siniri doluyor',
+   'haproxy_stat_scur{kume="' ~ K ~ '", instname=~".*::FRONTEND"} / (haproxy_stat_slim{kume="' ~ K ~ '", instname=~".*::FRONTEND"} > 0)', 'gt', izleme_esik_lb_oturum_doluluk, '5m', 'uyari',
+   'On uc etkin oturum sayisi sinira yaklasti',
+   'Sinir dolarsa yeni baglantilar bekler ya da reddedilir. instname hangi on uc oldugunu gosterir; PgBouncer havuz ayarlari ve uygulama baglanti sayisi incelenir.') }}
+{{ kural('lb-haproxy-mesgul', 'UYARI - HAProxy sureci mesgul',
+   'haproxy_info_idle_pct{kume="' ~ K ~ '"}', 'lt', izleme_esik_lb_bosta_yuzde, '10m', 'uyari',
+   'HAProxy surecinin bosta kalma yuzdesi dusuk',
+   'HAProxy CPU sinirina yaklasiyor; baglanti gecikmesi artar. Dugumun CPU kullanimi ve baglanti hizi panodan izlenir.') }}
+{% if (izleme_metrik_yayinci_enabled | default(true) | bool) and (izleme_lb_durum_enabled | default(true) | bool) %}
+{{ kural('lb-servis-kapali', 'KRITIK - Yuk dengeleyici servisi calismiyor',
+   '{__name__=~"mmv_ha_lb_servis_.+", kume="' ~ K ~ '"}', 'lt', 1, '1m', 'kritik',
+   'Yuk dengeleyici dugumunde bir servis calismiyor',
+   'Metrik adi servisi gosterir (haproxy, keepalived, pgbouncer, pgbouncer_ro, pg_replica_lag_guard), dugum etiketi sunucuyu. Dugumde: systemctl status <servis>. Tek dugumde olursa VIP diger dugume gecmis olmalidir.') }}
+{{ kural('lb-vip-sahibi', 'KRITIK - VIP sahibi sayisi 1 degil',
+   'abs(sum(mmv_ha_lb_vip_sahibi{kume="' ~ K ~ '"}) - 1)', 'gt', 0, '1m', 'kritik',
+   'VIP hicbir dugumde yok ya da iki dugumde birden var',
+   'Sifir: istemciler veritabanina erisemez (keepalived iki dugumde de dustu ya da FAULT). Iki: VRRP iletisimi kopmus (bolunme); ag ve keepalived gunlukleri incelenir.') }}
+{{ kural('lb-vip-degisti', 'UYARI - VIP dugum degistirdi',
+   'max(changes(mmv_ha_lb_vip_sahibi{kume="' ~ K ~ '"}[15m]))', 'gt', 0, '0s', 'uyari',
+   'Son 15 dakikada VIP bir dugumden digerine gecti',
+   'Yuk dengeleyici devri oldu; acik baglantilar koptu. Eski sahip dugumde haproxy ve keepalived gunlukleri incelenir.') }}
+{{ kural('lb-durum-bayat', 'UYARI - Yuk dengeleyici durum metrigi guncellenmiyor',
+   'count((time() - mmv_ha_lb_guncelleme_zamani{kume="' ~ K ~ '"}) < 300) or vector(0)', 'lt', groups['haproxy'] | length, '5m', 'uyari',
+   'Yuk dengeleyici durum metrigi en az bir dugumde 5 dakikadir yenilenmiyor ya da hic yok',
+   'Guncel metrik veren dugum sayisi beklenenden az. ha-metrik-yayinci servisi durmus olabilir (durunca metrik tumuyle kaybolur); servis ve VIP alarmlari o dugum icin kor kalir.', 'Alerting') }}
+{% endif %}
+{% if (izleme_metrik_yayinci_enabled | default(true) | bool) and (izleme_pgb_durum_enabled | default(true) | bool) %}
+{{ kural('pgb-konsol-yok', 'KRITIK - PgBouncer yonetim konsolu yanit vermiyor',
+   '{__name__=~"mmv_ha_pgb_.+_erisim", kume="' ~ K ~ '"}', 'lt', 1, '2m', 'kritik',
+   'PgBouncer ornegi yerel yonetim soketinden yanit vermiyor',
+   'Metrik adi ornegi gosterir (yazma 6432, okuma 6433), dugum etiketi sunucuyu. Servis calisiyor gorunup yanit vermiyorsa surec takilmis olabilir. Dugumde: systemctl status pgbouncer pgbouncer-ro; journalctl -u pgb-durum-toplayici.') }}
+{{ kural('pgb-istemci-bekliyor', 'UYARI - PgBouncer havuzunda istemci bekliyor',
+   '{__name__=~"mmv_ha_pgb_.+_istemci_bekleyen", kume="' ~ K ~ '"}', 'gt', 0, '5m', 'uyari',
+   'Istemciler 5 dakikadir arka uc baglantisi icin sirada bekliyor',
+   'Havuzdaki arka uc baglantilari yetmiyor: uzun suren islemler, havuz boyutu (default_pool_size) ya da veritabani yavasligi incelenir. Panoda PgBouncer satiri bekleyen istemci ve bekleme suresini gosterir.') }}
+{{ kural('pgb-azami-bekleme', 'KRITIK - PgBouncer istemci bekleme suresi yuksek',
+   '{__name__=~"mmv_ha_pgb_.+_azami_bekleme_ms", kume="' ~ K ~ '"}', 'gt', izleme_esik_pgb_bekleme_ms, '1m', 'kritik',
+   'En uzun bekleyen istemci esigi asti (milisaniye)',
+   'Uygulama istekleri havuzda takiliyor; kullaniciya yavaslik olarak yansir. Veritabaninda uzun islemler ve kilitler, havuz dolulugu ve arka uc saglik durumu (HAProxy havuzlari) incelenir.') }}
+{{ kural('pgb-istemci-doluluk', 'UYARI - PgBouncer istemci siniri doluyor',
+   '{__name__=~"mmv_ha_pgb_.+_istemci_doluluk_binde", kume="' ~ K ~ '"}', 'gt', (izleme_esik_pgb_istemci_doluluk | float * 1000) | int, '5m', 'uyari',
+   'Bagli istemci sayisi max_client_conn sinirina yaklasti (binde)',
+   'Sinir dolarsa yeni istemci baglantilari reddedilir. Uygulama baglanti sayisi ve max_client_conn (auto_tune) incelenir.') }}
+{{ kural('pgb-havuz-doluluk', 'UYARI - PgBouncer arka uc baglanti siniri doluyor',
+   '{__name__=~"mmv_ha_pgb_.+_db_doluluk_binde", kume="' ~ K ~ '"}', 'gt', (izleme_esik_pgb_havuz_doluluk | float * 1000) | int, '5m', 'uyari',
+   'Bir veritabaninin arka uc baglantilari max_db_connections sinirina yaklasti (binde)',
+   'Sinir dolunca yeni islemler sirada bekler (istemci bekliyor alarmi). Uzun islemler, havuz boyutu ve veritabani max_connections butcesi incelenir.') }}
+{{ kural('pgb-durum-bayat', 'UYARI - PgBouncer durum metrigi guncellenmiyor',
+   'count((time() - mmv_ha_pgb_guncelleme_zamani{kume="' ~ K ~ '"}) < 300) or vector(0)', 'lt', groups['haproxy'] | length, '5m', 'uyari',
+   'PgBouncer durum metrigi en az bir dugumde 5 dakikadir yenilenmiyor ya da hic yok',
+   'Guncel metrik veren dugum sayisi beklenenden az. pgb-durum-toplayici ya da ha-metrik-yayinci servisi durmus olabilir; PgBouncer havuz alarmlari o dugum icin kor kalir.', 'Alerting') }}
+{% endif %}

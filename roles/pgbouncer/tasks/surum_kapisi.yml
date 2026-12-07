@@ -1,0 +1,55 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  surum_kapisi.yml - kurulu PgBouncer sabitlemeyle uyumlu mu
+#
+#  Çağıran: playbooks/02-haproxy.yml ilk play (always etiketli; paket kuran
+#  tls ve pgbouncer rollerinden ÖNCE).
+#
+#  Neden: pkg_version_pins içindeki pgbouncer değeri değiştirilince (seri
+#  değişimi) sıradan bir 02 koşusu paketi BÜTÜN yük dengeleyicilerde aynı
+#  anda yükseltir. Paketin RPM betiği pgbouncer.service birimini o anda
+#  yeniden başlatır; VIP sahibi de dahil iki yük dengeleyicide yazma havuzu
+#  birlikte kesilir ve hiçbir kapı araya girmez. Lab vakası: 1.25.2'den
+#  1.26.1'e yükseltmede yeniden başlatma playbook'un değil paketin kararıyla
+#  oldu; sıra yalnız --limit ile elle sağlanabildi.
+#  Bu kapı sıradan koşuda sürüm değişimini DURDURUR; yükseltme sıralı ve
+#  kapılı playbook ile yapılır: playbooks/24-pgbouncer-guncelle.yml
+#
+#  Yük: yalnız okur; sunucu başına bir rpm sorgusu. Depoya gidilmez.
+#  Kapsam: paket kurulu değilse (ilk kurulum) ya da kurulu sürüm sabitleme
+#  desenine uyuyorsa koşu sürer. Sabitleme yoksa denetim yapılmaz.
+#  Bilinçli geçiş: -e pgbouncer_guncelleme_izni=true (24 bunu kendisi verir).
+# =====================================================================
+- name: "PgBouncer sürüm kapısı: kurulu paket (salt okunur)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    k=$(rpm -q pgbouncer 2>/dev/null | grep -vi "not installed" | sort -V | tail -1 || true)
+    if [ -z "$k" ]; then echo "KURULU-DEGIL"; exit 0; fi
+    if [ -z "$SPEC" ]; then echo "SABIT-YOK $k"; exit 0; fi
+    case "$k" in
+      $SPEC) echo "UYUMLU $k" ;;
+      *) echo "FARKLI $k" ;;
+    esac
+  environment:
+    SPEC: "{{ (pkg_spec | default({})).pgbouncer | default('') }}"
+  register: _pgb_surum_kapi
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: "KAPI: kurulu PgBouncer sürümü sıradan koşuda değiştirilmez"
+  ansible.builtin.assert:
+    that:
+      - not (_pgb_surum_kapi.stdout | default('')).startswith('FARKLI')
+        or (pgbouncer_guncelleme_izni | default(false) | bool)
+    fail_msg: >-
+      DURDURULDU (hiçbir şey değiştirilmedi): bu sunucuda kurulu paket
+      '{{ (_pgb_surum_kapi.stdout | default('')) | regex_replace('^FARKLI ', '') }}', envanterdeki sabitleme ise
+      '{{ (pkg_spec | default({})).pgbouncer | default('') }}'. Koşu sürerse paket bütün yük dengeleyicilerde
+      aynı anda değişir ve paketin kendi betiği yazma havuzunu (VIP sahibinde de) o anda yeniden başlatır.
+      Sürüm değişimi sıralı ve kapılı yapılır:
+      ansible-playbook playbooks/24-pgbouncer-guncelle.yml -e pgbouncer_guncelle_onay=EVET
+      Sabitleme yanlışlıkla değiştiyse envanterdeki pkg_version_pins değerini düzeltin.
+    quiet: true

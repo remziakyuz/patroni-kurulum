@@ -1,0 +1,278 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  ipa_auth — kullanıcı yaşam döngüsü (12-kullanici-yonetimi.yml)
+#
+#  İşlemler (kullanici_islem):
+#    ekle  → IPA'da kullanıcı oluştur (+parola, +grup) → PG rolü + yetki
+#    kapat → IPA disable + PG NOLOGIN + aktif oturumları sonlandır
+#    ac    → IPA enable  + PG LOGIN (kapat'ın geri alımı)
+#    sil   → oturumları sonlandır → TÜM veritabanlarında sahiplik devri
+#            (REASSIGN/DROP OWNED) → DROP ROLE → IPA user-del →
+#            parola dosyasını kaldır (tüm mimariden temizlik)
+#
+#  Güvenlik ağları:
+#    - postgres/replicator (ipa_auth_protected_local_roles) HİÇBİR işlemde
+#      hedeflenemez; pg_ önekli adlar reddedilir.
+#    - 'sil' onay ister (-e kullanici_onay=EVET) ve vars.yml listelerindeki
+#      kullanıcılar için reddedilir (09 yeniden koşunca hortlar — önce
+#      listeden çıkarın).
+#  Kimlik: ipa_provision ile aynı (vault parolası veya mevcut bilet).
+# =====================================================================
+
+# ── Girdi doğrulama ──────────────────────────────────────────────────
+- name: "kullanici_yonet: girdi doğrulama"
+  ansible.builtin.assert:
+    that:
+      - kullanici_islem | default('') in ['ekle', 'kapat', 'ac', 'sil']
+      - kullanici_ad | default('') | length > 0
+      - kullanici_ad not in (ipa_auth_protected_local_roles | map('trim') | list)
+      - not (kullanici_ad is match('^pg_'))
+      # Seçenekler beyaz-liste ile sınırlanır (SQL'e ham eklendiğinden).
+      # Virgül veya boşlukla ayrılabilir; -e ile boşluk vermek için JSON
+      # biçimi gerekir, bu yüzden ÖNERİLEN biçim virgüllüdür:
+      #   -e kullanici_secenekler=CREATEDB,CREATEROLE
+      # DİKKAT: -e kullanici_secenekler="CREATEDB CREATEROLE" ÇALIŞMAZ —
+      # Ansible -e içinde boşluğu yeni key=value ayracı sayar ve CREATEROLE
+      # SESSİZCE düşer.
+      - >-
+        (kullanici_secenekler | default('') | replace(',', ' ') | split | reject('in',
+         ['CREATEDB','NOCREATEDB','CREATEROLE','NOCREATEROLE',
+          'REPLICATION','NOREPLICATION','BYPASSRLS','NOBYPASSRLS',
+          'INHERIT','NOINHERIT']) | list | length) == 0
+    fail_msg: >-
+      Kullanım: -e kullanici_islem=ekle|kapat|ac|sil -e kullanici_ad=<ad>
+      [ekle için: -e kullanici_grup=ipa_dba|ipa_appteam
+       -e kullanici_secenekler=CREATEDB,CREATEROLE  (VİRGÜLLÜ — boşluklu
+       biçim -e ayrıştırmasında ikinci seçeneği sessizce düşürür)]
+      [sil için: -e kullanici_onay=EVET].
+      Geçerli seçenekler: CREATEDB, CREATEROLE, REPLICATION, BYPASSRLS,
+      INHERIT (+NO'lu karşılıkları). postgres/replicator ve pg_* adları
+      HİÇBİR işlemde hedeflenemez.
+    quiet: true
+  run_once: true
+
+- name: "kullanici_yonet: ekle için grup zorunlu ve tanımlı olmalı"
+  ansible.builtin.assert:
+    that:
+      - kullanici_grup | default('') in (ipa_auth_group_roles | map(attribute='name') | list)
+    fail_msg: >-
+      -e kullanici_grup zorunlu; geçerli değerler:
+      {{ ipa_auth_group_roles | map(attribute='name') | join(', ') }}
+    quiet: true
+  when: kullanici_islem == 'ekle'
+  run_once: true
+
+- name: "kullanici_yonet: sil onayı ve vars.yml listesi kontrolü"
+  ansible.builtin.assert:
+    that:
+      - kullanici_onay | default('') == 'EVET'
+      - kullanici_ad not in ((ipa_auth_human_users + ipa_auth_service_accounts)
+                             | map(attribute='name') | list)
+    fail_msg: >-
+      SİLME reddedildi. (1) Onay: -e kullanici_onay=EVET verilmeli.
+      (2) Kullanıcı vars.yml ipa_auth_human_users/service_accounts
+      listesindeyse önce ORADAN çıkarın — yoksa 09-ipa-auth yeniden
+      koşulduğunda kullanıcı yeniden oluşturulur (zombi hesap).
+    quiet: true
+  when: kullanici_islem == 'sil'
+  run_once: true
+
+# ── Lider tespiti (PG işlemleri yalnız liderde) ──────────────────────
+- name: "kullanici_yonet: bu düğüm lider mi"
+  ansible.builtin.command:
+    cmd: >-
+      runuser -u postgres -- psql -h {{ ipa_auth_pg_socket_dir }}
+      -v ON_ERROR_STOP=1 -tAc "SELECT NOT pg_is_in_recovery();"
+  register: _kul_is_primary
+  changed_when: false
+  check_mode: false
+
+# ── IPA admin bileti (ipa_provision ile aynı desen) ──────────────────
+- name: "kullanici_yonet: admin Kerberos bileti hazırla"
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      if klist 2>/dev/null | grep -q "{{ ipa_auth_ipa_admin_user }}@{{ ipa_auth_realm }}"; then
+        echo "BILET_MEVCUT"; exit 0
+      fi
+      {% if (ipa_auth_ipa_admin_password | default('')) | length > 0 %}
+      IFS= read -r _PW; printf '%s' "$_PW" | kinit {{ ipa_auth_ipa_admin_user }} \
+        && echo "KINIT_OK" || { echo "KINIT_FAIL"; exit 1; }
+      {% else %}
+      echo "BILET_YOK: vault ipa_auth_admin_password ekleyin veya kinit admin"; exit 1
+      {% endif %}
+    stdin: "{{ ipa_auth_ipa_admin_password | default(omit) }}"
+  register: _kul_ticket
+  changed_when: "'KINIT_OK' in _kul_ticket.stdout"
+  no_log: "{{ (ipa_auth_ipa_admin_password | default('')) | length > 0 }}"
+  run_once: true
+
+# ═════════════════════════════ EKLE ═════════════════════════════════
+- name: "EKLE: parola üret/oku (controller — mevcutsa değişmez)"
+  ansible.builtin.set_fact:
+    _kul_pw: >-
+      {{ lookup('ansible.builtin.password',
+                ipa_auth_credentials_dir ~ '/ipa/' ~ kullanici_ad ~ '.pass'
+                ~ ' length=' ~ ipa_auth_password_length
+                ~ ' chars=ascii_letters,digits') }}
+  when: kullanici_islem == 'ekle'
+  run_once: true
+  no_log: true
+
+- name: "EKLE: IPA kullanıcısı oluştur (+grup, +son-kullanma)"
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      u="{{ kullanici_ad }}"
+      if ipa user-show "$u" >/dev/null 2>&1; then
+        echo "IPA_VAR: $u (parolasına DOKUNULMADI — kendi parolası geçerli)"
+      else
+        IFS= read -r _PW; printf '%s' "$_PW" | ipa user-add "$u" \
+          --first="{{ kullanici_adi | default('Kullanici') }}" \
+          --last="{{ kullanici_soyadi | default(kullanici_ad) }}" --password >/dev/null \
+          && echo "IPA_EKLENDI: $u"
+        ipa user-mod "$u" --setattr krbPasswordExpiration=20380101000000Z >/dev/null 2>&1 || true
+      fi
+      out=$(ipa group-add-member "{{ kullanici_grup }}" --users="$u" 2>&1)
+      echo "$out" | grep -qE "Number of members added:? 1|already a member" \
+        && echo "GRUP_OK: {{ kullanici_grup }}" || { echo "GRUP_HATA: $out"; exit 1; }
+    stdin: "{{ _kul_pw }}"
+  register: _kul_ipa_add
+  changed_when: "'IPA_EKLENDI' in _kul_ipa_add.stdout"
+  no_log: true
+  run_once: true
+  when: kullanici_islem == 'ekle'
+
+- name: "EKLE: PG rolü + umbrella + grup + seçenekler (lider)"
+  ansible.builtin.command:
+    cmd: >-
+      runuser -u postgres -- psql -h {{ ipa_auth_pg_socket_dir }}
+      -v ON_ERROR_STOP=1 -tAc "
+      DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='{{ kullanici_ad }}') THEN
+          CREATE ROLE \"{{ kullanici_ad }}\" LOGIN {{ kullanici_secenekler | default('') | replace(',', ' ') }};
+          RAISE NOTICE 'kullanici_yonet:changed rol olusturuldu';
+        END IF;
+      END $$;
+      {% if (kullanici_secenekler | default('')) | trim | length > 0 -%}
+      ALTER ROLE \"{{ kullanici_ad }}\" LOGIN {{ kullanici_secenekler | replace(',', ' ') }};
+      {% endif -%}
+      GRANT \"{{ ipa_auth_umbrella_role }}\" TO \"{{ kullanici_ad }}\";
+      GRANT \"{{ kullanici_grup }}\" TO \"{{ kullanici_ad }}\";"
+  register: _kul_pg_add
+  changed_when: "'changed' in (_kul_pg_add.stderr | default(''))"
+  when:
+    - kullanici_islem == 'ekle'
+    - _kul_is_primary.stdout | trim == 't'
+
+# ═════════════════════════ KAPAT / AC ═══════════════════════════════
+- name: "KAPAT/AC: IPA hesabını disable/enable et"
+  ansible.builtin.shell: |
+    set -o pipefail
+    if [ "{{ kullanici_islem }}" = "kapat" ]; then
+      ipa user-disable "{{ kullanici_ad }}" 2>&1 | grep -qiE "disabled|already" \
+        && echo "IPA_KAPATILDI" || exit 1
+    else
+      ipa user-enable "{{ kullanici_ad }}" 2>&1 | grep -qiE "enabled|already" \
+        && echo "IPA_ACILDI" || exit 1
+    fi
+  register: _kul_toggle
+  changed_when: true
+  run_once: true
+  when: kullanici_islem in ['kapat', 'ac']
+
+- name: "KAPAT/AC: PG rolü NOLOGIN/LOGIN (lider)"
+  ansible.builtin.command:
+    cmd: >-
+      runuser -u postgres -- psql -h {{ ipa_auth_pg_socket_dir }}
+      -v ON_ERROR_STOP=1 -c "ALTER ROLE \"{{ kullanici_ad }}\"
+      {{ 'NOLOGIN' if kullanici_islem == 'kapat' else 'LOGIN' }};"
+  when:
+    - kullanici_islem in ['kapat', 'ac']
+    - _kul_is_primary.stdout | trim == 't'
+
+# ═════════════════════════════ SİL ══════════════════════════════════
+# (kapat da oturum sonlandırır — anında etki için)
+- name: "KAPAT/SİL: aktif oturumları sonlandır (lider)"
+  ansible.builtin.command:
+    cmd: >-
+      runuser -u postgres -- psql -h {{ ipa_auth_pg_socket_dir }}
+      -v ON_ERROR_STOP=1 -tAc "SELECT count(pg_terminate_backend(pid))
+      FROM pg_stat_activity WHERE usename='{{ kullanici_ad }}';"
+  register: _kul_kill
+  changed_when: (_kul_kill.stdout | trim | int) > 0
+  when:
+    - kullanici_islem in ['kapat', 'sil']
+    - _kul_is_primary.stdout | trim == 't'
+
+- name: "SİL: tüm veritabanlarında sahiplik devri + yetki temizliği (lider)"
+  ansible.builtin.shell: |
+    set -eo pipefail
+    u="{{ kullanici_ad }}"
+    if ! runuser -u postgres -- psql -h {{ ipa_auth_pg_socket_dir }} -tAc \
+         "SELECT 1 FROM pg_roles WHERE rolname='$u'" | grep -q 1; then
+      echo "PG_ROL_YOK: $u"; exit 0
+    fi
+    for db in $(runuser -u postgres -- psql -h {{ ipa_auth_pg_socket_dir }} -tAc \
+                "SELECT datname FROM pg_database WHERE datallowconn"); do
+      runuser -u postgres -- psql -h {{ ipa_auth_pg_socket_dir }} -d "$db" \
+        -v ON_ERROR_STOP=1 -c "REASSIGN OWNED BY \"$u\" TO postgres;
+                               DROP OWNED BY \"$u\";" >/dev/null
+      echo "TEMIZLENDI: $db"
+    done
+    runuser -u postgres -- psql -h {{ ipa_auth_pg_socket_dir }} \
+      -v ON_ERROR_STOP=1 -c "DROP ROLE \"$u\";" >/dev/null
+    echo "PG_ROL_SILINDI: $u"
+  register: _kul_pg_del
+  changed_when: "'PG_ROL_SILINDI' in _kul_pg_del.stdout"
+  when:
+    - kullanici_islem == 'sil'
+    - _kul_is_primary.stdout | trim == 't'
+
+- name: "SİL: IPA kullanıcısını sil"
+  ansible.builtin.shell: |
+    if ipa user-show "{{ kullanici_ad }}" >/dev/null 2>&1; then
+      ipa user-del "{{ kullanici_ad }}" >/dev/null && echo "IPA_SILINDI"
+    else
+      echo "IPA_ZATEN_YOK"
+    fi
+  register: _kul_ipa_del
+  changed_when: "'IPA_SILINDI' in _kul_ipa_del.stdout"
+  run_once: true
+  when: kullanici_islem == 'sil'
+
+- name: "SİL: parola dosyasını kaldır (controller)"
+  ansible.builtin.file:
+    path: "{{ ipa_auth_credentials_dir }}/ipa/{{ kullanici_ad }}.pass"
+    state: absent
+  delegate_to: localhost
+  become: false
+  run_once: true
+  when: kullanici_islem == 'sil'
+
+# ── Ortak kapanış ────────────────────────────────────────────────────
+- name: "kullanici_yonet: sssd önbelleklerini tazele (PG+LB düğümleri)"
+  ansible.builtin.command: sss_cache -E
+  delegate_to: "{{ item }}"
+  loop: "{{ groups[ipa_auth_pg_group] + groups[ipa_auth_pgb_group] }}"
+  changed_when: false
+  failed_when: false
+  run_once: true
+
+- name: "kullanici_yonet: sonuç özeti"
+  ansible.builtin.debug:
+    msg: >-
+      İşlem: {{ kullanici_islem | upper }} — kullanıcı: {{ kullanici_ad }}.
+      {% if kullanici_islem == 'ekle' %}Parola:
+      {{ ipa_auth_credentials_dir }}/ipa/{{ kullanici_ad }}.pass
+      (IPA'da zaten vardıysa kendi parolası geçerli). KALICI kullanıcılar
+      için vars.yml ipa_auth_human_users listesine de eklemeniz önerilir
+      (sıfırdan kurulumda otomatik oluşsun diye).
+      {% elif kullanici_islem == 'sil' %}IPA + tüm veritabanları (sahiplik
+      devri postgres'e) + PG rolü + parola dosyası temizlendi.
+      {% else %}IPA {{ 'devre dışı' if kullanici_islem == 'kapat' else 'etkin' }}
+      + PG {{ 'NOLOGIN' if kullanici_islem == 'kapat' else 'LOGIN' }}.
+      {% endif %}
+  run_once: true
