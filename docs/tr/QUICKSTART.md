@@ -12,6 +12,10 @@ sunucu yeniden başlatılmaz. Denetleyiciye (localhost) hiçbir sistem değişik
 > Ön koşul: denetleyicide `ansible-core` ve `python3` kurulu; hedef sunucular
 > açık, işletim sistemi kurulu, diskler bağlanmış (prebuilt kipi). `sshpass` yalnız parola
 > tabanlı SSH kullanılacaksa gerekir (örnek envanter anahtar tabanlıdır).
+>
+> Paket depoları: proje RHEL 9 ve Satellite ile sınanmıştır. AlmaLinux 9, Rocky Linux 9 ya da
+> Oracle Linux 9 üzerinde kurulumdan önce gerekli depoları açın; depo listesi ve komutlar
+> `README.tr.md` içindeki "Sınanan ortam ve paket depoları" bölümündedir.
 
 ---
 

@@ -8,6 +8,13 @@ Bu projedeki önemli değişiklikler. Biçim
 
 ## [Yayımlanmamış]
 
+### Değişti
+
+- README: sınanan ortam açıkça yazıldı (RHEL 9 ve Satellite ile baştan sona; AlmaLinux 9
+  yalnız paket çözümlemesi düzeyinde; Rocky Linux 9 ve Oracle Linux 9 sınanmadı). Gerekli
+  depoların listesi, AlmaLinux ve Rocky için açma komutları ve playbook'ların depolara
+  yaptığı işlemler eklendi; depoların ayarlanması kurulumu yapanın sorumluluğundadır.
+
 ### Düzeltildi
 
 - Satellite kullanmayan sunucuda yük dengeleyici kurulumu `No match for argument:

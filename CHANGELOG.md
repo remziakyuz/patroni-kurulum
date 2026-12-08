@@ -8,6 +8,14 @@ Notable changes to this project. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- README: the tested environment is stated explicitly (RHEL 9 with Satellite end to end;
+  AlmaLinux 9 only at package resolution level; Rocky Linux 9 and Oracle Linux 9 not
+  tested). Added the list of required repositories, the commands to enable them on
+  AlmaLinux and Rocky, and what the playbooks do to the repositories; setting up the
+  repositories is the responsibility of the person doing the installation.
+
 ### Fixed
 
 - On a server that does not use Satellite the load balancer installation stopped

@@ -229,6 +229,9 @@ postgres_version: 18
 #   true               : her zaman kur (eski davranış).
 #   false              : asla kurma — depolar tamamen harici/Satellite yönetimli.
 #                        Paket eksikse dnf kurulum adımında net hata alınır.
+# Gerekli depoların listesi ve sınanan ortamlar: README.tr.md, "Sınanan ortam
+# ve paket depoları" bölümü. Depoların doğru ayarlanması kurulumu yapanın
+# sorumluluğundadır.
 setup_repos: auto
 
 # ── Ortam donanımı: donanım watchdog YOK (example.com VM'leri) ────

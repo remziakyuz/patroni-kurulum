@@ -14,6 +14,10 @@ restarted and no reboot happens. No system change is applied to the controller
 > the target servers are powered on, the OS is installed and the disks are
 > mounted (prebuilt mode). `sshpass` is needed only if password-based SSH is
 > going to be used (the example inventory is key based).
+>
+> Package repositories: the project was tested with RHEL 9 and Satellite. On AlmaLinux 9, Rocky Linux 9
+> or Oracle Linux 9 enable the required repositories before installing; the repository list and the
+> commands are in the "Tested environment and package repositories" section of `README.md`.
 
 ---
 

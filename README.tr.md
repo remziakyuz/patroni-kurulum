@@ -69,10 +69,10 @@ Bu depodaki tüm sunucu adları (`*.example.com`) ve adresler **örnektir**.
 
 | | |
 |---|---|
-| Hedef sunucular | RHEL 9 / AlmaLinux 9 / Rocky Linux 9 (x86_64), Oracle Linux 9 (aarch64); hazır kurulmuş, SSH anahtarıyla erişilebilir |
+| Hedef sunucular | RHEL 9 (x86_64) üzerinde sınandı; AlmaLinux 9, Rocky Linux 9 ve Oracle Linux 9 için aşağıdaki "Sınanan ortam ve paket depoları" bölümüne bakın; hazır kurulmuş, SSH anahtarıyla erişilebilir |
 | Yerleşim | 3 veritabanı düğümü, 2 yük dengeleyici düğümü, isteğe bağlı 1 yedek düğümü; iki ağ (genel (public) ağ ve küme ağı) |
 | Diskler | veritabanı düğümlerinde PGDATA ve WAL için ayrı blok aygıtları (`pgdata_disk`, `pgwal_disk`) |
-| Paketler | hedeflerden erişilebilen PGDG ve EPEL depoları ya da bunları sunan bir Satellite içerik görünümü (`setup_repos: auto`) |
+| Paketler | hedeflerden erişilebilen PGDG ve EPEL depoları ya da bunları sunan bir Satellite içerik görünümü; depo listesi aşağıdaki bölümdedir |
 | Denetleyici | `ansible-core` 2.16 veya üzeri, Python 3; `pandoc` isteğe bağlıdır |
 | Ansible koleksiyonları | **bu depoyla birlikte gelir** (`collections/`: `community.general`, `ansible.posix`, `community.crypto`); Galaxy'den indirme gerekmez |
 
@@ -80,6 +80,59 @@ Bu depodaki tüm sunucu adları (`*.example.com`) ve adresler **örnektir**.
 > düğümünde `lsblk` ile doğru diskleri bulup envantere yazın. `storage` rolü bu disklerde LVM kurar ve `mkfs.xfs`
 > çalıştırır. İkisinde de dolu disk (dosya sistemi, takas, bölüm tablosu, yabancı LVM) verilirse çalıştırma
 > diske dokunmadan durur. Boş ama yanlış bir disk verilirse o disk biçimlendirilir.
+
+### Sınanan ortam ve paket depoları
+
+Bu proje **RHEL 9.9 üzerinde, paketleri Red Hat Satellite'tan alan sunucularda** sınanmıştır
+(PGDG ve EPEL içerikleri de Satellite üzerinden). Sıfırdan kurulum ve `19-kontrollu-yama.yml` ile
+güncelleme bu ortamda baştan sona çalıştırılmıştır (2026-12-08).
+
+| Ortam | Durum |
+|---|---|
+| RHEL 9 + Satellite (x86_64) | Baştan sona sınandı |
+| AlmaLinux 9 (x86_64) | Yalnız depo kurulumu ve paket çözümlemesi bir konteynerde sınandı; kurulumun tamamı sınanmadı |
+| Rocky Linux 9, Oracle Linux 9, Satellite'sız RHEL 9, aarch64 | Sınanmadı |
+
+Sınanmamış bir ortamda kurulum yapacaksanız önce bir test kümesinde deneyin.
+
+**Depoların doğru ayarlanması kurulumu yapanın sorumluluğundadır.** Hedef sunucularda aşağıdaki
+depolar açık ve erişilebilir olmalıdır (depo adları AlmaLinux 9 üzerinde görülen adlardır; Satellite
+üzerinde ad farklı, içerik aynıdır):
+
+| Depo | Buradan gelen paketler |
+|---|---|
+| `baseos`, `appstream` | işletim sistemi paketleri, `watchdog`, `pcp`, `aide`, `chrony` |
+| `pgdg-common` | `patroni`, `patroni-etcd`, `pgbackrest`, `pgbouncer` ve bunların Python bağımlılıkları |
+| `pgdg18` | `postgresql18-server`, `postgresql18-contrib`, `pgaudit_18` |
+| `pgdg-rhel9-extras` | `etcd`, `haproxy`, `keepalived` (PGDG depo paketinde bu depo KAPALI gelir, ayrıca açılmalıdır) |
+| EPEL | `fail2ban` (`sec_fail2ban_enabled` açıksa) |
+
+AlmaLinux 9 ve Rocky Linux 9 üzerinde depoları elle açmak için (her hedef sunucuda, `root` olarak;
+AlmaLinux 9.9 konteynerinde bu komutlardan sonra yukarıdaki paketlerin tamamı çözümlenmiştir):
+
+```bash
+dnf install -y dnf-plugins-core
+dnf install -y https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-x86_64/pgdg-redhat-repo-latest.noarch.rpm
+dnf install -y epel-release
+dnf config-manager --set-enabled pgdg-rhel9-extras
+dnf -qy module disable postgresql
+```
+
+Oracle Linux 9 üzerinde EPEL paketi `oracle-epel-release-el9` adını taşır; bu ortam sınanmamıştır.
+Sunucular güncel alt sürümde olmalıdır: PGDG paketleri en son RHEL 9 alt sürümü için derlenir.
+
+**Playbook'ların depolara yaptığı işlemler** (`setup_repos` değişkeni, varsayılan `auto`):
+
+- Gerekli paketler mevcut depolardan çözümlenebiliyorsa depolara dokunulmaz.
+- Çözümlenemiyorsa PGDG depo paketi ve EPEL internetten kurulur, `pgdg-rhel9-extras` ile `crb`
+  depoları açılır.
+- Sunucu Satellite'a kayıtlıysa ve paketler harici depolar olmadan da çözümlenebiliyorsa
+  `pgdg-redhat-repo` ve `epel-release` paketleri kaldırılır (tek kaynak Satellite kalsın diye).
+- `setup_repos` değerinden bağımsız olarak `dnf module disable postgresql` çalıştırılır.
+
+Depoları tümüyle kendiniz yönetmek istiyorsanız `inventory/group_vars/all/vars.yml` içinde
+`setup_repos: false` yapın; o zaman playbook'lar depo kurmaz, açmaz ve kaldırmaz, eksik paket
+kurulum adımında hata olarak görünür.
 
 Denetleyicinin (controller) kendisine dokunulmaz: sistem durumunu
 değiştiren play'ler `all:!localhost` hedefler.

@@ -68,10 +68,10 @@ All host names (`*.example.com`) and addresses in this repository are
 
 | | |
 |---|---|
-| Target servers | RHEL 9 / AlmaLinux 9 / Rocky Linux 9 (x86_64), Oracle Linux 9 (aarch64); prebuilt, reachable over SSH with a key |
+| Target servers | tested on RHEL 9 (x86_64); for AlmaLinux 9, Rocky Linux 9 and Oracle Linux 9 see "Tested environment and package repositories" below; prebuilt, reachable over SSH with a key |
 | Layout | 3 database nodes, 2 load balancer nodes, optionally 1 backup node; two networks (public and cluster) |
 | Disks | separate block devices for PGDATA and WAL on the database nodes (`pgdata_disk`, `pgwal_disk`) |
-| Packages | PGDG and EPEL repositories reachable from the targets, or a Satellite content view that provides them (`setup_repos: auto`) |
+| Packages | PGDG and EPEL repositories reachable from the targets, or a Satellite content view that provides them; the repository list is in the section below |
 | Control node | `ansible-core` 2.16 or newer, Python 3; `pandoc` is optional |
 | Ansible collections | **shipped in this repository** under `collections/` (`community.general`, `ansible.posix`, `community.crypto`); nothing has to be downloaded from Galaxy |
 
@@ -80,6 +80,61 @@ All host names (`*.example.com`) and addresses in this repository are
 > creates LVM and runs `mkfs.xfs` on these disks. For both, if a disk that is in use (file system, swap,
 > partition table, foreign LVM) is given, the run stops without touching it. If an empty but wrong disk is given,
 > that disk is formatted.
+
+### Tested environment and package repositories
+
+This project was tested **on RHEL 9.9, on servers that get their packages from Red Hat Satellite**
+(the PGDG and EPEL content also comes through Satellite). A from-scratch installation and an update
+with `19-kontrollu-yama.yml` were run end to end in this environment (2026-12-08).
+
+| Environment | Status |
+|---|---|
+| RHEL 9 + Satellite (x86_64) | Tested end to end |
+| AlmaLinux 9 (x86_64) | Only repository setup and package resolution were tested, in a container; the full installation was not tested |
+| Rocky Linux 9, Oracle Linux 9, RHEL 9 without Satellite, aarch64 | Not tested |
+
+If you install on an untested environment, try it on a test cluster first.
+
+**Setting up the repositories correctly is the responsibility of the person doing the installation.**
+The following repositories must be enabled and reachable on the target servers (the names are those
+seen on AlmaLinux 9; on Satellite the names differ, the content is the same):
+
+| Repository | Packages that come from it |
+|---|---|
+| `baseos`, `appstream` | operating system packages, `watchdog`, `pcp`, `aide`, `chrony` |
+| `pgdg-common` | `patroni`, `patroni-etcd`, `pgbackrest`, `pgbouncer` and their Python dependencies |
+| `pgdg18` | `postgresql18-server`, `postgresql18-contrib`, `pgaudit_18` |
+| `pgdg-rhel9-extras` | `etcd`, `haproxy`, `keepalived` (this repository is DISABLED in the PGDG repo package and must be enabled separately) |
+| EPEL | `fail2ban` (if `sec_fail2ban_enabled` is on) |
+
+To enable the repositories by hand on AlmaLinux 9 and Rocky Linux 9 (on every target server, as
+`root`; in an AlmaLinux 9.9 container all the packages above resolved after these commands):
+
+```bash
+dnf install -y dnf-plugins-core
+dnf install -y https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-x86_64/pgdg-redhat-repo-latest.noarch.rpm
+dnf install -y epel-release
+dnf config-manager --set-enabled pgdg-rhel9-extras
+dnf -qy module disable postgresql
+```
+
+On Oracle Linux 9 the EPEL package is named `oracle-epel-release-el9`; this environment was not
+tested. The servers must be on the current minor release: PGDG packages are built for the latest
+RHEL 9 minor release.
+
+**What the playbooks do to the repositories** (variable `setup_repos`, default `auto`):
+
+- If the required packages resolve from the existing repositories, the repositories are not touched.
+- If they do not resolve, the PGDG repo package and EPEL are installed from the internet and the
+  `pgdg-rhel9-extras` and `crb` repositories are enabled.
+- If the server is registered with Satellite and the packages also resolve without the external
+  repositories, the `pgdg-redhat-repo` and `epel-release` packages are removed (so that Satellite
+  stays the single source).
+- Regardless of `setup_repos`, `dnf module disable postgresql` is run.
+
+If you want to manage the repositories entirely yourself, set `setup_repos: false` in
+`inventory/group_vars/all/vars.yml`; the playbooks then do not install, enable or remove any
+repository, and a missing package shows up as an error at the installation step.
 
 The control node itself is never modified: plays that change system state
 target `all:!localhost`.
