@@ -8,7 +8,13 @@ Notable changes to this project. The format follows
 
 ## [Unreleased]
 
-No changes yet.
+### Fixed
+
+- On a server that does not use Satellite the load balancer installation stopped
+  with `No match for argument: haproxy-3.4*`: the pinned haproxy and keepalived
+  series live in the PGDG `pgdg-rhel9-extras` repository, which was not enabled on
+  the load balancer nodes. It is enabled now, and the repository probe uses the
+  pinned package names (verified in an AlmaLinux 9 container).
 
 ## [2.6.0] - 2026-12-08
 

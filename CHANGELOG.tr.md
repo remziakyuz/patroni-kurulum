@@ -8,7 +8,13 @@ Bu projedeki önemli değişiklikler. Biçim
 
 ## [Yayımlanmamış]
 
-Henüz değişiklik yok.
+### Düzeltildi
+
+- Satellite kullanmayan sunucuda yük dengeleyici kurulumu `No match for argument:
+  haproxy-3.4*` hatasıyla duruyordu: haproxy ve keepalived'in sabitlenen serileri
+  PGDG'nin `pgdg-rhel9-extras` deposundadır ve bu depo yük dengeleyici düğümlerinde
+  etkinleştirilmiyordu. Artık etkinleştiriliyor; depo yoklaması sabitlenmiş paket
+  adlarıyla yapılıyor (AlmaLinux 9 konteynerinde doğrulandı).
 
 ## [2.6.0] - 2026-12-08
 

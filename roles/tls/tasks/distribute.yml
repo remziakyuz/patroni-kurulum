@@ -59,10 +59,18 @@
     name: repo_setup
   vars:
     repo_setup_pgdg: true
+    # haproxy ve keepalived'in sabitlenen serileri (pkg_version_pins) PGDG'nin
+    # pgdg-rhel9-extras deposundadir; bu depo PGDG repo paketinde KAPALI gelir.
+    # Etkinlestirilmezse Satellite'siz sunucuda "No match for argument:
+    # haproxy-3.4*" ile kurulum durur (AlmaLinux 9 uzerinde gorulup duzeltildi).
+    repo_setup_pgdg_extras: true
     repo_setup_epel: false
+    # Yoklama sabitlenmis adlarla yapilir: isletim sisteminin kendi (eski seri)
+    # haproxy/keepalived paketi "depolar yeterli" sonucunu vermesin.
     repo_probe_packages:
-      - pgbouncer
-      - haproxy
+      - "{{ (pkg_spec | default({})).pgbouncer | default('pgbouncer') }}"
+      - "{{ (pkg_spec | default({})).haproxy | default('haproxy') }}"
+      - "{{ (pkg_spec | default({})).keepalived | default('keepalived') }}"
   when: "'haproxy' in group_names"
 
 - name: "(haproxy) haproxy + pgbouncer paketleri (kullanıcı/grup için)"
