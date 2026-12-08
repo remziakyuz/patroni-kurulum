@@ -302,6 +302,37 @@ ansible-playbook playbooks/patroni-infra-kur.yml
 > `pgbench` yük testi (`05`) dahil. Çalışan kümedeki etkisi ölçülmedi. Canlı
 > sistemde onaysız çalıştırmayın.
 
+### Kurulum ne kadar sürer
+
+Tam kurulum **yaklaşık 65-75 dakika** sürer. Sürenin uzun olması olağandır: kurulum sırasında işletim
+sistemi güncellenir, sunucular iki kez yeniden başlatılır ve bazı adımlar dakikalarca çıktı vermeden
+çalışır. Çalıştırmayı kesmeyin; ilerlemeyi ekrandaki `TASK [...]` satırlarından izleyin.
+
+Aşağıdaki süreler 2026-12-08 tarihinde iki ayrı sıfırdan kurulumda ölçülmüştür (toplam 66 ve 74
+dakika). Ortam: 3 veritabanı, 2 yük dengeleyici ve 1 yedek sunucusu; her biri 4 işlemci çekirdekli ve
+16 GB bellekli sanal sunucu; RHEL 9.8 üzerinden 9.9 sürümüne güncelleme dahil; paketler yerel
+Satellite üzerinden.
+
+| Aşama | Yaptığı iş | Ölçülen süre |
+|---|---|---|
+| `00` | ön denetim | 2-3 dk |
+| `00b` | işletim sistemi güncellemesi ve yeniden başlatma | 15-17 dk |
+| `01` | etcd, PostgreSQL ve Patroni | 6 dk |
+| `02` | HAProxy, Keepalived ve PgBouncer | 5-6 dk |
+| `08` | pgBackRest ve ilk tam yedek | 2-3 dk |
+| `10` | DCS tutarlılık denetimi | 1 dakikadan az |
+| `03` | güvenlik sertleştirmesi ve sunucuların sırayla yeniden başlatılması | 14-17 dk |
+| `04` | PCP izleme | 9-12 dk |
+| `05` | `pgbench` veritabanı testi | 4 dk |
+| `06` | sağlık raporu | 4 dk |
+| `07`, `13`, `16` | takma adlar, paket dökümü, teslim belgeleri | 4 dk |
+| | **Toplam** | **66-74 dk** |
+
+Süre sizin ortamınızda farklı olabilir. En çok değişen kalemler: bekleyen işletim sistemi
+güncellemelerinin sayısı (`00b`), paket deposuna erişim hızı ve disk hızı. Sunucular zaten güncelse
+`00b` aşaması kısalır. `19-kontrollu-yama.yml` ile sonradan yapılan güncelleme aynı ortamda, her
+sunucuda bir güvenlik yaması ve yeniden başlatma ile 9 dakika sürmüştür.
+
 Sıra: `00` ön denetim (preflight), `00b` işletim sistemi güncellemesi (yeniden başlatma dahil), `01`, `02`, `08`, `10`, `03`
 (AIDE dahil), `04`, `05`, `06`, `07`, `13` (kurulan paket listesi + AIDE taban çizgisi) ve son olarak `16`
 (kurulum sonu raporu + kabul formu, md + ODT/A4). Operatör çeklistinde her adım

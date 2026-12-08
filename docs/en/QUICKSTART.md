@@ -309,6 +309,39 @@ ansible-playbook playbooks/patroni-infra-kur.yml
 > hardening and the `pgbench` load test (`05`). Its impact on a running cluster
 > was not measured. Do not run on a live system without approval.
 
+### How long the installation takes
+
+A full installation takes **about 65-75 minutes**. The long duration is normal: during the
+installation the operating system is updated, the servers are rebooted twice and some steps run for
+minutes without printing anything. Do not interrupt the run; follow the progress on the `TASK [...]`
+lines on the screen.
+
+The durations below were measured on 2026-12-08 in two separate from-scratch installations (66 and
+74 minutes in total). Environment: 3 database servers, 2 load balancers and 1 backup server; each a
+virtual server with 4 CPU cores and 16 GB of memory; including the update from RHEL 9.8 to 9.9;
+packages from a local Satellite.
+
+| Stage | What it does | Measured duration |
+|---|---|---|
+| `00` | preflight checks | 2-3 min |
+| `00b` | operating system update and reboot | 15-17 min |
+| `01` | etcd, PostgreSQL and Patroni | 6 min |
+| `02` | HAProxy, Keepalived and PgBouncer | 5-6 min |
+| `08` | pgBackRest and the first full backup | 2-3 min |
+| `10` | DCS consistency check | less than 1 min |
+| `03` | security hardening and the serial reboot of the servers | 14-17 min |
+| `04` | PCP monitoring | 9-12 min |
+| `05` | `pgbench` database test | 4 min |
+| `06` | health report | 4 min |
+| `07`, `13`, `16` | aliases, package inventory, handover documents | 4 min |
+| | **Total** | **66-74 min** |
+
+The duration may differ in your environment. The items that vary most: the number of pending
+operating system updates (`00b`), the speed of access to the package repository and the disk speed.
+If the servers are already up to date, stage `00b` is shorter. A later update with
+`19-kontrollu-yama.yml` took 9 minutes in the same environment, with one security patch and a reboot
+on every server.
+
 Order: `00` preflight, `00b` OS update (+reboot), `01`, `02`, `08`, `10`, `03`
 (including AIDE), `04`, `05`, `06`, `07`, `13` (as-built + AIDE baseline) and finally `16`
 (end-of-installation report + acceptance form, md + ODT/A4). In the operator checklist

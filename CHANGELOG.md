@@ -10,6 +10,9 @@ Notable changes to this project. The format follows
 
 ### Changed
 
+- The installation duration was added to the documents: about 65-75 minutes in total and the
+  durations measured per stage (quick start, "How long the installation takes"); the README
+  carries a short note.
 - The default of `setup_repos` changed from `auto` to `false`: the playbooks do not touch the
   repositories, setting them up is the responsibility of the person doing the installation. If
   the packages do not resolve, the run stops without changing anything and lists the missing

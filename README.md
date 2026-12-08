@@ -166,6 +166,10 @@ ansible-playbook playbooks/00-preflight.yml
 ansible-playbook playbooks/patroni-infra-kur.yml
 ```
 
+A full installation takes about 65-75 minutes (including the operating system update and two
+reboots); this is normal, do not interrupt the run. The durations measured per stage are in the
+"How long the installation takes" section of [docs/en/QUICKSTART.md](docs/en/QUICKSTART.md).
+
 `.vault_pass`, `reports/`, `logs/` and the generated `tls/` directory are
 git-ignored. Never commit a `vault.yml` that contains plain-text values; the
 pre-commit hook (`git config core.hooksPath .githooks`) runs a secret scan.

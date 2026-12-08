@@ -10,6 +10,8 @@ Bu projedeki önemli değişiklikler. Biçim
 
 ### Değişti
 
+- Belgelere kurulum süresi eklendi: toplam yaklaşık 65-75 dakika ve aşama aşama ölçülen
+  süreler (hızlı başlangıç belgesi, "Kurulum ne kadar sürer"); README kısa bir not içerir.
 - `setup_repos` varsayılanı `auto` yerine `false` oldu: playbook depolara dokunmaz, depoların
   ayarlanması kurulumu yapanın sorumluluğundadır. Paketler çözümlenemiyorsa kurulum hiçbir
   şey değiştirmeden durur ve eksik paketleri yazar. Depoları playbook'un kurmasını isteyen

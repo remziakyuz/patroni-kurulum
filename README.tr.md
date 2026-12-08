@@ -164,6 +164,10 @@ ansible-playbook playbooks/00-preflight.yml
 ansible-playbook playbooks/patroni-infra-kur.yml
 ```
 
+Tam kurulum yaklaşık 65-75 dakika sürer (işletim sistemi güncellemesi ve iki yeniden başlatma
+dahil); bu olağandır, çalıştırmayı kesmeyin. Aşama aşama ölçülen süreler
+[docs/tr/QUICKSTART.md](docs/tr/QUICKSTART.md) içindeki "Kurulum ne kadar sürer" bölümündedir.
+
 `.vault_pass`, `reports/`, `logs/` ve üretilen `tls/` dizini git dışındadır.
 Düz metin değer içeren bir `vault.yml` dosyasını asla depoya işlemeyin;
 commit kancası (`git config core.hooksPath .githooks`) sır taraması yapar.
