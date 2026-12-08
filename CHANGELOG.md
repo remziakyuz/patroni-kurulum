@@ -15,6 +15,9 @@ Notable changes to this project. The format follows
   series live in the PGDG `pgdg-rhel9-extras` repository, which was not enabled on
   the load balancer nodes. It is enabled now, and the repository probe uses the
   pinned package names (verified in an AlmaLinux 9 container).
+- On a server registered directly with Red Hat (no Satellite) every second run
+  removed the PGDG and EPEL repository packages. They are now removed only if the
+  packages also resolve without these repositories.
 
 ## [2.6.0] - 2026-12-08
 

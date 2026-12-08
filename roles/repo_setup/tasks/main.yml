@@ -100,6 +100,28 @@
     - not (_repo_install | bool)
     - repo_setup_prune_external | bool
 
+# "Kayitli" olmak Satellite'in paketleri sagladigi anlamina gelmez: dogrudan
+# Red Hat'e kayitli (Satellite'siz) sunucuda paketleri HARICI depolar saglar.
+# Orada harici depo paketleri kaldirilirsa bir sonraki calistirma yeniden kurar,
+# sonraki yine kaldirir; arada PostgreSQL/Patroni guncellemeleri gelmez
+# (konteynerde uc ardisik calistirmayla goruldu). Bu yuzden once harici depolar
+# KAPALIYKEN cozumlenebilirlik yoklanir; yalniz o zaman kaldirilir.
+# Yuk: salt okunur dnf cozumlemesi (--assumeno), depo ust verisi onbellekten.
+- name: Harici depolar olmadan çözümlenebilirlik (kaldırma kararı)
+  ansible.builtin.shell: |
+    set -o pipefail
+    dnf install --assumeno --setopt=install_weak_deps=False \
+      --disablerepo='pgdg*' --disablerepo='epel*' \
+      {{ repo_probe_packages | join(' ') }} 2>&1 | \
+      grep -E 'nothing provides|No match for argument|Failed to download metadata|Error:' || true
+  register: _repo_harici_siz
+  changed_when: false
+  failed_when: false
+  when:
+    - _rhsm_ident is not skipped
+    - _rhsm_ident.rc == 0
+    - repo_probe_packages | length > 0
+
 - name: "Satellite yeterli → harici depo RPM'lerini kaldır (sürüm kayması önlemi)"
   ansible.builtin.dnf:
     name:
@@ -109,6 +131,8 @@
   when:
     - _rhsm_ident is not skipped
     - _rhsm_ident.rc == 0
+    - _repo_harici_siz is not skipped
+    - (_repo_harici_siz.stdout | default('x')) | length == 0
 
 # --- Kurulum (yalnız karar 'kur' ise) --------------------------------
 - name: PGDG + EPEL depolarını kur

@@ -15,6 +15,9 @@ Bu projedeki önemli değişiklikler. Biçim
   PGDG'nin `pgdg-rhel9-extras` deposundadır ve bu depo yük dengeleyici düğümlerinde
   etkinleştirilmiyordu. Artık etkinleştiriliyor; depo yoklaması sabitlenmiş paket
   adlarıyla yapılıyor (AlmaLinux 9 konteynerinde doğrulandı).
+- Doğrudan Red Hat'e kayıtlı (Satellite'sız) sunucuda her ikinci çalıştırma PGDG ve
+  EPEL depo paketlerini kaldırıyordu. Artık yalnız paketler bu depolar olmadan da
+  çözümlenebiliyorsa kaldırılıyor.
 
 ## [2.6.0] - 2026-12-08
 
