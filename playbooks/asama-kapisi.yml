@@ -1,0 +1,35 @@
+---
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Linux Destek Ekibi, Remzi AKYUZ
+# =====================================================================
+#  asama-kapisi.yml - kurulum zincirinde asama gecis denetimi
+#
+#  patroni-infra-kur.yml tarafindan temel asamalarin arasinda cagrilir;
+#  tek basina calistirilmasi gerekmez. Hicbir sunucuya baglanmaz, hicbir
+#  seyi degistirmez.
+#
+#  Neden: onceki bir asamada hata veren ya da erisilemeyen sunucu Ansible
+#  tarafindan calistirmanin geri kalanindan cikarilir, zincir ise kalan
+#  sunucularla (en kotu durumda yalniz denetleyici ve yedek sunucusuyla)
+#  surer. Asil hata iletisi yuzlerce satir yukarida kalir ve kurulum
+#  calisiyor gibi gorunur (lab ortaminda goruldu, 2026-12-08: bes dugum
+#  00b asamasinda dustu, zincir 14 dakika daha calisti). Bu denetim,
+#  dusen sunucu varsa zinciri bir sonraki asamaya gecmeden durdurur ve
+#  dusen sunuculari adiyla yazar.
+# =====================================================================
+- name: Aşama geçiş denetimi - önceki aşamada düşen sunucu var mı
+  hosts: all
+  gather_facts: false
+  become: false
+  tasks:
+    - name: "KAPI: önceki aşamada hata veren sunucu olmamalı"
+      ansible.builtin.assert:
+        that: (ansible_play_hosts_all | difference(ansible_play_hosts) | length) == 0
+        fail_msg: >-
+          DURDURULDU: şu sunucular önceki bir aşamada hata verdi ya da erişilemedi:
+          {{ ansible_play_hosts_all | difference(ansible_play_hosts) | join(', ') }}.
+          Kurulum eksik sunucuyla sürdürülmez. Yukarıda bu sunucuların ilk "fatal:" satırını
+          bulun, nedeni giderin ve aynı komutu yeniden çalıştırın (kurulum kaldığı yerden
+          güvenle yinelenebilir).
+        quiet: true
+      run_once: true

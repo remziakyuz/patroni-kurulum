@@ -34,19 +34,44 @@
   import_playbook: 00-preflight.yml
   tags: [always, preflight]
 
+- name: Aşama geçiş denetimi
+  import_playbook: asama-kapisi.yml
+  tags: [always]
+
 # 00b — kurulum anı OS güncellemesi (+ gerekirse paralel reboot). Küme
 # çalışıyorsa (ikinci koşu) HİÇBİR ŞEY yapmaz → 19-kontrollu-yama.
 - name: 00b — Kurulum anı OS güncellemesi
   import_playbook: 00b-kurulum-guncelleme.yml
   tags: [guncelleme]
 
+# Asama gecis denetimi: onceki asamada dusen sunucu varsa zincir burada durur
+# (bkz. asama-kapisi.yml). Izleme, test ve rapor asamalarindan (04 ve sonrasi)
+# sonra konmaz: o asamalar tek sunucudaki hatayi bilerek hos gorur.
+- name: Aşama geçiş denetimi
+  import_playbook: asama-kapisi.yml
+  tags: [always]
+
 - name: 01 — etcd + PostgreSQL + Patroni
   import_playbook: 01-patroni.yml
   tags: [patroni]
 
+# Asama gecis denetimi: onceki asamada dusen sunucu varsa zincir burada durur
+# (bkz. asama-kapisi.yml). Izleme, test ve rapor asamalarindan (04 ve sonrasi)
+# sonra konmaz: o asamalar tek sunucudaki hatayi bilerek hos gorur.
+- name: Aşama geçiş denetimi
+  import_playbook: asama-kapisi.yml
+  tags: [always]
+
 - name: 02 — HAProxy + Keepalived + PgBouncer
   import_playbook: 02-haproxy.yml
   tags: [haproxy]
+
+# Asama gecis denetimi: onceki asamada dusen sunucu varsa zincir burada durur
+# (bkz. asama-kapisi.yml). Izleme, test ve rapor asamalarindan (04 ve sonrasi)
+# sonra konmaz: o asamalar tek sunucudaki hatayi bilerek hos gorur.
+- name: Aşama geçiş denetimi
+  import_playbook: asama-kapisi.yml
+  tags: [always]
 
 # OPSİYONEL: inventory'de 'backup' grubu tanımlıysa pgBackRest yedekleme
 # altyapısını kurar ve Patroni'de arşivlemeyi açar; grup yoksa play'ler
@@ -55,6 +80,13 @@
 - name: 08 — pgBackRest yedekleme (OPSİYONEL)
   import_playbook: 08-backup.yml
   tags: [backup]
+
+# Asama gecis denetimi: onceki asamada dusen sunucu varsa zincir burada durur
+# (bkz. asama-kapisi.yml). Izleme, test ve rapor asamalarindan (04 ve sonrasi)
+# sonra konmaz: o asamalar tek sunucudaki hatayi bilerek hos gorur.
+- name: Aşama geçiş denetimi
+  import_playbook: asama-kapisi.yml
+  tags: [always]
 
 # DCS TUTARLILIK DOĞRULAMASI: çalışan kümenin DCS config'i istenen durumla
 # (vars.yml + auto_tune) karşılaştırılır. Varsayılan DRY-RUN — sıfırdan
@@ -65,9 +97,23 @@
   import_playbook: 10-dcs-guncelle.yml
   tags: [dcs]
 
+# Asama gecis denetimi: onceki asamada dusen sunucu varsa zincir burada durur
+# (bkz. asama-kapisi.yml). Izleme, test ve rapor asamalarindan (04 ve sonrasi)
+# sonra konmaz: o asamalar tek sunucudaki hatayi bilerek hos gorur.
+- name: Aşama geçiş denetimi
+  import_playbook: asama-kapisi.yml
+  tags: [always]
+
 - name: 03 — Güvenlik sertleştirme
   import_playbook: 03-security.yml
   tags: [security]
+
+# Asama gecis denetimi: onceki asamada dusen sunucu varsa zincir burada durur
+# (bkz. asama-kapisi.yml). Izleme, test ve rapor asamalarindan (04 ve sonrasi)
+# sonra konmaz: o asamalar tek sunucudaki hatayi bilerek hos gorur.
+- name: Aşama geçiş denetimi
+  import_playbook: asama-kapisi.yml
+  tags: [always]
 
 - name: 04 — PCP izleme
   import_playbook: 04-pcp-setup.yml

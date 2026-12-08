@@ -28,6 +28,12 @@ Bu projedeki önemli değişiklikler. Biçim
   PGDG'nin `pgdg-rhel9-extras` deposundadır ve bu depo yük dengeleyici düğümlerinde
   etkinleştirilmiyordu. Artık etkinleştiriliyor; depo yoklaması sabitlenmiş paket
   adlarıyla yapılıyor (AlmaLinux 9 konteynerinde doğrulandı).
+- Tam kurulum zinciri (`patroni-infra-kur.yml`), bir sunucu bir aşamada hata verdiğinde
+  kalan sunucularla sonraki aşamalara geçiyordu; bütün düğümler düşse bile yalnız denetleyici
+  ve yedek sunucusuyla dakikalarca çalışıyor, asıl hata iletisi yukarıda kalıyordu. Artık
+  temel aşamaların arasında bir denetim var (`asama-kapisi.yml`): düşen sunucu varsa zincir
+  bir sonraki aşamaya geçmeden durur ve düşen sunucuları adıyla yazar. İzleme, test ve rapor
+  aşamalarının (`04` ve sonrası) arasına denetim konmadı; oradaki davranış değişmedi.
 - `setup_repos: false` ve `setup_repos: true` değerleri etkisizdi, ikisi de `auto` gibi
   davranıyordu (değer mantıksal türe çevrildiği için karşılaştırma hiç tutmuyordu). Artık üç
   kip de yazıldığı gibi çalışıyor.

@@ -259,6 +259,7 @@ inventory directory (`-i inventory/<name>/infra.yml`); `patroni_scope`,
 | Playbook | Purpose |
 |---|---|
 | `patroni-infra-kur.yml` | full installation chain (runs the numbered playbooks in order) |
+| `asama-kapisi.yml` | runs between the stages of the installation chain: stops the chain if a server failed in an earlier stage (not run on its own) |
 | `00-preflight.yml` | checks only; changes nothing |
 | `00b-kurulum-guncelleme.yml` | OS update at installation time (does nothing on an installed node) |
 | `01-patroni.yml` | etcd + PostgreSQL + Patroni |

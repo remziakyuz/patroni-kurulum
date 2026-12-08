@@ -255,6 +255,7 @@ FreeIPA/IdM kimlik doğrulama (`ipa_auth_enabled`).
 | Playbook | Amaç |
 |---|---|
 | `patroni-infra-kur.yml` | tam kurulum zinciri (numaralı playbook'ları sırayla çalıştırır) |
+| `asama-kapisi.yml` | kurulum zincirinin aşamaları arasında çalışır: önceki aşamada hata veren sunucu varsa zinciri durdurur (tek başına çalıştırılmaz) |
 | `00-preflight.yml` | yalnız denetim; hiçbir şey değiştirmez |
 | `00b-kurulum-guncelleme.yml` | kurulum anında işletim sistemi güncellemesi (kurulu düğümde hiçbir şey yapmaz) |
 | `01-patroni.yml` | etcd + PostgreSQL + Patroni |

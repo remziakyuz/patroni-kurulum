@@ -31,6 +31,13 @@ Notable changes to this project. The format follows
   series live in the PGDG `pgdg-rhel9-extras` repository, which was not enabled on
   the load balancer nodes. It is enabled now, and the repository probe uses the
   pinned package names (verified in an AlmaLinux 9 container).
+- When a server failed in one stage, the full installation chain (`patroni-infra-kur.yml`)
+  moved on to the next stages with the remaining servers; even with all nodes down it kept
+  running for minutes with only the control node and the backup server, and the real error
+  scrolled out of view. There is now a check between the core stages (`asama-kapisi.yml`): if
+  a server has dropped out, the chain stops before the next stage and names the servers. No
+  check was placed between the monitoring, test and report stages (`04` and later); the
+  behaviour there is unchanged.
 - `setup_repos: false` and `setup_repos: true` had no effect, both behaved like `auto` (the
   value was converted to a boolean, so the comparison never matched). All three modes now work
   as documented.
