@@ -221,18 +221,20 @@ nodes:
 patroni_scope: pg-cluster
 postgres_version: 18
 
-# ── Harici depo kurulumu (PGDG/EPEL) — auto|true|false ───────────────
-#   auto  (varsayılan) : gerekli paketler MEVCUT depolardan sağlanabiliyorsa
-#                        (ör. Satellite kayıtlı sunucu — pgdg/epel içeriği
-#                        Satellite'tan gelir) harici depo KURULMAZ; eksikse
-#                        internetten PGDG + EPEL kurulur.
-#   true               : her zaman kur (eski davranış).
-#   false              : asla kurma — depolar tamamen harici/Satellite yönetimli.
-#                        Paket eksikse dnf kurulum adımında net hata alınır.
-# Gerekli depoların listesi ve sınanan ortamlar: README.tr.md, "Sınanan ortam
-# ve paket depoları" bölümü. Depoların doğru ayarlanması kurulumu yapanın
-# sorumluluğundadır.
-setup_repos: auto
+# ── Paket depoları — false|auto|true ─────────────────────────────────
+#   false (varsayılan) : playbook depo KURMAZ, AÇMAZ, KALDIRMAZ. Depoların
+#                        doğru ayarlanması kurulumu yapanın sorumluluğundadır.
+#                        Gerekli paketler çözümlenemiyorsa kurulum hiçbir şey
+#                        değiştirmeden durur ve eksik paketleri söyler.
+#   auto               : gerekli paketler MEVCUT depolardan sağlanabiliyorsa
+#                        (ör. Satellite kayıtlı sunucu) depolara dokunulmaz;
+#                        eksikse internetten PGDG + EPEL kurulur ve
+#                        pgdg-rhel9-extras ile crb açılır. Satellite yeterliyse
+#                        harici depo paketleri kaldırılır.
+#   true               : her zaman kur.
+# Gerekli depoların listesi, açma komutları ve sınanan ortamlar: README.tr.md,
+# "Sınanan ortam ve paket depoları" bölümü.
+setup_repos: false
 
 # ── Ortam donanımı: donanım watchdog YOK (example.com VM'leri) ────
 # /sys/class/watchdog identity = "Software Watchdog" (yalnız softdog).

@@ -121,18 +121,22 @@ dnf -qy module disable postgresql
 Oracle Linux 9 üzerinde EPEL paketi `oracle-epel-release-el9` adını taşır; bu ortam sınanmamıştır.
 Sunucular güncel alt sürümde olmalıdır: PGDG paketleri en son RHEL 9 alt sürümü için derlenir.
 
-**Playbook'ların depolara yaptığı işlemler** (`setup_repos` değişkeni, varsayılan `auto`):
+**Playbook'ların depolara yaptığı işlemler** (`inventory/group_vars/all/vars.yml` içindeki
+`setup_repos` değişkeni):
 
-- Gerekli paketler mevcut depolardan çözümlenebiliyorsa depolara dokunulmaz.
-- Çözümlenemiyorsa PGDG depo paketi ve EPEL internetten kurulur, `pgdg-rhel9-extras` ile `crb`
-  depoları açılır.
-- Sunucu Satellite'a kayıtlıysa ve paketler harici depolar olmadan da çözümlenebiliyorsa
-  `pgdg-redhat-repo` ve `epel-release` paketleri kaldırılır (tek kaynak Satellite kalsın diye).
-- `setup_repos` değerinden bağımsız olarak `dnf module disable postgresql` çalıştırılır.
-
-Depoları tümüyle kendiniz yönetmek istiyorsanız `inventory/group_vars/all/vars.yml` içinde
-`setup_repos: false` yapın; o zaman playbook'lar depo kurmaz, açmaz ve kaldırmaz, eksik paket
-kurulum adımında hata olarak görünür.
+- `setup_repos: false` (varsayılan): playbook depo kurmaz, açmaz ve kaldırmaz. Gerekli paketler
+  sunucudaki depolardan çözümlenemiyorsa kurulum hiçbir şey değiştirmeden durur ve eksik
+  paketleri yazar ("DURDURULDU ... gerekli paketler bu sunucudaki depolardan çözümlenemiyor").
+  Yukarıdaki depoları açtıktan sonra yeniden çalıştırın.
+- `setup_repos: auto`: gerekli paketler mevcut depolardan çözümlenebiliyorsa depolara dokunulmaz;
+  çözümlenemiyorsa PGDG depo paketi ve EPEL internetten kurulur, `pgdg-rhel9-extras` ile `crb`
+  depoları açılır. Sunucu Satellite'a kayıtlıysa ve paketler harici depolar olmadan da
+  çözümlenebiliyorsa `pgdg-redhat-repo` ve `epel-release` paketleri kaldırılır (tek kaynak
+  Satellite kalsın diye). Bu kip RHEL 9 ve Satellite ile sınandı; depoların internetten kurulduğu
+  yol yalnız AlmaLinux 9 konteynerinde, paket çözümlemesi düzeyinde sınandı.
+- `setup_repos: true`: PGDG ve EPEL her zaman kurulur.
+- Üç kipte de `dnf module disable postgresql` çalıştırılır (işletim sisteminin kendi PostgreSQL
+  modülü PGDG paketlerini gölgelemesin diye).
 
 Denetleyicinin (controller) kendisine dokunulmaz: sistem durumunu
 değiştiren play'ler `all:!localhost` hedefler.

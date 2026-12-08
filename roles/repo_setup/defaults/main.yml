@@ -9,9 +9,10 @@
 #            (ör. Satellite kayıtlı sunucu) harici depo KURULMAZ;
 #            eksik varsa PGDG/EPEL kurulur.
 #    true  : her zaman kur (eski davranış).
-#    false : asla kurma (depolar tamamen harici yönetiliyor).
+#    false : asla kurma (depolar tamamen harici yönetiliyor). VARSAYILAN.
+#            Paketler çözümlenemiyorsa kurulum hiçbir şey değiştirmeden durur.
 # =====================================================================
-setup_repos: auto
+setup_repos: false
 
 # Çağıran rol hangi depo ailelerine ihtiyaç duyduğunu belirtir.
 repo_setup_pgdg: true            # PGDG repo RPM'i (pgdg-redhat-repo-latest)

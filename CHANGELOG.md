@@ -10,6 +10,11 @@ Notable changes to this project. The format follows
 
 ### Changed
 
+- The default of `setup_repos` changed from `auto` to `false`: the playbooks do not touch the
+  repositories, setting them up is the responsibility of the person doing the installation. If
+  the packages do not resolve, the run stops without changing anything and lists the missing
+  packages. Environments that want the playbooks to install the repositories must set
+  `setup_repos: auto` in their inventory.
 - README: the tested environment is stated explicitly (RHEL 9 with Satellite end to end;
   AlmaLinux 9 only at package resolution level; Rocky Linux 9 and Oracle Linux 9 not
   tested). Added the list of required repositories, the commands to enable them on
@@ -23,6 +28,9 @@ Notable changes to this project. The format follows
   series live in the PGDG `pgdg-rhel9-extras` repository, which was not enabled on
   the load balancer nodes. It is enabled now, and the repository probe uses the
   pinned package names (verified in an AlmaLinux 9 container).
+- `setup_repos: false` and `setup_repos: true` had no effect, both behaved like `auto` (the
+  value was converted to a boolean, so the comparison never matched). All three modes now work
+  as documented.
 - On a server registered directly with Red Hat (no Satellite) every second run
   removed the PGDG and EPEL repository packages. They are now removed only if the
   packages also resolve without these repositories.

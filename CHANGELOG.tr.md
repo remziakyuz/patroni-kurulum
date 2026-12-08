@@ -10,6 +10,10 @@ Bu projedeki önemli değişiklikler. Biçim
 
 ### Değişti
 
+- `setup_repos` varsayılanı `auto` yerine `false` oldu: playbook depolara dokunmaz, depoların
+  ayarlanması kurulumu yapanın sorumluluğundadır. Paketler çözümlenemiyorsa kurulum hiçbir
+  şey değiştirmeden durur ve eksik paketleri yazar. Depoları playbook'un kurmasını isteyen
+  ortamlar envanterlerinde `setup_repos: auto` yazmalıdır.
 - README: sınanan ortam açıkça yazıldı (RHEL 9 ve Satellite ile baştan sona; AlmaLinux 9
   yalnız paket çözümlemesi düzeyinde; Rocky Linux 9 ve Oracle Linux 9 sınanmadı). Gerekli
   depoların listesi, AlmaLinux ve Rocky için açma komutları ve playbook'ların depolara
@@ -22,6 +26,9 @@ Bu projedeki önemli değişiklikler. Biçim
   PGDG'nin `pgdg-rhel9-extras` deposundadır ve bu depo yük dengeleyici düğümlerinde
   etkinleştirilmiyordu. Artık etkinleştiriliyor; depo yoklaması sabitlenmiş paket
   adlarıyla yapılıyor (AlmaLinux 9 konteynerinde doğrulandı).
+- `setup_repos: false` ve `setup_repos: true` değerleri etkisizdi, ikisi de `auto` gibi
+  davranıyordu (değer mantıksal türe çevrildiği için karşılaştırma hiç tutmuyordu). Artık üç
+  kip de yazıldığı gibi çalışıyor.
 - Doğrudan Red Hat'e kayıtlı (Satellite'sız) sunucuda her ikinci çalıştırma PGDG ve
   EPEL depo paketlerini kaldırıyordu. Artık yalnız paketler bu depolar olmadan da
   çözümlenebiliyorsa kaldırılıyor.

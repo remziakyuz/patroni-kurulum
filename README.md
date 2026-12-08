@@ -122,19 +122,23 @@ On Oracle Linux 9 the EPEL package is named `oracle-epel-release-el9`; this envi
 tested. The servers must be on the current minor release: PGDG packages are built for the latest
 RHEL 9 minor release.
 
-**What the playbooks do to the repositories** (variable `setup_repos`, default `auto`):
+**What the playbooks do to the repositories** (the `setup_repos` variable in
+`inventory/group_vars/all/vars.yml`):
 
-- If the required packages resolve from the existing repositories, the repositories are not touched.
-- If they do not resolve, the PGDG repo package and EPEL are installed from the internet and the
-  `pgdg-rhel9-extras` and `crb` repositories are enabled.
-- If the server is registered with Satellite and the packages also resolve without the external
-  repositories, the `pgdg-redhat-repo` and `epel-release` packages are removed (so that Satellite
-  stays the single source).
-- Regardless of `setup_repos`, `dnf module disable postgresql` is run.
-
-If you want to manage the repositories entirely yourself, set `setup_repos: false` in
-`inventory/group_vars/all/vars.yml`; the playbooks then do not install, enable or remove any
-repository, and a missing package shows up as an error at the installation step.
+- `setup_repos: false` (default): the playbooks do not install, enable or remove any repository.
+  If the required packages do not resolve from the repositories on the server, the run stops
+  without changing anything and lists the missing packages ("DURDURULDU ... gerekli paketler bu
+  sunucudaki depolardan çözümlenemiyor"). Enable the repositories above and run again.
+- `setup_repos: auto`: if the required packages resolve from the existing repositories, the
+  repositories are not touched; if they do not, the PGDG repo package and EPEL are installed from
+  the internet and the `pgdg-rhel9-extras` and `crb` repositories are enabled. If the server is
+  registered with Satellite and the packages also resolve without the external repositories, the
+  `pgdg-redhat-repo` and `epel-release` packages are removed (so that Satellite stays the single
+  source). This mode was tested with RHEL 9 and Satellite; the path that installs the repositories
+  from the internet was tested only in an AlmaLinux 9 container, at package resolution level.
+- `setup_repos: true`: PGDG and EPEL are always installed.
+- In all three modes `dnf module disable postgresql` is run (so that the operating system's own
+  PostgreSQL module does not shadow the PGDG packages).
 
 The control node itself is never modified: plays that change system state
 target `all:!localhost`.

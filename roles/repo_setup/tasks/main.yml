@@ -17,7 +17,14 @@
 
 - name: Depo kurulum modunu belirle
   ansible.builtin.set_fact:
-    _repo_mode: "{{ setup_repos | default('auto') | string | lower }}"
+    # 'true'/'false' sozcukleri KULLANILMAZ: Ansible sablon sonucunu mantiksal
+    # degere cevirir ve "in ['false', ...]" karsilastirmasi hic tutmaz
+    # (setup_repos: false bu yuzden auto gibi davraniyordu; AlmaLinux 9
+    # konteynerinde gorulup duzeltildi). Kip uc sozcukten biridir.
+    _repo_mode: >-
+      {{ 'kapali' if (setup_repos | default(false) | string | lower) in ['false', 'no', '0', 'kapali']
+         else ('acik' if (setup_repos | default(false) | string | lower) in ['true', 'yes', '1', 'acik']
+               else 'auto') }}
 
 # --- auto: mevcut depolar gerekli paketleri ÇÖZEBİLİYOR mu? ----------
 # Ad-bazlı repoquery yetmez — paket depoda VAR ama
@@ -37,7 +44,7 @@
   changed_when: false
   failed_when: false
   when:
-    - _repo_mode not in ['true', 'yes', '1', 'false', 'no', '0']   # yalnız auto
+    - _repo_mode not in ['acik']   # auto ve false (false: yalniz denetim)
     - repo_probe_packages | length > 0
 
 - name: Eksik / çözümlenemeyen paketleri hesapla (auto)
@@ -65,11 +72,30 @@
 
 # Karar: true → kur; false → kurma; auto → yalnız eksik paket varsa kur.
 # auto + boş probe listesi = ölçüt yok → güvenli taraf (kur).
+# setup_repos: false (varsayilan) -> depolara DOKUNULMAZ. Paketler mevcut
+# depolardan cozumlenemiyorsa kurulum burada, hicbir sey degistirilmeden ve
+# neyin eksik oldugu soylenerek durur (yoksa ayni hata ileride dnf'in
+# "No match for argument" iletisiyle, aciklamasiz gorunurdu).
+- name: "KAPI: depolar hazır olmalı (setup_repos: false - depolara dokunulmaz)"
+  ansible.builtin.assert:
+    that: (_repo_missing | default([]) | length == 0) and (_repo_probe_unres | default([]) | length == 0)
+    fail_msg: >-
+      DURDURULDU (hiçbir şey değiştirilmedi): gerekli paketler bu sunucudaki depolardan
+      çözümlenemiyor: {{ (_repo_missing | default([]) + _repo_probe_unres | default([])) | join(', ') }}.
+      setup_repos: false olduğu için playbook depo kurmaz ve açmaz. Gerekli depoları
+      (pgdg-common, pgdg{{ postgres_version | default('NN') }}, pgdg-rhel9-extras, EPEL) kendiniz açın; liste ve komutlar
+      README.tr.md içindeki "Sınanan ortam ve paket depoları" bölümündedir. Depoları
+      playbook'un kurmasını istiyorsanız vars.yml içinde setup_repos: auto yapın.
+    quiet: true
+  when:
+    - _repo_mode in ['kapali']
+    - _repo_probe is not skipped
+
 - name: Depo kurulum kararı
   ansible.builtin.set_fact:
     _repo_install: >-
-      {{ true if _repo_mode in ['true', 'yes', '1']
-         else (false if _repo_mode in ['false', 'no', '0']
+      {{ true if _repo_mode in ['acik']
+         else (false if _repo_mode in ['kapali']
                else (_repo_missing | default(['?']) | length > 0)) }}
 
 - name: Depo kurulum kararı — özet
@@ -96,7 +122,7 @@
   changed_when: false
   failed_when: false
   when:
-    - _repo_mode not in ['true', 'yes', '1', 'false', 'no', '0']
+    - _repo_mode not in ['acik', 'kapali']
     - not (_repo_install | bool)
     - repo_setup_prune_external | bool
 
