@@ -26,6 +26,10 @@ Bu projedeki önemli değişiklikler. Biçim
   durum, işlem gerekmez" açıklaması yazılır. Yönetici el kitabındaki açıklama ölçüme göre
   düzeltildi: sıfır kurulumda küme `01` aşamasında arşiv açık başlar, stanza `08` aşamasında
   oluşturulur; aradaki denemeler başarısız olur (laboratuvarda 36 ve 39 deneme).
+- Güvenlik raporu: "Uygulama Sürecinde Tespit Edilen ve Giderilen Sorunlar" tablosu çıkarıldı.
+  Tablo sunucudan okunmuyordu; her kurulumun raporunda aynı sabit 12 satır görünüyordu.
+- Sağlık raporu ve özeti: "Doğrulama Kontrolleri (v2 katalog)" başlığı "Doğrulama Kontrolleri"
+  oldu.
 
 ### Düzeltildi
 
@@ -46,6 +50,13 @@ Bu projedeki önemli değişiklikler. Biçim
 - Doğrudan Red Hat'e kayıtlı (Satellite'sız) sunucuda her ikinci çalıştırma PGDG ve
   EPEL depo paketlerini kaldırıyordu. Artık yalnız paketler bu depolar olmadan da
   çözümlenebiliyorsa kaldırılıyor.
+- Denetim (audit) günlüğü bölüme sığmayabiliyordu: rol auditd'yi bölüm boyutuna bakmadan
+  10 x 100 MB günlük tutacak biçimde ayarlıyordu. Günlük bölümü bundan küçükse (örnek: 960 MB)
+  günlükler dolduğunda boş yer `admin_space_left` altına düşer ve auditd, varsayılan `halt`
+  eylemiyle sunucuyu durdurur. Artık rol bölümdeki alanı okuyup günlük sayısını (gerekirse dosya
+  boyutunu ve `space_left` eşiğini) bölüme sığacak biçimde küçültür ve bunu uyarı olarak yazar
+  (`sec_audit_boyuta_sigdir`, varsayılan açık). Kurulu sunucuda ilk çalıştırmada değer
+  değişirse auditd bir kez yeniden başlatılır.
 
 ## [2.6.0] - 2026-12-08
 

@@ -30,6 +30,11 @@ Notable changes to this project. The format follows
   handbook was corrected to match the measurement: in a fresh installation the cluster starts
   with archiving on in stage `01` and the stanza is created in stage `08`; the attempts in
   between fail (36 and 39 attempts in the lab).
+- Security report: the table "Uygulama Sürecinde Tespit Edilen ve Giderilen Sorunlar" (issues
+  found and fixed during implementation) was removed. It was not read from the servers; the
+  same fixed 12 rows appeared in the report of every installation.
+- Health report and summary: the heading "Doğrulama Kontrolleri (v2 katalog)" became
+  "Doğrulama Kontrolleri".
 
 ### Fixed
 
@@ -51,6 +56,13 @@ Notable changes to this project. The format follows
 - On a server registered directly with Red Hat (no Satellite) every second run
   removed the PGDG and EPEL repository packages. They are now removed only if the
   packages also resolve without these repositories.
+- The audit log might not fit its partition: the role configured auditd to keep 10 x 100 MB
+  of logs without looking at the partition size. When the log partition is smaller than that
+  (example: 960 MB), free space falls below `admin_space_left` once the logs fill up and
+  auditd stops the server with the default `halt` action. The role now reads the space on the
+  partition and reduces the number of logs (if needed also the file size and the `space_left`
+  threshold) so that they fit, and prints a warning (`sec_audit_boyuta_sigdir`, on by default).
+  On an installed server auditd is restarted once if a value changes on the first run.
 
 ## [2.6.0] - 2026-12-08
 

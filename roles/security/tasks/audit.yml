@@ -29,16 +29,147 @@
     enabled: true
   when: sec_audit_enabled
 
+# ---------------------------------------------------------------------
+#  Denetim günlüğü boyutunu bölüme sığdırma
+#
+#  NEDEN: auditd en çok num_logs x max_log_file MB günlük tutar ve boş yer
+#  admin_space_left MB altına düşünce admin_space_left_action uygular; varsayılan
+#  "halt" sistemi DURDURUR. Günlük dizininin bulunduğu dosya sistemi bu toplamdan
+#  küçükse (örnek: 960 MB bölüm, 10 x 100 MB günlük) günlükler dolduğunda düğüm
+#  durur. Düğümler aynı hızda dolduğu için küme birlikte durabilir.
+#
+#  NE YAPAR: dosya sistemindeki boş yeri ve mevcut denetim günlüklerinin
+#  toplamını okur; günlüklere ayrılabilecek alan = (boş + mevcut günlükler) x
+#  sec_audit_sigdirma_orani - admin_space_left. Toplam buna sığmıyorsa önce
+#  günlük SAYISINI, iki günlük de sığmıyorsa dosya BOYUTUNU küçültür ve bunu
+#  uyarı olarak yazar. space_left uyarı eşiği, günlükler dolduğunda zaten
+#  aşılmış olacaksa aşağı çekilir. İki adet 8 MB günlük bile sığmıyorsa durur.
+#  admin_space_left ve eylemlere (halt, suspend) DOKUNMAZ.
+#
+#  YÜK: sunucu başına bir df ve günlük dizininde tek düzeyli bir dosya listesi
+#  (en çok birkaç on dosya); yalnız okur. Kapatma: sec_audit_boyuta_sigdir=false
+#  (o durumda yazılan değerlerin bölüme sığdığını siz doğrulamalısınız).
+#  SINIR: dosya sistemi başka verilerle paylaşılıyorsa (ayrı bölüm yoksa) o
+#  verilerin büyümesi hesaba katılamaz; hesap o andaki boş yere göredir.
+# ---------------------------------------------------------------------
+- name: "Denetim günlüğü: dosya sistemi boş yeri ve mevcut günlük toplamı (salt okunur)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    g=$(awk -F= '/^[[:space:]]*log_file[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2}' /etc/audit/auditd.conf 2>/dev/null)
+    d=$(dirname "${g:-/var/log/audit/audit.log}")
+    [ -d "$d" ] || d=/var/log/audit
+    bos=$(df -Pm "$d" | awk 'NR==2{print $4}')
+    gunluk=$(find "$d" -maxdepth 1 -type f -name 'audit.log*' -printf '%s\n' 2>/dev/null | awk '{s+=$1} END{printf "%d", s/1048576}')
+    oku() { awk -F= -v a="$1" '$1 ~ "^[[:space:]]*"a"[[:space:]]*$" {gsub(/[[:space:]]/,"",$2); print $2}' /etc/audit/auditd.conf 2>/dev/null | tail -1; }
+    mn=$(oku num_logs); mm=$(oku max_log_file); mu=$(oku space_left)
+    echo "bos=${bos} gunluk=${gunluk:-0} mevcut_n=${mn:-0} mevcut_m=${mm:-0} mevcut_u=${mu:-0} dizin=${d}"
+  args:
+    executable: /bin/bash
+  register: _sec_audit_alan
+  changed_when: false
+  check_mode: false
+  when:
+    - sec_audit_enabled
+    - sec_audit_boyuta_sigdir | bool
+
+- name: "Denetim günlüğü: bölüme sığan değerleri hesapla"
+  ansible.builtin.set_fact:
+    _sec_audit_num_logs: "{{ _n | int }}"
+    _sec_audit_max_log_file: "{{ _m | int }}"
+    _sec_audit_space_left: "{{ _u | int }}"
+    _sec_audit_butce_mb: "{{ _butce | int }}"
+    _sec_audit_kapasite_mb: "{{ _kap | int }}"
+  vars:
+    _olc: "{{ (_sec_audit_alan.stdout | default('')) | regex_search('bos=([0-9]+) gunluk=([0-9]+) mevcut_n=([0-9]+) mevcut_m=([0-9]+) mevcut_u=([0-9]+)', '\\1', '\\2', '\\3', '\\4', '\\5') }}"
+    _sigdir: "{{ (sec_audit_boyuta_sigdir | bool) and (_olc is not none) and (_olc | length == 5) }}"
+    _kap: "{{ ((_olc[0] | int) + (_olc[1] | int)) if (_sigdir | bool) else 0 }}"
+    _adm: "{{ sec_audit_admin_space_left | int }}"
+    _butce: "{{ ((_kap | int) * (sec_audit_sigdirma_orani | float) - (_adm | int)) | int if (_sigdir | bool) else 0 }}"
+    # Kararlılık payı: sunucuda daha önce yazılmış küçültülmüş değerler, alan birkaç MB
+    # oynadığında yeniden hesaplanıp auditd boş yere yeniden başlatılmasın diye, biraz
+    # daha geniş bir sınıra (oran + 0.05) sığdıkları ve yeni hesabın en az dörtte üçü
+    # kadar oldukları sürece korunur (ölçülen alan çalıştırmalar arasında on MB'larca
+    # oynayabiliyor: lab2'de aynı düğümde 701 ve 673 MB görüldü).
+    _butce_genis: "{{ ((_kap | int) * ((sec_audit_sigdirma_orani | float) + 0.05) - (_adm | int)) | int if (_sigdir | bool) else 0 }}"
+    _ist_n: "{{ sec_audit_num_logs | int }}"
+    _ist_m: "{{ sec_audit_max_log_file | int }}"
+    _sigar: "{{ (not (_sigdir | bool)) or ((_ist_n | int) * (_ist_m | int) <= (_butce | int)) }}"
+    _yeni_n: >-
+      {{ (_ist_n | int) if (_sigar | bool)
+         else ([2, [(_ist_n | int), ((_butce | int) // (_ist_m | int))] | min] | max) }}
+    _yeni_m: >-
+      {{ (_ist_m | int) if ((_sigar | bool) or ((_yeni_n | int) * (_ist_m | int) <= (_butce | int)))
+         else ((_butce | int) // 2) }}
+    _mev_n: "{{ (_olc[2] | int) if (_sigdir | bool) else 0 }}"
+    _mev_m: "{{ (_olc[3] | int) if (_sigdir | bool) else 0 }}"
+    _mev_u: "{{ (_olc[4] | int) if (_sigdir | bool) else 0 }}"
+    _mevcut_korunur: >-
+      {{ (_sigdir | bool) and (not (_sigar | bool))
+         and (_mev_n | int) >= 2 and (_mev_m | int) >= 8
+         and (_mev_n | int) <= (_ist_n | int) and (_mev_m | int) <= (_ist_m | int)
+         and (_mev_n | int) * (_mev_m | int) <= (_butce_genis | int)
+         and (_mev_n | int) * (_mev_m | int) * 4 >= (_yeni_n | int) * (_yeni_m | int) * 3 }}
+    _n: "{{ (_mev_n | int) if (_mevcut_korunur | bool) else (_yeni_n | int) }}"
+    _m: "{{ (_mev_m | int) if (_mevcut_korunur | bool) else (_yeni_m | int) }}"
+    _kalan: "{{ (_kap | int) - (_n | int) * (_m | int) }}"
+    _ist_u_uygun: "{{ (not (_sigdir | bool)) or ((sec_audit_space_left | int) < (_kalan | int)) }}"
+    _mev_u_uygun: >-
+      {{ (_sigdir | bool) and (_mev_u | int) > (_adm | int) and (_mev_u | int) < (_kalan | int)
+         and (_mev_u | int) <= (sec_audit_space_left | int) }}
+    _u: >-
+      {{ (sec_audit_space_left | int) if (_ist_u_uygun | bool)
+         else ((_mev_u | int) if (_mev_u_uygun | bool)
+               else ([ (_adm | int) + 1, (((_kalan | int) + (_adm | int)) // 2) ] | max)) }}
+  when: sec_audit_enabled
+
+- name: "KAPI: denetim günlüğü bölüme sığmıyor"
+  ansible.builtin.fail:
+    msg: >-
+      DURDURULDU: denetim günlüğü için ayrılabilecek alan {{ _sec_audit_butce_mb }} MB
+      (dosya sistemindeki boş yer ve mevcut günlükler toplamı {{ _sec_audit_kapasite_mb }} MB,
+      admin_space_left {{ sec_audit_admin_space_left }} MB). İki adet 8 MB günlük dosyası bile
+      sığmıyor. Bu durumda auditd kısa sürede admin_space_left_action
+      ({{ sec_audit_admin_space_left_action }}) uygular. Denetim günlüğü bölümünü büyütün ya da
+      sec_audit_admin_space_left değerini bölüme göre ayarlayın. Hiçbir şey değiştirilmedi.
+  when:
+    - sec_audit_enabled
+    - sec_audit_boyuta_sigdir | bool
+    - (_sec_audit_kapasite_mb | int) > 0
+    - (_sec_audit_max_log_file | int) < 8
+
+- name: "UYARI: denetim günlüğü değerleri bölüme sığacak biçimde küçültüldü"
+  ansible.builtin.debug:
+    msg: >-
+      UYARI: istenen {{ sec_audit_num_logs }} x {{ sec_audit_max_log_file }} MB denetim günlüğü bu
+      sunucudaki bölüme sığmıyor (günlüklere ayrılabilecek alan {{ _sec_audit_butce_mb }} MB).
+      Yazılan değerler: num_logs={{ _sec_audit_num_logs }}, max_log_file={{ _sec_audit_max_log_file }} MB,
+      space_left={{ _sec_audit_space_left }} MB. Daha uzun denetim geçmişi gerekiyorsa bölümü büyütün.
+  when:
+    - sec_audit_enabled
+    - (_sec_audit_num_logs | int) != (sec_audit_num_logs | int)
+      or (_sec_audit_max_log_file | int) != (sec_audit_max_log_file | int)
+
+- name: "BİLGİ: denetim günlüğü uyarı eşiği (space_left) bölüme göre ayarlandı"
+  ansible.builtin.debug:
+    msg: >-
+      Günlükler dolduğunda kalan boş yer istenen space_left ({{ sec_audit_space_left }} MB) değerinin
+      altında olacağı için eşik {{ _sec_audit_space_left }} MB yazıldı. Günlük sayısı ve boyutu değişmedi.
+  when:
+    - sec_audit_enabled
+    - (_sec_audit_num_logs | int) == (sec_audit_num_logs | int)
+    - (_sec_audit_max_log_file | int) == (sec_audit_max_log_file | int)
+    - (_sec_audit_space_left | int) != (sec_audit_space_left | int)
+
 - name: auditd yapılandırmasını güncelle
   ansible.builtin.lineinfile:
     path: /etc/audit/auditd.conf
     regexp: "^{{ item.key }}\\s*="
     line: "{{ item.key }} = {{ item.value }}"
   loop:
-    - { key: "max_log_file",         value: "{{ sec_audit_max_log_file }}" }
-    - { key: "num_logs",             value: "{{ sec_audit_num_logs }}" }
+    - { key: "max_log_file",         value: "{{ _sec_audit_max_log_file }}" }
+    - { key: "num_logs",             value: "{{ _sec_audit_num_logs }}" }
     - { key: "max_log_file_action",  value: "{{ sec_audit_max_log_file_action }}" }
-    - { key: "space_left",           value: "{{ sec_audit_space_left }}" }
+    - { key: "space_left",           value: "{{ _sec_audit_space_left }}" }
     - { key: "space_left_action",    value: "{{ sec_audit_space_left_action }}" }
     - { key: "admin_space_left",     value: "{{ sec_audit_admin_space_left }}" }
     - { key: "admin_space_left_action", value: "{{ sec_audit_admin_space_left_action }}" }
