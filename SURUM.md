@@ -2,7 +2,7 @@
 
 [English](RELEASE.md) | **Türkçe**
 
-**Sürüm:** v2.6.0 | **Tarih:** 2026-12-08 | **Destek:** destek@akyuz.tech
+**Sürüm:** v2.6.1 | **Tarih:** 2026-12-09 | **Destek:** destek@akyuz.tech
 
 Bu, projenin herkese açık ilk yayınıdır. İçeriği için
 [CHANGELOG.tr.md](CHANGELOG.tr.md) dosyasına bakın.

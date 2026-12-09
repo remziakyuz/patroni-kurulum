@@ -5,7 +5,7 @@
 **Scope:** Linux memory model | HugePages | shared_buffers | work_mem | Page Cache
  | CommitLimit | Overcommit | VSZ/RSS | Patroni | etcd | HAProxy | PgBouncer | Keepalived
 
-**Version:** v2.6.0 (2026-12-08) | **Support:** destek@akyuz.tech
+**Version:** v2.6.1 (2026-12-09) | **Support:** destek@akyuz.tech
 
 > **Settings applied by the project** (how the theoretical
 > sections of this guide map onto this installation):

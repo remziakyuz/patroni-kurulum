@@ -8,6 +8,8 @@ Bu projedeki önemli değişiklikler. Biçim
 
 ## [Yayımlanmamış]
 
+## [2.6.1] - 2026-12-09
+
 ### Değişti
 
 - Belgelere kurulum süresi eklendi: toplam yaklaşık 65-75 dakika ve aşama aşama ölçülen
@@ -20,6 +22,10 @@ Bu projedeki önemli değişiklikler. Biçim
   yalnız paket çözümlemesi düzeyinde; Rocky Linux 9 ve Oracle Linux 9 sınanmadı). Gerekli
   depoların listesi, AlmaLinux ve Rocky için açma komutları ve playbook'ların depolara
   yaptığı işlemler eklendi; depoların ayarlanması kurulumu yapanın sorumluluğundadır.
+- Sağlık raporu: WAL arşivleyici rozeti `ok-gecmis-hata` olduğunda rozetin altında "Beklenen
+  durum, işlem gerekmez" açıklaması yazılır. Yönetici el kitabındaki açıklama ölçüme göre
+  düzeltildi: sıfır kurulumda küme `01` aşamasında arşiv açık başlar, stanza `08` aşamasında
+  oluşturulur; aradaki denemeler başarısız olur (laboratuvarda 36 ve 39 deneme).
 
 ### Düzeltildi
 

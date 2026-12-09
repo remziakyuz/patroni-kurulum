@@ -5,7 +5,7 @@
 **Kapsam:** Linux bellek modeli | HugePages | shared_buffers | work_mem | Page Cache
  | CommitLimit | Overcommit | VSZ/RSS | Patroni | etcd | HAProxy | PgBouncer | Keepalived
 
-**Sürüm:** v2.6.0 (2026-12-08) | **Destek:** destek@akyuz.tech
+**Sürüm:** v2.6.1 (2026-12-09) | **Destek:** destek@akyuz.tech
 
 > **Projenin uyguladığı ayarlar** (kılavuzun kuramsal
 > bölümlerinin bu kurulumdaki karşılığı):

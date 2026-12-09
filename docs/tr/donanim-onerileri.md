@@ -2,7 +2,7 @@
 
 [English](../en/donanim-onerileri.md) | **Türkçe**
 
-**Sürüm:** v2.6.0 (2026-12-08) | **Destek:** destek@akyuz.tech
+**Sürüm:** v2.6.1 (2026-12-09) | **Destek:** destek@akyuz.tech
 
 **Hedef:** anlık 5.000 istemci bağlantısı | 1.000 yazma/sn | 4.000 okuma/sn
 (laboratuvar test ortamının ~100 katı)

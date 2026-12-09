@@ -2,7 +2,7 @@
 
 **English** | [Türkçe](SURUM.md)
 
-**Version:** v2.6.0 | **Date:** 2026-12-08 | **Support:** destek@akyuz.tech
+**Version:** v2.6.1 | **Date:** 2026-12-09 | **Support:** destek@akyuz.tech
 
 This is the first public release of the project. See
 [CHANGELOG.md](CHANGELOG.md) for its contents.

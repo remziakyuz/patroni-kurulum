@@ -7,7 +7,7 @@ Ansible playbooks and roles that install and operate a highly available
 etcd, HAProxy + Keepalived (VIP), PgBouncer, pgBackRest backups, PCP
 monitoring, OS tuning and security hardening.
 
-**Version:** v2.6.0 (2026-12-08) | **Licence:** GPL-3.0-or-later | **Support:** destek@akyuz.tech
+**Version:** v2.6.1 (2026-12-09) | **Licence:** GPL-3.0-or-later | **Support:** destek@akyuz.tech
 
 > The project was developed in Turkish. Playbook, role, tag and variable
 > names, task names and code comments are Turkish and stay that way; the

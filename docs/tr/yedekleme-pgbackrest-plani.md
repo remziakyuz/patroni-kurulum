@@ -2,7 +2,7 @@
 
 [English](../en/yedekleme-pgbackrest-plani.md) | **Türkçe**
 
-**Sürüm:** v2.6.0 (2026-12-08) | **Destek:** destek@akyuz.tech
+**Sürüm:** v2.6.1 (2026-12-09) | **Destek:** destek@akyuz.tech
 
 > **Özet.** Bu belge, `pgbackrest` rolü ve `playbooks/08-backup.yml` ile kurulan yedekleme
 > tasarımını anlatır: adanmış yedek sunucusu (repo host, örnek: `patroni-backup.example.com`,

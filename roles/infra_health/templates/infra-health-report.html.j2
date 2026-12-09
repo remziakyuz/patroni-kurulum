@@ -876,7 +876,8 @@ footer{text-align:center;color:#999;font-size:11px;padding:14px;margin-top:8px}
           {% if '|health=fail' in arc %}
             <span class="badge fail" title="Arşiv zinciri ŞU AN kopuk (son hata son başarıdan yeni) — pgBackRest repo erişimini kontrol edin">{{ arc }}</span>
           {% elif '|health=ok-gecmis-hata' in arc %}
-            <span class="badge ok" title="Zincir sağlıklı; failed sayacı kümülatiftir — geçmişteki geçici hatalar sayaçta kalır">{{ arc }}</span>
+            <span class="badge ok" title="Zincir sağlıklı; failed sayacı birikimlidir, geçmişteki geçici hatalar sayaçta kalır">{{ arc }}</span>
+            <div style="margin-top:4px;font-size:12px;opacity:.8">Beklenen durum, işlem gerekmez: sıfır kurulumda küme arşiv açık başlar, pgBackRest stanzası ise yedekleme aşamasında oluşturulur; aradaki denemeler başarısız olur ve sayaçta kalır. Son başarılı arşiv son hatadan yenidir.</div>
           {% elif '|health=off' in arc %}
             <span class="badge warn" title="Arşivleme kapalı — PITR yok (yedeksiz mod ise beklenen durum)">{{ arc }}</span>
           {% else %}

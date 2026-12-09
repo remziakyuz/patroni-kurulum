@@ -2,7 +2,7 @@
 
 [English](../en/ADMIN-HANDBOOK.md) | **Türkçe**
 
-**Sürüm:** v2.6.0 (2026-12-08) | **Destek:** destek@akyuz.tech
+**Sürüm:** v2.6.1 (2026-12-09) | **Destek:** destek@akyuz.tech
 
 **Kapsam:** Linux Sunucu Yönetimi | Patroni | etcd | HAProxy | Keepalived | PgBouncer | PCP
 
@@ -344,9 +344,12 @@ içerir; rozetleri doğru yorumlamak yanlış alarm/gerçek alarm ayrımı için
 | `off` (sarı) | Arşivleme kapalı - PITR yok | Yedeksiz mimari ise beklenen durum |
 
 **"ok - geçmişte hata" neden yanlış alarm DEĞİLDİR:** `pg_stat_archiver.failed_count`
-KÜMÜLATİF bir sayaçtır - kurulum sırasındaki geçici hatalar (örn. pgBackRest
-stanza-create'ten önceki yaklaşık 10 saniyelik yeniden deneme aralığında biriken birkaç hata)
-sayaçta sonsuza dek kalır. Bu yüzden sağlık kararı sayaçla değil **zaman
+KÜMÜLATİF bir sayaçtır - kurulum sırasındaki geçici hatalar sayaçta sonsuza dek
+kalır. Sıfır kurulumda bu hatalar her zaman oluşur: küme `01` aşamasında arşiv açık
+başlar, pgBackRest stanzası ise `08` aşamasında oluşturulur; aradaki sürede her arşiv
+denemesi başarısız olur (laboratuvardaki iki sıfır kurulumda 36 ve 39 başarısız deneme
+sayıldı; stanza oluşturulduktan sonra sayı artmadı). Sağlık raporu bu durumu rozetin
+altında "Beklenen durum, işlem gerekmez" notuyla açıklar. Bu yüzden sağlık kararı sayaçla değil **zaman
 kıyasıyla** verilir: yalnızca `last_failed_time > last_archived_time` ise
 (yani son denemeler hala başarısızsa) durum `fail` sayılır. Son hatadan sonra
 başarılı arşivleme varsa sistem kendini toparlamıştır - sayacı sıfırlamaya

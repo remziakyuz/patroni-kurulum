@@ -2,7 +2,7 @@
 
 **English** | [Türkçe](../tr/OPERATOR-KURULUM-CEKLISTI.md)
 
-**Version:** v2.6.0 (2026-12-08) | **Support:** destek@akyuz.tech
+**Version:** v2.6.1 (2026-12-09) | **Support:** destek@akyuz.tech
 
 This checklist is for an operator **with no Ansible or system knowledge** to
 install the Patroni HA cluster step by step, safely. You do not need to

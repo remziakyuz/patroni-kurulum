@@ -2,7 +2,7 @@
 
 [English](../en/ipa-auth-el-kitabi.md) | **Türkçe**
 
-**Sürüm:** v2.6.0 (2026-12-08) | **Destek:** destek@akyuz.tech
+**Sürüm:** v2.6.1 (2026-12-09) | **Destek:** destek@akyuz.tech
 
 **Rol:** `roles/ipa_auth` | **Playbook:** `playbooks/09-ipa-auth.yml`
 

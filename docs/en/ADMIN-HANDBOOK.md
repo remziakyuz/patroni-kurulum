@@ -2,7 +2,7 @@
 
 **English** | [Türkçe](../tr/ADMIN-HANDBOOK.md)
 
-**Version:** v2.6.0 (2026-12-08) | **Support:** destek@akyuz.tech
+**Version:** v2.6.1 (2026-12-09) | **Support:** destek@akyuz.tech
 
 **Scope:** Linux Server Administration | Patroni | etcd | HAProxy | Keepalived | PgBouncer | PCP
 
@@ -347,9 +347,13 @@ section; interpreting the badges correctly is critical for telling a false alarm
 | `off` (yellow) | Archiving is disabled - no PITR | Expected state in an architecture without backups |
 
 **Why "ok - past failure" is NOT a false alarm:** `pg_stat_archiver.failed_count`
-is a CUMULATIVE counter - transient errors during installation (e.g. the few failures
-that pile up in the ~10-second retry window before the pgBackRest stanza-create)
-stay in the counter forever. For this reason the health decision is made not from the
+is a CUMULATIVE counter - transient errors during installation stay in the counter
+forever. In a fresh installation these failures always occur: the cluster starts with
+archiving on in stage `01`, while the pgBackRest stanza is created in stage `08`; every
+archive attempt in between fails (36 and 39 failed attempts were counted in the two fresh
+lab installations; the number did not grow after the stanza was created). The health
+report explains this under the badge with the note "Beklenen durum, işlem gerekmez"
+(expected state, no action required). For this reason the health decision is made not from the
 counter but by a **time comparison**: the state counts as `fail` only if
 `last_failed_time > last_archived_time` (that is, if the most recent attempts are still
 failing). If there has been a successful archive after the last failure, the system has

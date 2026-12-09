@@ -2,7 +2,7 @@
 
 [English](../en/OPERATOR-KURULUM-CEKLISTI.md) | **Türkçe**
 
-**Sürüm:** v2.6.0 (2026-12-08) | **Destek:** destek@akyuz.tech
+**Sürüm:** v2.6.1 (2026-12-09) | **Destek:** destek@akyuz.tech
 
 Bu çeklist, **Ansible veya sistem bilgisi olmayan** bir operatörün Patroni HA
 kümesini adım adım, güvenle kurması içindir. Hiçbir çıktıyı yorumlamanız

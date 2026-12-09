@@ -7,7 +7,7 @@ Hazır kurulmuş RHEL 9 ailesi sunuculara yüksek erişilebilir
 rolleri: etcd, HAProxy + Keepalived (VIP), PgBouncer, pgBackRest yedekleme,
 PCP izleme, işletim sistemi ayarları ve güvenlik sertleştirmesi.
 
-**Sürüm:** v2.6.0 (2026-12-08) | **Lisans:** GPL-3.0-or-later | **Destek:** destek@akyuz.tech
+**Sürüm:** v2.6.1 (2026-12-09) | **Lisans:** GPL-3.0-or-later | **Destek:** destek@akyuz.tech
 
 > Proje Türkçe geliştirilmiştir. Playbook, rol, etiket ve değişken adları,
 > görev adları ve kod yorumları Türkçedir ve öyle kalır; belgeler Türkçe ve

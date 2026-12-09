@@ -8,6 +8,8 @@ Notable changes to this project. The format follows
 
 ## [Unreleased]
 
+## [2.6.1] - 2026-12-09
+
 ### Changed
 
 - The installation duration was added to the documents: about 65-75 minutes in total and the
@@ -23,6 +25,11 @@ Notable changes to this project. The format follows
   tested). Added the list of required repositories, the commands to enable them on
   AlmaLinux and Rocky, and what the playbooks do to the repositories; setting up the
   repositories is the responsibility of the person doing the installation.
+- Health report: when the WAL archiver badge is `ok-gecmis-hata`, a note under the badge says
+  that this is the expected state and no action is required. The explanation in the admin
+  handbook was corrected to match the measurement: in a fresh installation the cluster starts
+  with archiving on in stage `01` and the stanza is created in stage `08`; the attempts in
+  between fail (36 and 39 attempts in the lab).
 
 ### Fixed
 

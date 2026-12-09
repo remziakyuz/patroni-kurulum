@@ -2,7 +2,7 @@
 
 **English** | [Türkçe](../tr/yedekleme-pgbackrest-plani.md)
 
-**Version:** v2.6.0 (2026-12-08) | **Support:** destek@akyuz.tech
+**Version:** v2.6.1 (2026-12-09) | **Support:** destek@akyuz.tech
 
 > **Summary.** This document describes the backup design installed by the `pgbackrest` role and
 > `playbooks/08-backup.yml`: a dedicated backup server (repo host, example:

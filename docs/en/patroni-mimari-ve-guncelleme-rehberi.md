@@ -2,7 +2,7 @@
 
 **English** | [Türkçe](../tr/patroni-mimari-ve-guncelleme-rehberi.md)
 
-**Version:** v2.6.0 (2026-12-08) | **Support:** destek@akyuz.tech
+**Version:** v2.6.1 (2026-12-09) | **Support:** destek@akyuz.tech
 
 Prepared by: Linux Support Team
 

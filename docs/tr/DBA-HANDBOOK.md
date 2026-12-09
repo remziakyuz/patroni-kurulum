@@ -2,7 +2,7 @@
 
 [English](../en/DBA-HANDBOOK.md) | **Türkçe**
 
-**Sürüm:** v2.6.0 (2026-12-08) | **Destek:** destek@akyuz.tech
+**Sürüm:** v2.6.1 (2026-12-09) | **Destek:** destek@akyuz.tech
 
 **Kapsam:** PostgreSQL 18 | Patroni | HA Küme | Performans | Güvenlik | PG18 Yeni Özellikler | İç Mimari | Kapasite Planlama
 

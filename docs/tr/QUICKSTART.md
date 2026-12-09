@@ -2,7 +2,7 @@
 
 [English](../en/QUICKSTART.md) | **Türkçe**
 
-**Sürüm:** v2.6.0 (2026-12-08) | **Destek:** destek@akyuz.tech
+**Sürüm:** v2.6.1 (2026-12-09) | **Destek:** destek@akyuz.tech
 
 Tek sayfalık operatör başlangıç rehberi. Tüm komutlar `patroni-kurulum/`
 dizininden çalıştırılır. Playbook'lar **idempotenttir**: kurulu sistemde
