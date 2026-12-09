@@ -53,10 +53,13 @@ Bu projedeki önemli değişiklikler. Biçim
 - Denetim (audit) günlüğü bölüme sığmayabiliyordu: rol auditd'yi bölüm boyutuna bakmadan
   10 x 100 MB günlük tutacak biçimde ayarlıyordu. Günlük bölümü bundan küçükse (örnek: 960 MB)
   günlükler dolduğunda boş yer `admin_space_left` altına düşer ve auditd, varsayılan `halt`
-  eylemiyle sunucuyu durdurur. Artık rol bölümdeki alanı okuyup günlük sayısını (gerekirse dosya
-  boyutunu ve `space_left` eşiğini) bölüme sığacak biçimde küçültür ve bunu uyarı olarak yazar
-  (`sec_audit_boyuta_sigdir`, varsayılan açık). Kurulu sunucuda ilk çalıştırmada değer
-  değişirse auditd bir kez yeniden başlatılır.
+  eylemiyle sunucuyu durdurur. Yeni `sec_audit_boyuta_sigdir` anahtarı açıldığında rol bölümdeki
+  alanı okuyup günlük sayısını (gerekirse dosya boyutunu ve `space_left` eşiğini) bölüme sığacak
+  biçimde küçültür ve bunu uyarı olarak yazar. Anahtar varsayılan olarak kapalıdır: 10 x 100 MB
+  ve `halt` bilinçli tasarımdır, varsayılan davranış değişmedi. Anahtar açılıp değer değişirse
+  auditd bir kez yeniden başlatılır.
+- README girişi "PostgreSQL 18 + Patroni" diyerek sürümün sabit olduğu izlenimini veriyordu.
+  Sürümün `postgres_version` değişkeniyle seçildiği ve projenin yalnız 18 ile sınandığı yazıldı.
 
 ## [2.6.0] - 2026-12-08
 

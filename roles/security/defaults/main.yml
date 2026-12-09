@@ -359,7 +359,10 @@ sec_audit_disk_full_action: "suspend"
 # max_log_file toplamı günlük dizinindeki alana sığmıyorsa değerler küçültülür ve
 # uyarı yazılır. Sığmayan değerlerle auditd, admin_space_left_action "halt" iken
 # günlükler dolduğunda sunucuyu durdurur. Yük: sunucu başına bir df ve tek dizin listesi.
-sec_audit_boyuta_sigdir: true
+# VARSAYILAN KAPALI: 10 x 100 MB ve "halt" bilinçli tasarımdır; rol bölüm boyutuna bakmadan
+# bu değerleri yazar. Denetim günlüğü bölümünüz bu toplamdan küçükse ya bölümü büyütün ya da
+# bu anahtarı açın.
+sec_audit_boyuta_sigdir: false
 sec_audit_sigdirma_orani: 0.9        # alanın günlüklere ayrılan payı (kalanı pay olarak bırakılır)
 sec_audit_disk_error_action: "suspend"
 

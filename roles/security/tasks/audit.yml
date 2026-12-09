@@ -47,8 +47,10 @@
 #  admin_space_left ve eylemlere (halt, suspend) DOKUNMAZ.
 #
 #  YÜK: sunucu başına bir df ve günlük dizininde tek düzeyli bir dosya listesi
-#  (en çok birkaç on dosya); yalnız okur. Kapatma: sec_audit_boyuta_sigdir=false
-#  (o durumda yazılan değerlerin bölüme sığdığını siz doğrulamalısınız).
+#  (en çok birkaç on dosya); yalnız okur.
+#  VARSAYILAN KAPALI (sec_audit_boyuta_sigdir: false): rol istenen değerleri bölüm
+#  boyutuna bakmadan yazar; değerlerin bölüme sığdığını siz doğrulamalısınız.
+#  Açmak için: sec_audit_boyuta_sigdir=true
 #  SINIR: dosya sistemi başka verilerle paylaşılıyorsa (ayrı bölüm yoksa) o
 #  verilerin büyümesi hesaba katılamaz; hesap o andaki boş yere göredir.
 # ---------------------------------------------------------------------

@@ -3,9 +3,16 @@
 [English](README.md) | **Türkçe**
 
 Hazır kurulmuş RHEL 9 ailesi sunuculara yüksek erişilebilir
-**PostgreSQL 18 + Patroni** kümesi kuran ve işleten Ansible playbook ve
+**PostgreSQL + Patroni** kümesi kuran ve işleten Ansible playbook ve
 rolleri: etcd, HAProxy + Keepalived (VIP), PgBouncer, pgBackRest yedekleme,
 PCP izleme, işletim sistemi ayarları ve güvenlik sertleştirmesi.
+
+PostgreSQL ana sürümü envanterdeki `postgres_version` değişkeniyle seçilir
+(`inventory/group_vars/all/vars.yml`, varsayılan `18`). Proje PostgreSQL 18
+ile geliştirilmiş ve yalnız bu sürümle sınanmıştır; öteki sürümlerle kurulum
+sınanmadı. Varsayılan ayarlar 18'e özgü parametreler içerir (`io_method`,
+`summarize_wal`, `allow_alter_system`); daha eski bir sürüm bu parametreleri
+tanımaz.
 
 **Sürüm:** v2.6.1 (2026-12-09) | **Lisans:** GPL-3.0-or-later | **Destek:** destek@akyuz.tech
 
@@ -16,7 +23,7 @@ PCP izleme, işletim sistemi ayarları ve güvenlik sertleştirmesi.
 ## Ne yapar
 
 - etcd 3.7'yi DCS olarak kullanan, Patroni 4 ile yönetilen 3 düğümlü
-  PostgreSQL 18 kümesi kurar.
+  PostgreSQL kümesi kurar (sürüm `postgres_version` ile seçilir, varsayılan 18).
 - Önüne iki yük dengeleyici koyar: HAProxy (yazma ve okuma portları),
   Keepalived (yüzen VIP) ve PgBouncer (bağlantı havuzu).
 - İsteğe bağlı olarak pgBackRest yedek sunucusu ekler (TLS, şifreleme, PITR,

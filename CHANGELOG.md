@@ -59,10 +59,15 @@ Notable changes to this project. The format follows
 - The audit log might not fit its partition: the role configured auditd to keep 10 x 100 MB
   of logs without looking at the partition size. When the log partition is smaller than that
   (example: 960 MB), free space falls below `admin_space_left` once the logs fill up and
-  auditd stops the server with the default `halt` action. The role now reads the space on the
-  partition and reduces the number of logs (if needed also the file size and the `space_left`
-  threshold) so that they fit, and prints a warning (`sec_audit_boyuta_sigdir`, on by default).
-  On an installed server auditd is restarted once if a value changes on the first run.
+  auditd stops the server with the default `halt` action. With the new `sec_audit_boyuta_sigdir`
+  switch turned on, the role reads the space on the partition and reduces the number of logs
+  (if needed also the file size and the `space_left` threshold) so that they fit, and prints a
+  warning. The switch is off by default: 10 x 100 MB and `halt` are a deliberate design, and the
+  default behaviour is unchanged. When the switch is on and a value changes, auditd is restarted
+  once.
+- The README introduction said "PostgreSQL 18 + Patroni", which suggested the version is fixed.
+  It now states that the version is selected with `postgres_version` and that the project has
+  been tested only with 18.
 
 ## [2.6.0] - 2026-12-08
 

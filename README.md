@@ -3,9 +3,16 @@
 **English** | [Türkçe](README.tr.md)
 
 Ansible playbooks and roles that install and operate a highly available
-**PostgreSQL 18 + Patroni** cluster on prebuilt RHEL 9 family servers:
+**PostgreSQL + Patroni** cluster on prebuilt RHEL 9 family servers:
 etcd, HAProxy + Keepalived (VIP), PgBouncer, pgBackRest backups, PCP
 monitoring, OS tuning and security hardening.
+
+The PostgreSQL major version is selected with the `postgres_version` variable
+in the inventory (`inventory/group_vars/all/vars.yml`, default `18`). The
+project was developed with PostgreSQL 18 and has been tested only with that
+version; installation with other versions has not been tested. The default
+settings contain parameters specific to 18 (`io_method`, `summarize_wal`,
+`allow_alter_system`); an older version does not recognise them.
 
 **Version:** v2.6.1 (2026-12-09) | **Licence:** GPL-3.0-or-later | **Support:** destek@akyuz.tech
 
@@ -15,7 +22,8 @@ monitoring, OS tuning and security hardening.
 
 ## What it does
 
-- Builds a 3-node PostgreSQL 18 cluster managed by Patroni 4 with etcd 3.7 as DCS.
+- Builds a 3-node PostgreSQL cluster managed by Patroni 4 with etcd 3.7 as DCS
+  (the version is selected with `postgres_version`, default 18).
 - Puts two load balancers in front of it: HAProxy (write and read ports),
   Keepalived (floating VIP) and PgBouncer (connection pooling).
 - Optionally adds a pgBackRest repository host (TLS, encryption, PITR,
